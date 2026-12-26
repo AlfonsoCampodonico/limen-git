@@ -44,11 +44,23 @@ git merge -q --no-edit -s ours side
 git tag -a -m 'a tag' v1
 git pack-refs --all
 chmod +x more; git commit -qam 'Can be run'
+# files that move: as they are, changed, all with one name, and too little alike
+mkdir -p old/x old/y one
+seq 1 40 > old/x/same; seq 2 50 > old/y/same; seq 100 160 > old/part; seq 300 340 > old/half; seq 500 540 > old/less
+printf 'one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n' > old/crlf; head -c 3000 /dev/zero | tr '\0' a > old/long; printf 'a\0%s' "$(seq 1 90)" > old/bin
+: > old/void; ln -s part old/ln; seq 700 760 > 'old/a name'; seq 1 9 | tr -d '\n' > old/tail; seq 900 930 > one/twin; cp one/twin one/twin2
+git add -A; git commit -qm 'Files to move'
+mkdir new; git mv old/x new/x; git mv old/y new/y; echo z >> new/x/same; seq 2 45 > new/y/same
+seq 100 150 > new/other; seq 300 320 > new/half; seq 500 505 > new/less; rm old/part old/half old/less
+printf 'one\ntwo\nthree\nfour\nsix\n' > new/unix; (cat old/long; echo b) > new/longer; (cat old/bin; echo b) > new/bin; rm old/crlf old/long old/bin
+mv old/void new/empty; mv old/ln new/link; mv 'old/a name' 'new/ñ name'; echo 9 >> 'new/ñ name'; (cat old/tail; printf 0) > new/end; rm old/tail
+mv one/twin new/b; mv one/twin2 new/twin2; chmod +x new/b
+git add -A; git commit -qm 'Files that moved'
 # a conflict, and what is staged, changed and new
 git checkout -q -b other HEAD~1; echo theirs > more; git commit -qam theirs
 git checkout -q main; echo ours > more; git commit -qam ours
 git merge other > /dev/null 2>&1 || true
-echo new > src/new; git add src/new; echo newer >> src/new
+git mv new/half moved; echo 1 >> moved; git add moved; git mv 'new/ñ name' 'to move'; echo new > src/new; git add src/new; echo newer >> src/new
 echo later > later; git add -N later
 rm src-b/c; echo z >> empty; git rm -q --cached src.c/d
 rm open; ln -s lines open
@@ -57,3 +69,4 @@ echo x > out/a; echo x > build/x/a; echo x > src/out/a; echo x > fresh/deep/a; e
 echo x > a.log; echo x > keep.log; echo '/fresh/' > src/.gitignore; echo '*' > fresh/deep/.gitignore
 mkdir fresh/not; echo x > fresh/not/b; git init -q nested; mkdir void
 touch -t 200101010000 lines
+mv new/unix came; git add -N came; echo seven >> came

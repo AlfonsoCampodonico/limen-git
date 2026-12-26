@@ -16,7 +16,13 @@ commits = sys.argv[3] if len(sys.argv) > 3 else "200"
 bad = 0
 
 
+# what git does unless a person's own settings say otherwise
+plain = ["git", "--no-optional-locks", "-c", "diff.renames=true", "-c", "diff.renameLimit=1000"]
+
+
 def run(*a, **k):
+    if a[0] == "git":
+        a = (*plain, *a[1:])
     r = subprocess.run(a, cwd=repo, capture_output=True, **k)
     if r.returncode:
         sys.exit(f"{' '.join(a)}: {r.stderr.decode()}")
@@ -56,9 +62,10 @@ def size(part):
 
 def patches(what, mine, git, old, new):
     """old and new are trees; None when there is no such tree to check with."""
-    global bad, total, other, more
+    global bad, total, other, more, moved
     a, b = files(mine), files(git)
     total += len(b)
+    moved += git.count(b"\nrename from ")
     if list(a) != list(b):
         bad += 1
         print("DIFFERENT", what, "files:", [k for k in a if k not in b][:3], [k for k in b if k not in a][:3])
@@ -83,22 +90,24 @@ def patches(what, mine, git, old, new):
                 print("DIFFERENT", what, "does not apply:", r.stderr[:300], list(got)[:3])
 
 
-total = other = more = 0
+total = other = more = moved = 0
 head = subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=repo, capture_output=True).returncode == 0
 if head:
     same("log", run(tool, "log"), run("git", "log"))
     same("log --oneline", run(tool, "log", "--oneline"), run("git", "log", "--oneline"))
-status = ["git", "--no-optional-locks", "status", "--porcelain", "--no-renames"]
-same("status", run(tool, "status"), run(*status))
-patches("diff", run(tool, "diff"), run("git", "diff", "--no-renames"), None, None)
+for how in ([], ["--no-renames"]):
+    also = "".join(" " + h for h in how)
+    same("status" + also, run(tool, "status", *how), run("git", "status", "--porcelain", *how))
+    patches("diff" + also, run(tool, "diff", *how), run("git", "diff", *how), None, None)
+    if head:
+        patches("diff --cached" + also, run(tool, "diff", "--cached", *how), run("git", "diff", "--cached", *how), None, None)
 if head:
-    patches("diff --cached", run(tool, "diff", "--cached"), run("git", "diff", "--no-renames", "--cached"), None, None)
     for l in run("git", "log", "--no-merges", "--format=%H %T %P", "-n", commits).decode().splitlines():
         c = l.split()
         if len(c) < 3:
             continue
         old = run("git", "rev-parse", c[2] + "^{tree}").decode().strip()
-        patches(c[0][:10], run(tool, "diff", c[2], c[0]), run("git", "diff", "--no-renames", c[2], c[0]), old, c[1])
-print(f"{total} changed files, {total - other} patches as git's to the byte, {other} right another way, with {more:+} changed lines in all")
+        patches(c[0][:10], run(tool, "diff", c[2], c[0]), run("git", "diff", c[2], c[0]), old, c[1])
+print(f"{total} changed files, {moved} of them renamed, {total - other} patches as git's to the byte, {other} right another way, with {more:+} changed lines in all")
 print("FAILED" if bad else "ok")
 sys.exit(bool(bad))

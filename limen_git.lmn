@@ -4,6 +4,7 @@ use changes
 use index
 use log
 use patch
+use renames
 use repo
 
 fn main(root: Root) -> Result[(), Str] {
@@ -11,9 +12,9 @@ fn main(root: Root) -> Result[(), Str] {
     let mut r = repo.open(root.fs)?
     match args.get(0) ?? "" {
         "log" => show_log(root.stdout, mut r, args.skip(1)),
-        "status" => show_status(root.stdout, mut r),
+        "status" => show_status(root.stdout, mut r, args.skip(1)),
         "diff" => show_diff(root.stdout, mut r, args.skip(1)),
-        _ => Err("usage: limen-git log [-n N] [--oneline] [-p] [COMMIT...] | status | diff [--cached] [COMMIT [COMMIT]]"),
+        _ => Err("usage: limen-git log [-n N] [--oneline] [-p] [COMMIT...] | status | diff [--cached] [COMMIT [COMMIT]]; --no-renames with any of them"),
     }
 }
 
@@ -21,6 +22,7 @@ fn show_log(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
     let mut most = 0x7fff_ffff_ffff
     let mut short = false
     let mut patches = false
+    let mut moves = true
     let mut from: List[Bytes] = []
     let mut i = 0
     while i < args.len() {
@@ -33,6 +35,8 @@ fn show_log(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
             most = a.slice(2, a.len()).parse_int() ?? 0
         } else if a == "-p" {
             patches = true
+        } else if a == "--no-renames" {
+            moves = false
         } else if a == "--oneline" {
             short = true
         } else if a.starts_with("-") && a.slice(1, a.len()).parse_int().is_some() {
@@ -68,7 +72,7 @@ fn show_log(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
         let start = first
         let texts = group g {
             for (k, piece) in batch.chunks(((batch.len() + 15) / 16).max(16)).with_index() {
-                g.go(|| write_commits(shared, piece, short, patches, start && k == 0))
+                g.go(|| write_commits(shared, piece, short, patches, moves, start && k == 0))
             }
         }
         for t in texts { out.write((t?).to_str()) }
@@ -78,7 +82,7 @@ fn show_log(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
     Ok(())
 }
 
-fn write_commits(shared: repo.Repo, commits: List[repo.Commit], short: Bool, patches: Bool, first: Bool) -> Result[Bytes, Str] {
+fn write_commits(shared: repo.Repo, commits: List[repo.Commit], short: Bool, patches: Bool, moves: Bool, first: Bool) -> Result[Bytes, Str] {
     let mut r = shared.fork()
     let mut text = bytes([])
     for (i, c) in commits.with_index() {
@@ -95,7 +99,8 @@ fn write_commits(shared: repo.Repo, commits: List[repo.Commit], short: Bool, pat
         }
         if patches && c.parents.len() < 2 {
             let before = if c.parents.is_empty() { bytes([]) } else { (r.commit(c.parents[0])?).tree }
-            let all = changes.trees(mut r, before, c.tree)?
+            let found = changes.trees(mut r, before, c.tree)?
+            let all = if moves { renames.find(mut r, found, false)? } else { found }
             if !all.is_empty() && !short { text.push(10) }
             for x in all { patch.write(mut text, mut r, x, false)? }
         }
@@ -103,30 +108,41 @@ fn write_commits(shared: repo.Repo, commits: List[repo.Commit], short: Bool, pat
     Ok(text)
 }
 
-// As `git status --porcelain --no-renames`.
-fn show_status(out: Stdout, mut r: repo.Repo) -> Result[(), Str] {
+// As `git status --porcelain`.
+fn show_status(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+    for a in args {
+        if a != "--no-renames" { return Err("status does not know {a}") }
+    }
     let known = index.read(r.git, r.wide)?
     let last = head_tree(mut r)?
-    let staged = changes.staged(mut r, last, known)?
+    let mut staged = changes.staged(mut r, last, known)?
     let disk = changes.disk(r, known, true)
+    let mut changed = disk.changed
+    if args.is_empty() {
+        staged = renames.find(mut r, staged, false)?
+        changed = renames.find(mut r, changed, true)?
+    }
     let mut text = ""
     let mut i = 0
     let mut j = 0
-    while i < staged.len() || j < disk.changed.len() {
-        let first = j >= disk.changed.len() || i < staged.len() && staged[i].path <= disk.changed[j].path
-        let path = if first { staged[i].path } else { disk.changed[j].path }
+    while i < staged.len() || j < changed.len() {
+        let first = j >= changed.len() || i < staged.len() && staged[i].path <= changed[j].path
+        let path = if first { staged[i].path } else { changed[j].path }
         let mut x = " "
         let mut y = " "
+        let mut from = ""
         if first {
             x = staged[i].how
+            from = staged[i].from
             i = i + 1
         }
-        if j < disk.changed.len() && disk.changed[j].path == path {
-            y = disk.changed[j].how
+        if j < changed.len() && changed[j].path == path {
+            y = changed[j].how
             if y.len() == 2 { x = "" }
+            if from == "" { from = changed[j].from }
             j = j + 1
         }
-        text = text + "{x}{y} {name(path)}\n"
+        text = text + "{x}{y} {if from == "" { "" } else { "{name(from)} -> " }}{name(path)}\n"
     }
     for path in disk.untracked { text = text + "?? {name(path)}\n" }
     out.write(text)
@@ -144,13 +160,18 @@ fn head_tree(mut r: repo.Repo) -> Result[Bytes, Str] {
     Ok((r.commit(h)?).tree)
 }
 
-// As `git diff --no-renames`: the files against the index, the index against
+// As `git diff`: the files against the index, the index against
 // a commit, or a commit against another.
 fn show_diff(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
     let cached = args.contains("--cached") || args.contains("--staged")
     let mut of: List[Bytes] = []
+    let mut moves = true
     for a in args {
         if a == "--cached" || a == "--staged" { continue }
+        if a == "--no-renames" {
+            moves = false
+            continue
+        }
         if a.starts_with("-") { return Err("diff does not know {a}") }
         for name in a.split("..") {
             let id = r.resolve(name)?
@@ -172,8 +193,9 @@ fn show_diff(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] 
     } else {
         return Err("diff takes --cached with a commit or none, two commits, or nothing")
     }
-    // a batch of files at a time, by several tasks at once
     if !all.is_empty() { r.store.warm() }
+    if moves { all = renames.find(mut r, all, disk)? }
+    // a batch of files at a time, by several tasks at once
     for batch in all.chunks(1024) {
         let shared = r
         let texts = group g {

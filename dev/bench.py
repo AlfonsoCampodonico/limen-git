@@ -56,9 +56,9 @@ for repo in sys.argv[2:]:
     row(repo, "`log`", ["log"], ["log"])
     row(repo, "`log --oneline`", ["log", "--oneline"], ["log", "--oneline"])
     row(repo, "`log -n 10`", ["log", "-n", "10"], ["log", "-n", "10"], False)
-    row(repo, "`log -p -n 500`", ["log", "-p", "-n", "500"], ["log", "-p", "--no-renames", "-n", "500"])
-    row(repo, "`diff HEAD~500 HEAD`", ["diff", "HEAD~500", "HEAD"], ["diff", "--no-renames", "HEAD~500", "HEAD"])
-    row(repo, "`status`, nothing changed", ["status"], ["status", "--porcelain", "--no-renames"])
+    row(repo, "`log -p -n 500`", ["log", "-p", "-n", "500"], ["log", "-p", "-n", "500"])
+    row(repo, "`diff HEAD~500 HEAD`", ["diff", "HEAD~500", "HEAD"], ["diff", "HEAD~500", "HEAD"])
+    row(repo, "`status`, nothing changed", ["status"], ["status", "--porcelain"])
     plain = [p for p in paths if os.path.isfile(f"{repo}/{p}") and not os.path.islink(f"{repo}/{p}")]
     some = plain[:: max(1, len(plain) // 200)][:200]
     kept = {}
@@ -68,8 +68,8 @@ for repo in sys.argv[2:]:
         with open(f"{repo}/{p}", "ab") as f:
             f.write(b"one more line\n")
     try:
-        row(repo, "`status`, 200 files changed", ["status"], ["status", "--porcelain", "--no-renames"])
-        row(repo, "`diff`, 200 files changed", ["diff"], ["diff", "--no-renames"])
+        row(repo, "`status`, 200 files changed", ["status"], ["status", "--porcelain"])
+        row(repo, "`diff`, 200 files changed", ["diff"], ["diff"])
     finally:
         for p, (size, at, mt) in kept.items():
             os.truncate(f"{repo}/{p}", size)

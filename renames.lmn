@@ -1,0 +1,236 @@
+// Which files of a list of changes have moved: one that went and one that
+// came, with the same text or much of it. Found and scored as git does, so
+// that the pairs and the percentages are git's.
+use changes
+use patch
+use repo
+use store
+
+// What scores go up to, and what half of it is.
+fn whole() -> Int { 60000 }
+
+fn half() -> Int { 30000 }
+
+// A text as what its lines come to: how many bytes there are under each
+// number, by number.
+struct Print {
+    size: Int,
+    // the number above 32 bits, the bytes below
+    marks: List[Int],
+}
+
+// A file that came, with one it may have been.
+struct Pair {
+    old: Int,
+    new: Int,
+    score: Int,
+    // whether both have the same name, in their folders
+    named: Bool,
+}
+
+// The changes with those that belong together as one, at the new path.
+// `disk` says that the new side is the files as they are there.
+pub fn find(mut r: repo.Repo, all: List[changes.Change], disk: Bool) -> Result[List[changes.Change], Str] {
+    let mut all = all
+    let mut gone: List[Int] = []
+    let mut came: List[Int] = []
+    for (i, c) in all.with_index() {
+        if c.how == "D" { gone.push(i) }
+        if c.how == "A" { came.push(i) }
+    }
+    if gone.is_empty() || came.is_empty() { return Ok(all) }
+    if disk {
+        for i in came { all[i].new = store.name_of(patch.on_disk(r, all[i])?, r.wide) }
+    }
+    // where each that came was, and how alike they are
+    let mut from: Map[Int, (Int, Int)] = map()
+    let mut used: Map[Int, Bool] = map()
+
+    // the same object: of several, one of the same name goes first
+    let mut same: Map[Bytes, List[Int]] = map()
+    for i in gone { same[all[i].old] = (same.get(all[i].old) ?? []) + [i] }
+    for i in came {
+        let mut best = -1
+        for k in same.get(all[i].new) ?? [] {
+            if used.contains(k) || all[k].old_mode != all[i].new_mode && !(is_file(all[k].old_mode) && is_file(all[i].new_mode)) { continue }
+            let named = base(all[k].path) == base(all[i].path)
+            if best < 0 || named { best = k }
+            if named { break }
+        }
+        if best >= 0 {
+            from[i] = (best, whole())
+            used[best] = true
+        }
+    }
+
+    // much of the same text. First the files with a name that only one that
+    // went and only one that came have, which have to be more alike
+    gone = gone.filter(|i| !used.contains(i))
+    came = came.filter(|i| !from.contains(i))
+    if !gone.is_empty() && !came.is_empty() {
+        let olds = by_name(all, gone)
+        let news = by_name(all, came)
+        let mut pairs: List[Pair] = []
+        for i in gone {
+            let name = base(all[i].path)
+            let new = news.get(name) ?? -1
+            if olds.get(name) == Some(i) && new >= 0 { pairs.push(Pair { old: i, new: new, score: 0, named: true }) }
+        }
+        let mut prints: Map[Int, Print] = map()
+        print(r, all, pairs.map(|p| p.old) + pairs.map(|p| p.new), disk, mut prints)?
+        for p in pairs {
+            let score = alike(prints, all, p.old, p.new, half() + half() / 2)
+            if score >= half() + half() / 2 {
+                from[p.new] = (p.old, score)
+                used[p.old] = true
+            }
+        }
+
+        // then each with each, unless they are too many
+        gone = gone.filter(|i| !used.contains(i))
+        came = came.filter(|i| !from.contains(i))
+        if !gone.is_empty() && gone.len() * came.len() <= 1000000 {
+            print(r, all, gone + came, disk, mut prints)?
+            let known = prints
+            let changes = all
+            let left = gone
+            let parts = group g {
+                for some in came.chunks(came.len() / 32 + 1) { g.go(|| some.flat_map(|i| nearest(known, changes, left, i))) }
+            }
+            let mut near: List[Pair] = []
+            for part in parts { near = near + part }
+            // the most alike first; those equally so stay in their order
+            for p in near.sort_by(|p| -(p.score * 2 + if p.named { 1 } else { 0 })) {
+                if p.score < half() { break }
+                if from.contains(p.new) || used.contains(p.old) { continue }
+                from[p.new] = (p.old, p.score)
+                used[p.old] = true
+            }
+        }
+    }
+    let mut out: List[changes.Change] = []
+    for (i, c) in all.with_index() {
+        if used.contains(i) { continue }
+        out.push(match from.get(i) {
+            Some((k, score)) => { c with how: "R", old: all[k].old, old_mode: all[k].old_mode, from: all[k].path, score: score * 100 / whole() },
+            None => c,
+        })
+    }
+    Ok(out)
+}
+
+fn is_file(mode: Int) -> Bool { mode >> 12 == 8 }
+
+fn base(path: Str) -> Str { path.slice((path.last_index_of("/") ?? -1) + 1, path.len()) }
+
+// The file with each name, -1 for more than one.
+fn by_name(all: List[changes.Change], some: List[Int]) -> Map[Str, Int] {
+    let mut out: Map[Str, Int] = map()
+    for i in some {
+        let name = base(all[i].path)
+        out[name] = if out.contains(name) { -1 } else { i }
+    }
+    out
+}
+
+// The four files that went which are most like one that came. When there is
+// no room, the first of the worst makes it: git keeps them so, and of files
+// as much alike the order decides.
+fn nearest(prints: Map[Int, Print], all: List[changes.Change], gone: List[Int], new: Int) -> List[Pair] {
+    let mut best: List[Pair] = []
+    let name = base(all[new].path)
+    for old in gone {
+        let score = alike(prints, all, old, new, half())
+        let pair = Pair { old: old, new: new, score: score, named: base(all[old].path) == name }
+        if best.len() < 4 {
+            best.push(pair)
+            continue
+        }
+        let mut worst = 0
+        for i in 1..<4 {
+            if better(best[worst], best[i]) { worst = i }
+        }
+        if better(pair, best[worst]) { best[worst] = pair }
+    }
+    best
+}
+
+fn better(a: Pair, b: Pair) -> Bool { a.score > b.score || a.score == b.score && a.named && !b.named }
+
+// ---------- how alike two texts are ----------
+
+fn alike(prints: Map[Int, Print], all: List[changes.Change], old: Int, new: Int, least: Int) -> Int {
+    if !is_file(all[old].old_mode) || !is_file(all[new].new_mode) { return 0 }
+    let (Some(a), Some(b)) = (prints.get(old), prints.get(new)) else { return 0 }
+    let most = a.size.max(b.size)
+    if most * (whole() - least) < (most - a.size.min(b.size)) * whole() || b.size == 0 { return 0 }
+    // the bytes both have under each number
+    let mut both = 0
+    let mut i = 0
+    let mut j = 0
+    while i < a.marks.len() && j < b.marks.len() {
+        let (x, y) = (a.marks[i], b.marks[j])
+        if x >> 32 == y >> 32 {
+            both = both + (x & 0xffff_ffff).min(y & 0xffff_ffff)
+            i = i + 1
+            j = j + 1
+        } else if x < y { i = i + 1 } else { j = j + 1 }
+    }
+    both * whole() / most
+}
+
+// Adds the prints of these files that are not there yet, by several tasks.
+fn print(r: repo.Repo, all: List[changes.Change], some: List[Int], disk: Bool, mut out: Map[Int, Print]) -> Result[(), Str] {
+    let todo = some.filter(|i| !out.contains(i) && is_file(if all[i].how == "D" { all[i].old_mode } else { all[i].new_mode }))
+    let parts = group g {
+        for piece in todo.chunks(todo.len() / 32 + 4) { g.go(|| prints_of(r, all, piece, disk)) }
+    }
+    for part in parts {
+        for (i, p) in part? { out[i] = p }
+    }
+    Ok(())
+}
+
+fn prints_of(shared: repo.Repo, all: List[changes.Change], some: List[Int], disk: Bool) -> Result[List[(Int, Print)], Str] {
+    let mut r = shared.fork()
+    let mut out: List[(Int, Print)] = []
+    for i in some {
+        let c = all[i]
+        let text = if c.how == "D" { patch.side(mut r, c.old, c.old_mode)? } else if disk { patch.on_disk(r, c)? } else { patch.side(mut r, c.new, c.new_mode)? }
+        out.push((i, Print { size: text.len(), marks: marks(text) }))
+    }
+    Ok(out)
+}
+
+// A line, or 64 bytes of a long one, comes to a number under 107927.
+fn marks(b: Bytes) -> List[Int] {
+    let text = !patch.is_binary(b)
+    let mut found: List[Int] = []
+    let mut x = 0
+    let mut y = 0
+    let mut n = 0
+    for i in 0..<b.len() {
+        let c = b[i]
+        // as if a line that ends in CR LF ended in LF
+        if text && c == 13 && i + 1 < b.len() && b[i + 1] == 10 { continue }
+        let was = x
+        x = ((((x << 7) & 0xffff_ffff) ^ (y >> 25)) + c) & 0xffff_ffff
+        y = ((y << 7) & 0xffff_ffff) ^ (was >> 25)
+        n = n + 1
+        if n < 64 && c != 10 { continue }
+        found.push((((x + y * 0x61) & 0xffff_ffff) % 107927) << 32 | n)
+        x = 0
+        y = 0
+        n = 0
+    }
+    if n > 0 { found.push((((x + y * 0x61) & 0xffff_ffff) % 107927) << 32 | n) }
+    let mut out: List[Int] = []
+    for m in found.sort() {
+        if !out.is_empty() && out[out.len() - 1] >> 32 == m >> 32 {
+            out[out.len() - 1] = out[out.len() - 1] + (m & 0xffff_ffff)
+        } else {
+            out.push(m)
+        }
+    }
+    out
+}

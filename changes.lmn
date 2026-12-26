@@ -9,13 +9,17 @@ use store
 // A file on both sides, in the order of paths.
 pub struct Change {
     pub path: Str,
-    // `A`dded, `D`eleted, `M`odified, `T` for another kind of file, `U`nmerged
+    // `A`dded, `D`eleted, `M`odified, `R`enamed, `T` for another kind of file,
+    // two letters for a conflict
     pub how: Str,
     // the object each side has, none for nothing or for a file on the disk
     pub old: Bytes,
     pub new: Bytes,
     pub old_mode: Int,
     pub new_mode: Int,
+    // where a renamed file was, and how much of it is the same, in percent
+    pub from: Str,
+    pub score: Int,
 }
 
 // A file of a tree, or a folder that is as it was.
@@ -33,7 +37,7 @@ pub fn is_module(mode: Int) -> Bool { mode == 57344 }
 
 fn change(path: Str, old: Bytes, old_mode: Int, new: Bytes, new_mode: Int) -> Change {
     let how = if old_mode == 0 { "A" } else if new_mode == 0 { "D" } else if old_mode >> 12 != new_mode >> 12 { "T" } else { "M" }
-    Change { path: path, how: how, old: old, new: new, old_mode: old_mode, new_mode: new_mode }
+    Change { path: path, how: how, old: old, new: new, old_mode: old_mode, new_mode: new_mode, from: "", score: 0 }
 }
 
 // ---------- two trees ----------
@@ -363,7 +367,7 @@ fn unmerged(files: List[index.Known], from: Int) -> Change {
         i = i + 1
     }
     let how = ["", "DD", "AU", "UD", "UA", "DU", "AA", "UU"][sides]
-    Change { path: f.path, how: how, old: f.id, new: bytes([]), old_mode: f.mode, new_mode: f.mode }
+    Change { path: f.path, how: how, old: f.id, new: bytes([]), old_mode: f.mode, new_mode: f.mode, from: "", score: 0 }
 }
 
 // A known file that is not as git last saw it.

@@ -20,27 +20,27 @@ limen-lang's own repository: 9,447 files, 989 commits
 
 | | limen-git | on one thread | git | git / limen-git | processor time |
 |---|---|---|---|---|---|
-| `log` | 14.9 | 14.5 | 13.0 | 0.9x | 17 / 12 |
-| `log --oneline` | 14.5 | 13.6 | 12.0 | 0.8x | 16 / 11 |
-| `log -n 10` | 2.8 | - | 1.9 | 0.7x | 3 / 2 |
-| `log -p -n 500` | 614.5 | 1545.7 | 1856.7 | **3.0x** | 2102 / 1848 |
-| `diff HEAD~500 HEAD` | 152.7 | 243.1 | 274.2 | **1.8x** | 300 / 268 |
-| `status`, nothing changed | 23.9 | 47.8 | 26.2 | 1.1x | 71 / 35 |
-| `status`, 200 files changed | 24.6 | 49.1 | 26.1 | 1.1x | 73 / 35 |
-| `diff`, 200 files changed | 20.5 | 35.7 | 19.0 | 0.9x | 53 / 27 |
+| `log` | 15.1 | 15.0 | 12.5 | 0.8x | 18 / 12 |
+| `log --oneline` | 14.5 | 13.8 | 11.2 | 0.8x | 16 / 11 |
+| `log -n 10` | 2.5 | - | 1.8 | 0.7x | 3 / 1 |
+| `log -p -n 500` | 710.5 | 1778.8 | 1833.8 | **2.6x** | 2356 / 1819 |
+| `diff HEAD~500 HEAD` | 295.1 | 544.8 | 474.4 | **1.6x** | 705 / 468 |
+| `status`, nothing changed | 21.1 | 45.3 | 26.2 | 1.2x | 61 / 36 |
+| `status`, 200 files changed | 22.2 | 47.3 | 27.3 | 1.2x | 65 / 38 |
+| `diff`, 200 files changed | 19.0 | 35.1 | 18.5 | 1.0x | 47 / 28 |
 
 A made-up large one (`dev/big_repo.py`): 50,000 files, 40,000 commits
 
 | | limen-git | on one thread | git | git / limen-git | processor time |
 |---|---|---|---|---|---|
-| `log` | 138.0 | 282.4 | 266.2 | **1.9x** | 311 / 265 |
-| `log --oneline` | 143.6 | 273.8 | 236.2 | **1.6x** | 316 / 235 |
-| `log -n 10` | 2.4 | - | 1.7 | 0.7x | 3 / 1 |
-| `log -p -n 500` | 71.0 | 127.5 | 68.3 | 1.0x | 191 / 68 |
-| `diff HEAD~500 HEAD` | 54.6 | 81.7 | 55.8 | 1.0x | 103 / 55 |
-| `status`, nothing changed | 67.9 | 139.5 | 52.0 | 0.8x | 218 / 80 |
-| `status`, 200 files changed | 68.0 | 141.1 | 53.0 | 0.8x | 218 / 84 |
-| `diff`, 200 files changed | 60.5 | 117.0 | 32.9 | 0.5x | 188 / 59 |
+| `log` | 177.8 | 336.6 | 267.2 | **1.5x** | 404 / 266 |
+| `log --oneline` | 157.8 | 325.5 | 234.7 | **1.5x** | 362 / 234 |
+| `log -n 10` | 2.6 | - | 1.8 | 0.7x | 3 / 1 |
+| `log -p -n 500` | 74.3 | 137.4 | 69.7 | 0.9x | 195 / 69 |
+| `diff HEAD~500 HEAD` | 58.7 | 90.0 | 57.5 | 1.0x | 116 / 57 |
+| `status`, nothing changed | 61.7 | 140.7 | 53.2 | 0.9x | 192 / 87 |
+| `status`, 200 files changed | 62.5 | 145.1 | 55.9 | 0.9x | 195 / 90 |
+| `diff`, 200 files changed | 56.6 | 126.1 | 34.9 | 0.6x | 169 / 68 |
 
 What to make of it:
 
@@ -48,9 +48,13 @@ What to make of it:
   That is where the wins come from: on one thread `log` is a little slower than
   git, though patches of limen-lang's history are still a little faster.
 - `status` and `diff` of the files on the disk look at every file. git asks
-  the system once for each. Limen's `Fs.info` opens the folder below the one
-  that was granted, looks at the file twice and closes the folder again, so
-  that no link leads out: four calls or more.
+  the system once for each. In Limen 0.9.22 `Fs.info` opens the folder the
+  file is in, looks at the file twice and closes the folder again, so that no
+  link leads out: four calls or more. What takes one call is on its way
+  ([limen-lang #440](https://github.com/AlfonsoCampodonico/limen-lang/pull/440)).
+- Files that moved are found by comparing each that went with each that came,
+  which several cores share well: 900 files moved and edited in one commit
+  take 410 ms here and 1,205 in git.
 - Times on such a machine move by a tenth or more from run to run, and
   `status` by more than that.
 
@@ -68,6 +72,9 @@ limen-git diff --cached [COMMIT]     # the index against a commit
 limen-git diff COMMIT COMMIT
 ```
 
+Files that moved are shown as such, as git does; `--no-renames` leaves that
+out in any of them.
+
 Start it in the folder that holds `.git`. The program is built with one grant,
 to read the folder it is started in (`fs=.:ro`). It can write nothing and
 reach no network, and the system's sandbox holds it to that.
@@ -76,15 +83,19 @@ reach no network, and the system's sandbox holds it to that.
 
 `dev/compare.py` holds it against git. `log`, `log --oneline` and `status`
 print the same bytes as `git log`, `git log --oneline` and
-`git status --porcelain --no-renames`. A diff can be right in more ways than
+`git status --porcelain`. A diff can be right in more ways than
 one: of the 8,015 files that limen-lang's last 300 commits changed, 7,664
 patches are git's to the byte. The other 351 put a change elsewhere, and
 `git apply` makes the same files of them. `dev/hard_repo.sh` makes a small
 repository of what is awkward to read, in SHA-1 and SHA-256.
 
+Which files moved, and how much of each is the same, is worked out as git
+does it. `dev/moved_repo.py` makes repositories where that is often a close
+call. git counts a last line with no line break at its end since version 2.44,
+and so does this, so an older git gives a few files another percentage.
+
 What it does not do:
 
-- Find files that moved: it is git with `--no-renames`.
 - See a change to a file's mode alone on the disk, since Limen does not tell
   whether a file can be run.
 - Look into submodules, or read your global gitignore, `.gitattributes`,
@@ -102,6 +113,7 @@ What it does not do:
 | `store.lmn`, `inflate.lmn` | objects, packs and their compression |
 | `repo.lmn` | refs, commits and the walk through them |
 | `index.lmn`, `changes.lmn`, `ignore.lmn` | which files differ |
+| `renames.lmn` | which of them moved |
 | `diff.lmn`, `patch.lmn`, `log.lmn` | lines compared, and what is printed |
 
 `ignore.lmn` and the search in `diff.lmn` come from

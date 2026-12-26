@@ -26,23 +26,20 @@ pub fn write(mut out: Bytes, mut r: repo.Repo, c: changes.Change, disk: Bool) ->
     let mut new_id = c.new
     if c.new_mode != 0 {
         if disk {
-            new = if changes.is_link(c.new_mode) {
-                (r.work.read_link(c.path).map_error(|e| e.message())?).to_bytes()
-            } else {
-                (r.work.read(c.path).map_error(|e| e.message())?).to_bytes()
-            }
+            new = on_disk(r, c)?
             new_id = store.name_of(new, r.wide)
-            if new_id == c.old && c.old_mode == c.new_mode { return Ok(()) }
+            if c.how == "M" && new_id == c.old && c.old_mode == c.new_mode { return Ok(()) }
         } else {
             new = side(mut r, c.new, c.new_mode)?
         }
     }
-    let (a, b) = (quoted("a/", c.path), quoted("b/", c.path))
+    let (a, b) = (quoted("a/", if c.how == "R" { c.from } else { c.path }), quoted("b/", c.path))
     text(mut out, "diff --git {a} {b}\n")
     if c.old_mode == 0 { text(mut out, "new file mode {octal(c.new_mode)}\n") }
     if c.new_mode == 0 { text(mut out, "deleted file mode {octal(c.old_mode)}\n") }
     let modes = c.old_mode != 0 && c.new_mode != 0 && c.old_mode != c.new_mode
     if modes { text(mut out, "old mode {octal(c.old_mode)}\nnew mode {octal(c.new_mode)}\n") }
+    if c.how == "R" { text(mut out, "similarity index {c.score}%\nrename from {quoted("", c.from)}\nrename to {quoted("", c.path)}\n") }
     if c.old == new_id { return Ok(()) }
     let from = if c.old_mode == 0 { nothing(mut r) } else { r.store.brief(c.old) }
     let to = if c.new_mode == 0 { nothing(mut r) } else { r.store.brief(new_id) }
@@ -54,9 +51,7 @@ pub fn write(mut out: Bytes, mut r: repo.Repo, c: changes.Change, disk: Bool) ->
         text(mut out, "Binary files {a} and {b} differ\n")
         return Ok(())
     }
-    // a name with a space in it ends in a tab, for `patch` to read
-    let tab = if c.path.contains(" ") { "\t" } else { "" }
-    text(mut out, "--- {a}{if c.old_mode == 0 { "" } else { tab }}\n+++ {b}{if c.new_mode == 0 { "" } else { tab }}\n")
+    text(mut out, "--- {a}{tab(a)}\n+++ {b}{tab(b)}\n")
     hunks(mut out, diff.compare(old, new))
     Ok(())
 }
@@ -68,7 +63,18 @@ fn nothing(mut r: repo.Repo) -> Str {
     "00000000000000000000000000000000".slice(0, r.store.digits())
 }
 
-fn side(mut r: repo.Repo, id: Bytes, mode: Int) -> Result[Bytes, Str] {
+// A name with a space in it ends in a tab, for `patch` to read.
+fn tab(name: Str) -> Str {
+    if name.contains(" ") { "\t" } else { "" }
+}
+
+// The new side of a change as it is among the files.
+pub fn on_disk(r: repo.Repo, c: changes.Change) -> Result[Bytes, Str] {
+    if changes.is_link(c.new_mode) { return Ok((r.work.read_link(c.path).map_error(|e| e.message())?).to_bytes()) }
+    Ok((r.work.read(c.path).map_error(|e| e.message())?).to_bytes())
+}
+
+pub fn side(mut r: repo.Repo, id: Bytes, mode: Int) -> Result[Bytes, Str] {
     if changes.is_module(mode) { return Ok("Subproject commit {hex.encode(id)}\n".to_bytes()) }
     r.store.read_as(id, 3)
 }

@@ -44,4 +44,8 @@ jobs:
           python3 dev/compare.py build/limen-git "$RUNNER_TEMP/hard"
           sh dev/hard_repo.sh "$RUNNER_TEMP/sha256" sha256
           python3 dev/compare.py build/limen-git "$RUNNER_TEMP/sha256"
+          for seed in 1 2 3; do
+            python3 dev/moved_repo.py "$RUNNER_TEMP/moved$seed" $seed 40
+            python3 dev/compare.py build/limen-git "$RUNNER_TEMP/moved$seed"
+          done
           python3 dev/compare.py build/limen-git .

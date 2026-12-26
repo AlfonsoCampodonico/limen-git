@@ -3,6 +3,7 @@
 // tables kept from one object to the next make it faster than the standard
 // `compress` for the many small objects a repository is made of.
 use compress
+use hex
 
 pub struct Inflater {
     // what the next bits of the stream mean: how long the code is (4 bits),
@@ -302,6 +303,8 @@ pub fn inflate(mut self: Inflater, src: Bytes, start: Int, size: Int, part: Bool
                 for i in at..<at + len { out[i] = out[i - back] }
             }
             at = at + len
+            // what comes next may go back further than was kept
+            if part && at == size { return Ok(out.slice(0, size)) }
         }
     }
     if part { return Ok(out.slice(0, at)) }
@@ -452,6 +455,16 @@ test "what the standard library compresses" {
             }
         }
     }
+}
+
+test "the start of a long run" {
+    // "blob 3000", a zero and 3000 times `a`, as git compresses it: what is
+    // repeated is further back than the part is long
+    let packed = hex.decode("78014bcac94f523036303060481c05a321301a02a321301a02a321301a02a321301a02a321301a02833e0400b70e7377") ?? panic("hex")
+    let data = "blob 3000\0".to_bytes() + bytes_of(97, 3000)
+    let mut z = new()
+    for n in 1..<data.len() { assert_eq(z.inflate(packed, 0, n, part: true), Ok(data.slice(0, n))) }
+    assert_eq(z.inflate(packed, 0, data.len()), Ok(data))
 }
 
 fn sample() -> Bytes {
