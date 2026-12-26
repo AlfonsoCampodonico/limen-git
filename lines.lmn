@@ -33,6 +33,9 @@ pub struct Diff {
 
 pub fn count(self: Side) -> Int { self.starts.len() - 1 }
 
+// The text of some of the lines.
+pub fn part(self: Side, from: Int, n: Int) -> Bytes { self.text.slice(self.starts[from], self.starts[from + n]) }
+
 // How many shared lines are cut on both sides of what changed: those printed
 // around it, and some for a change to slide along.
 fn spare() -> Int { 40 }
@@ -441,6 +444,188 @@ fn indent(self: Side, line: Int) -> (Int, Int) {
     (-1, 0)
 }
 
+// What changed as a merge sees it, as git's does: by the rarest lines that both
+// sides have first (its `histogram`), and with changes that could stand higher
+// or lower next to a change on the other side, or else as low as they go.
+pub fn matched(a: Bytes, b: Bytes) -> Diff {
+    let mut x: List[Int] = []
+    let mut y: List[Int] = []
+    let old = Side { text: a, starts: cut(a, 0, a.len(), mut x) }
+    let new = Side { text: b, starts: cut(b, 0, b.len(), mut y) }
+    let names = number(old, new, mut x, mut y)
+    Diff { old: old, new: new, before: 0, runs: matched_in(x, y, names) }
+}
+
+fn matched_in(x: List[Int], y: List[Int], names: Int) -> List[Run] {
+    let none = (0..<names).map(|_| 0)
+    let mut h = Rare { a: x, b: y, names: names, gone: x.map(|_| false), came: y.map(|_| false), first: none, times: none, next: x.map(|_| 0) }
+    h.walk(0, x.len(), 0, y.len())
+    let mut gone = h.gone
+    let mut came = h.came
+    settle_groups(x, mut gone, came)
+    settle_groups(y, mut came, gone)
+    gather(gone, came)
+}
+
+struct Rare {
+    a: List[Int],
+    b: List[Int],
+    names: Int,
+    gone: List[Bool],
+    came: List[Bool],
+    // of each different line, where it first is in the part of `a` at hand,
+    // plus one, and how often; and after each line, the next that is the same
+    first: List[Int],
+    times: List[Int],
+    next: List[Int],
+}
+
+// Lines that are more common than this on both sides are matched the plain way.
+fn common() -> Int { 64 }
+
+fn walk(mut self: Rare, a0: Int, a1: Int, b0: Int, b1: Int) {
+    let mut a0 = a0
+    let mut b0 = b0
+    while a0 < a1 && b0 < b1 {
+        let (from, to, at, common) = self.rarest(a0, a1, b0, b1)
+        if common {
+            let (all_a, all_b) = (self.a, self.b)
+            let (gone, came) = changed((a0..<a1).map(|i| all_a[i]), (b0..<b1).map(|i| all_b[i]), self.names)
+            for (i, g) in gone.with_index() { self.gone[a0 + i] = g }
+            for (i, c) in came.with_index() { self.came[b0 + i] = c }
+            return
+        }
+        if from == to { break }
+        self.walk(a0, from, b0, at)
+        a0 = to
+        b0 = at + to - from
+    }
+    for i in a0..<a1 { self.gone[i] = true }
+    for i in b0..<b1 { self.came[i] = true }
+}
+
+// The longest stretch of lines that both sides have around the rarest of
+// them: from where to where in `a`, and where in `b`. Or whether all that they
+// share is too common to tell.
+fn rarest(mut self: Rare, a0: Int, a1: Int, b0: Int, b1: Int) -> (Int, Int, Int, Bool) {
+    let mut i = a1
+    while i > a0 {
+        i = i - 1
+        let n = self.a[i]
+        self.next[i] = self.first[n]
+        self.first[n] = i + 1
+        self.times[n] = self.times[n] + 1
+    }
+    let mut best = (0, 0, 0)
+    let mut least = common() + 1
+    let mut shared = false
+    let mut j = b0
+    while j < b1 {
+        let n = self.b[j]
+        let mut after = j + 1
+        let times = self.times[n]
+        if times > 0 { shared = true }
+        if times > 0 && times <= least {
+            let mut at = self.first[n] - 1
+            while at >= 0 {
+                let mut from = at
+                let mut to = at + 1
+                let mut rare = times
+                while from > a0 && at - from < j - b0 && self.a[from - 1] == self.b[j - (at - from) - 1] {
+                    from = from - 1
+                    if rare > 1 { rare = rare.min(self.times[self.a[from]]) }
+                }
+                while to < a1 && j + to - at < b1 && self.a[to] == self.b[j + to - at] {
+                    if rare > 1 { rare = rare.min(self.times[self.a[to]]) }
+                    to = to + 1
+                }
+                after = after.max(j + to - at)
+                if best.1 - best.0 < to - from || rare < least {
+                    best = (from, to, j - (at - from))
+                    least = rare
+                }
+                at = self.next[at] - 1
+                while at >= 0 && at < to { at = self.next[at] - 1 }
+            }
+        }
+        j = after
+    }
+    for k in a0..<a1 {
+        self.first[self.a[k]] = 0
+        self.times[self.a[k]] = 0
+    }
+    (best.0, best.1, best.2, shared && least > common())
+}
+
+// A stretch of changed lines on one side, empty between two that did not.
+struct Group {
+    from: Int,
+    to: Int,
+}
+
+fn after(on: List[Bool], g: Group) -> Group {
+    let mut to = g.to + 1
+    while to < on.len() && on[to] { to = to + 1 }
+    Group { from: g.to + 1, to: to }
+}
+
+fn ahead(on: List[Bool], g: Group) -> Group {
+    let mut from = g.from - 1
+    while from > 0 && on[from - 1] { from = from - 1 }
+    Group { from: from, to: g.from - 1 }
+}
+
+// Moves each stretch of changed lines as far down as it goes, or to the last
+// place next to a change on the other side. Those it runs into join it.
+fn settle_groups(ids: List[Int], mut on: List[Bool], other: List[Bool]) {
+    let mut g = after(on, Group { from: 0, to: -1 })
+    let mut o = after(other, Group { from: 0, to: -1 })
+    while true {
+        if g.to > g.from {
+            let mut highest = 0
+            let mut beside = -1
+            while true {
+                let size = g.to - g.from
+                beside = -1
+                while raise(ids, mut on, mut g) { o = ahead(other, o) }
+                highest = g.to
+                if o.to > o.from { beside = g.to }
+                while lower(ids, mut on, mut g) {
+                    o = after(other, o)
+                    if o.to > o.from { beside = g.to }
+                }
+                if size == g.to - g.from { break }
+            }
+            if g.to != highest && beside != -1 {
+                while o.to == o.from && raise(ids, mut on, mut g) { o = ahead(other, o) }
+            }
+        }
+        if g.to >= on.len() { break }
+        g = after(on, g)
+        o = after(other, o)
+    }
+}
+
+fn raise(ids: List[Int], mut on: List[Bool], mut g: Group) -> Bool {
+    if g.from == 0 || ids[g.from - 1] != ids[g.to - 1] { return false }
+    g.from = g.from - 1
+    g.to = g.to - 1
+    on[g.from] = true
+    on[g.to] = false
+    while g.from > 0 && on[g.from - 1] { g.from = g.from - 1 }
+    true
+}
+
+fn lower(ids: List[Int], mut on: List[Bool], mut g: Group) -> Bool {
+    if g.to >= on.len() || ids[g.from] != ids[g.to] { return false }
+    on[g.from] = false
+    on[g.to] = true
+    g.from = g.from + 1
+    g.to = g.to + 1
+    while g.to < on.len() && on[g.to] { g.to = g.to + 1 }
+    true
+}
+
 // What a list of changes makes of the old side.
 fn applied(d: Diff) -> Bytes {
     let mut out = d.old.text.slice(0, d.old.starts[0])
@@ -468,6 +653,7 @@ test "changes lead from one text to the other" {
         }
         let d = compare(sides[0], sides[1])
         assert_eq(applied(d), sides[1])
+        assert_eq(applied(matched(sides[0], sides[1])), sides[1])
         if sides[0] == sides[1] { assert(d.runs.is_empty()) }
     }
 }

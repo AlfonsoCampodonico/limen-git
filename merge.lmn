@@ -1,0 +1,240 @@
+// Two changes to one file put together, as git's merge does it, line by line.
+// Everything here only computes. It uses only Limen's library and lines.lmn,
+// so another program can take both files as they are.
+use lines
+
+// What was made of two changed copies of a file.
+pub struct Merged {
+    pub base: lines.Side,
+    pub ours: lines.Side,
+    pub theirs: lines.Side,
+    // what differs, in order; the lines between are those of `ours`
+    pub parts: List[Part],
+}
+
+// Lines that one side changed, or both. Each is where it starts, counted from
+// 0, and how many lines it is long.
+pub struct Part {
+    // `ours` or `theirs` for what only one side changed, `same` where both did
+    // the same, `conflict` where they did not
+    pub kind: Str,
+    // when a conflict was cut into several, all of them have all of its base
+    pub base: (Int, Int),
+    pub ours: (Int, Int),
+    pub theirs: (Int, Int),
+}
+
+pub fn is_clean(self: Merged) -> Bool { !self.parts.any(|p| p.kind == "conflict") }
+
+// The names to put beside the sides of a conflict.
+pub struct Names {
+    pub ours: Str,
+    pub theirs: Str,
+    pub base: Str,
+    // whether to show what both began with too, `merge.conflictStyle` diff3
+    pub all: Bool,
+}
+
+pub fn texts(base: Bytes, ours: Bytes, theirs: Bytes, all: Bool = false) -> Merged {
+    let a = lines.matched(base, ours)
+    let b = lines.matched(base, theirs)
+    let mut m = Merged { base: a.old, ours: a.new, theirs: b.new, parts: [] }
+    let (x, y) = (a.runs, b.runs)
+    let mut i = 0
+    let mut j = 0
+    while i < x.len() && j < y.len() {
+        let (p, q) = (x[i], y[j])
+        if p.a + p.n < q.a {
+            m.add("ours", (p.a, p.n), (p.b, p.m), (q.b - q.a + p.a, p.n))
+            i = i + 1
+            continue
+        }
+        if q.a + q.n < p.a {
+            m.add("theirs", (q.a, q.n), (p.b - p.a + q.a, q.n), (q.b, q.m))
+            j = j + 1
+            continue
+        }
+        if p.a != q.a || p.n != q.n || p.m != q.m || !same(m.ours, p.b, m.theirs, q.b, p.m) {
+            // from where the first starts to where the last ends
+            let from = p.a.min(q.a)
+            let to = (p.a + p.n).max(q.a + q.n)
+            let (of, tf) = (p.b - p.a + from, q.b - q.a + from)
+            m.add("conflict", (from, to - from), (of, p.b + p.m + to - p.a - p.n - of), (tf, q.b + q.m + to - q.a - q.n - tf))
+        }
+        let (end, other) = (p.a + p.n, q.a + q.n)
+        if end >= other { j = j + 1 }
+        if other >= end { i = i + 1 }
+    }
+    let more = (m.ours.count() - m.base.count(), m.theirs.count() - m.base.count())
+    for p in x.skip(i) { m.add("ours", (p.a, p.n), (p.b, p.m), (p.a + more.1, p.n)) }
+    for q in y.skip(j) { m.add("theirs", (q.a, q.n), (q.a + more.0, q.n), (q.b, q.m)) }
+    // with the base shown there is nothing to cut out of a conflict
+    if !all { m.cut_up() }
+    m
+}
+
+fn same(a: lines.Side, i: Int, b: lines.Side, j: Int, n: Int) -> Bool { a.part(i, n) == b.part(j, n) }
+
+fn add(mut self: Merged, kind: Str, base: (Int, Int), ours: (Int, Int), theirs: (Int, Int)) {
+    let k = self.parts.len() - 1
+    if k >= 0 {
+        let last = self.parts[k]
+        // next to each other they are one
+        if ours.0 <= last.ours.0 + last.ours.1 || theirs.0 <= last.theirs.0 + last.theirs.1 {
+            self.parts[k] = Part {
+                kind: if last.kind == kind { kind } else { "conflict" },
+                base: (last.base.0, base.0 + base.1 - last.base.0),
+                ours: (last.ours.0, ours.0 + ours.1 - last.ours.0),
+                theirs: (last.theirs.0, theirs.0 + theirs.1 - last.theirs.0),
+            }
+            return
+        }
+    }
+    self.parts.push(Part { kind: kind, base: base, ours: ours, theirs: theirs })
+}
+
+// Leaves out of the conflicts what both sides have, unless that would be three
+// lines or less between two of them.
+fn cut_up(mut self: Merged) {
+    let mut out: List[Part] = []
+    for p in self.parts {
+        if p.kind != "conflict" || p.ours.1 == 0 || p.theirs.1 == 0 {
+            out.push(p)
+            continue
+        }
+        let runs = lines.matched(self.ours.part(p.ours.0, p.ours.1), self.theirs.part(p.theirs.0, p.theirs.1)).runs
+        if runs.is_empty() { out.push({ p with kind: "same" }) }
+        for r in runs { out.push({ p with ours: (p.ours.0 + r.a, r.n), theirs: (p.theirs.0 + r.b, r.m) }) }
+    }
+    self.parts = []
+    for p in out {
+        let k = self.parts.len() - 1
+        if k >= 0 && p.kind == "conflict" && self.parts[k].kind == "conflict" && p.ours.0 - self.parts[k].ours.0 - self.parts[k].ours.1 <= 3 {
+            let last = self.parts[k]
+            self.parts[k].ours = (last.ours.0, p.ours.0 + p.ours.1 - last.ours.0)
+            self.parts[k].theirs = (last.theirs.0, p.theirs.0 + p.theirs.1 - last.theirs.0)
+            self.parts[k].base = (last.base.0, p.base.0 + p.base.1 - last.base.0)
+        } else { self.parts.push(p) }
+    }
+}
+
+// The file as git leaves it, with marks around what is in conflict.
+pub fn text(self: Merged, names: Names) -> Bytes {
+    let mut out = bytes([])
+    let mut at = 0
+    for p in self.parts {
+        if p.kind == "same" { continue }
+        out.push_all(self.ours.part(at, p.ours.0 - at))
+        at = p.ours.0 + p.ours.1
+        match p.kind {
+            "ours" => out.push_all(self.ours.part(p.ours.0, p.ours.1)),
+            "theirs" => out.push_all(self.theirs.part(p.theirs.0, p.theirs.1)),
+            _ => {
+                let end = if self.windows(p) { "\r\n" } else { "\n" }
+                out.push_all("<<<<<<< {names.ours}{end}".to_bytes())
+                put(mut out, self.ours, p.ours, end)
+                if names.all {
+                    out.push_all("|||||||{if names.base == "" { "" } else { " " }}{names.base}{end}".to_bytes())
+                    put(mut out, self.base, p.base, end)
+                }
+                out.push_all("======={end}".to_bytes())
+                put(mut out, self.theirs, p.theirs, end)
+                out.push_all(">>>>>>> {names.theirs}{end}".to_bytes())
+            },
+        }
+    }
+    out.push_all(self.ours.part(at, self.ours.count() - at))
+    out
+}
+
+fn put(mut out: Bytes, side: lines.Side, part: (Int, Int), end: Str) {
+    let b = side.part(part.0, part.1)
+    out.push_all(b)
+    // the last line of a file may have no end
+    if !b.is_empty() && b[b.len() - 1] != 10 { out.push_all(end.to_bytes()) }
+}
+
+// Whether the marks of a conflict are to have Windows line ends, as the lines
+// before it do.
+fn windows(self: Merged, p: Part) -> Bool {
+    let ours = ends_so(self.ours, (p.ours.0 - 1).max(0))
+    if ours == Some(false) { return false }
+    let theirs = ends_so(self.theirs, (p.theirs.0 - 1).max(0))
+    if theirs == Some(false) { return false }
+    ends_so(self.base, 0) ?? false
+}
+
+fn ends_so(side: lines.Side, at: Int) -> Option[Bool] {
+    let n = side.count()
+    if n == 0 { return None }
+    let is = |k: Int| {
+        let b = side.part(k, 1)
+        b.len() > 1 && b[b.len() - 2] == 13
+    }
+    let b = side.part(at, 1)
+    if at < n - 1 || b[b.len() - 1] == 10 { return Some(is(at)) }
+    if at == 0 { None } else { Some(is(at - 1)) }
+}
+
+// A file as a person is to be shown it: what is settled, and between that the
+// conflicts.
+pub struct Piece {
+    // the text when it is settled
+    pub settled: Option[Bytes],
+    // else the lines in question, as in `Part`
+    pub base: (Int, Int),
+    pub ours: (Int, Int),
+    pub theirs: (Int, Int),
+}
+
+pub fn pieces(self: Merged) -> List[Piece] {
+    let none = (0, 0)
+    let mut out: List[Piece] = []
+    let mut text = bytes([])
+    let mut at = 0
+    for p in self.parts {
+        if p.kind == "same" { continue }
+        text.push_all(self.ours.part(at, p.ours.0 - at))
+        at = p.ours.0 + p.ours.1
+        if p.kind == "ours" { text.push_all(self.ours.part(p.ours.0, p.ours.1)) }
+        if p.kind == "theirs" { text.push_all(self.theirs.part(p.theirs.0, p.theirs.1)) }
+        if p.kind == "conflict" {
+            if !text.is_empty() { out.push(Piece { settled: Some(text), base: none, ours: none, theirs: none }) }
+            text = bytes([])
+            out.push(Piece { settled: None, base: p.base, ours: p.ours, theirs: p.theirs })
+        }
+    }
+    text.push_all(self.ours.part(at, self.ours.count() - at))
+    if !text.is_empty() { out.push(Piece { settled: Some(text), base: none, ours: none, theirs: none }) }
+    out
+}
+
+// Whether a file is not text, which cannot be merged by its lines.
+pub fn is_binary(b: Bytes) -> Bool {
+    for i in 0..<b.len().min(8000) {
+        if b[i] == 0 { return true }
+    }
+    false
+}
+
+fn merged(a: Str, b: Str, c: Str) -> Str { texts(a.to_bytes(), b.to_bytes(), c.to_bytes()).text(Names { ours: "o", theirs: "t", base: "", all: false }).to_str() }
+
+test "changes in different places come together" {
+    assert_eq(merged("1\n2\n3\n4\n5\n", "one\n2\n3\n4\n5\n", "1\n2\n3\n4\nfive\n"), "one\n2\n3\n4\nfive\n")
+    assert_eq(merged("1\n2\n3\n", "1\n3\n", "1\n3\n"), "1\n3\n")
+}
+
+test "changes in the same place are in conflict" {
+    assert_eq(merged("1\n2\n3\n", "1\nb\n3\n", "1\nc\n3\n"), "1\n<<<<<<< o\nb\n=======\nc\n>>>>>>> t\n3\n")
+    assert_eq(merged("", "a", "b"), "<<<<<<< o\na\n=======\nb\n>>>>>>> t\n")
+    assert_eq(merged("1\r\n2\r\n", "1\r\na\r\n", "1\r\nb\r\n"), "1\r\n<<<<<<< o\r\na\r\n=======\r\nb\r\n>>>>>>> t\r\n")
+}
+
+test "a conflict is told with its lines" {
+    let m = texts("1\n2\n3\n".to_bytes(), "0\n1\nb\n3\n".to_bytes(), "1\nc\nd\n3\n".to_bytes())
+    let p = m.pieces()
+    assert_eq(p.len(), 3)
+    assert_eq(p[0].settled, Some("0\n1\n".to_bytes()))
+    assert_eq((p[1].base, p[1].ours, p[1].theirs), ((1, 1), (2, 1), (1, 2)))
+    assert_eq(p[2].settled, Some("3\n".to_bytes()))
+}

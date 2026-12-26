@@ -190,11 +190,12 @@ What it does not do:
 | `renames.lmn` | which of them moved |
 | `write.lmn` | objects, the index, trees, commits, branches and worktrees written; it uses only Limen's library, for other programs to copy |
 | `turn.lmn` | the files of a worktree taken from one commit to another; to copy with `write.lmn` |
+| `merge.lmn` | two changes to one file put together |
 | `stage.lmn`, `branches.lmn`, `worktrees.lmn` | the commands that write |
 | `settings.lmn`, `attributes.lmn` | who you are, and what git would do to a file |
-| `diff.lmn`, `patch.lmn`, `log.lmn` | lines compared, and what is printed |
+| `lines.lmn`, `patch.lmn`, `log.lmn` | lines compared, and what is printed |
 
-`ignore.lmn` and the search in `diff.lmn` come from
+`ignore.lmn` and the search in `lines.lmn` come from
 [limen-code](https://github.com/AlfonsoCampodonico/limen-code).
 
 ## Licence
