@@ -131,12 +131,25 @@ pub fn remove(d: stage.Desk, reach: places.Reach, given: Str, force: Int) -> Res
     if d.r.reach.path == t.path || d.r.reach.path.starts_with("{t.path}/") { return Err("{t.path} is where this was started; go somewhere else to remove it") }
     let to = reach.folder(t.path)
     if !to.exists("") { return write.forget_tree(d.w, t.path) }
+    if !points_back(d, reach, t.path) { return Err("{t.path} is not removed: its .git leads to other git data than this repository's own of it") }
     if force == 0 {
         let left = pending(d.r.reach, t.path)?
         if left > 0 { return Err("{t.path} has {left} {if left == 1 { "file" } else { "files" }} with something that is not committed; give --force to remove it all the same") }
     }
     write.remove_tree(d.w, to, locked_too: force > 1)?
     in_parent(reach, t.path, |fs, name| fs.remove(name)).map_error(|e| "{t.path}: {e.message()}")
+}
+
+// Whether the folder of a worktree is still this repository's. Another one can
+// have made a worktree in its place since, even under the same name.
+fn points_back(d: stage.Desk, reach: places.Reach, path: Str) -> Bool {
+    let at = match reach.open(path) {
+        Ok(Some(at)) => at,
+        _ => { return false },
+    }
+    let real = |fs: Fs, path: Str| fs.full_path("") ?? path
+    let own = (at.git.read("gitdir") ?? "").trim()
+    real(at.shared, at.shared_path) == real(d.r.at.shared, d.r.at.shared_path) && own != "" && places.join(at.git_path, own) == "{path}/.git"
 }
 
 // How many files of a worktree are not as they were committed.

@@ -898,8 +898,9 @@ fn fill(to: Fs, files: List[File], read: fn(List[Bytes]) -> Result[List[Bytes], 
 
 // Removes the worktree in the folder `to`, with all that is in it, and what
 // the repository has of it. The folder itself is left, empty. Whether anything
-// in it is not committed is for the caller to look at first. One that is
-// locked stays, unless `locked_too`.
+// in it is not committed is for the caller to look at first, and so is whether
+// its `.git` leads to `w.shared` at all: another repository can have a worktree
+// of the same name there. One that is locked stays, unless `locked_too`.
 pub fn remove_tree(w: Where, to: Fs, locked_too: Bool = false) -> Result[(), Str] {
     let text = (to.read(".git") ?? "").trim()
     let at = text.last_index_of("/worktrees/") ?? -1

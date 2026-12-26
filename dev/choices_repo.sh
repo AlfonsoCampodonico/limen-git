@@ -86,4 +86,10 @@ printf '#!/bin/sh\n' > .git/hooks/post-checkout; chmod +x .git/hooks/post-checko
 refuses 'the hook of a worktree' 'post-checkout' worktree add ../b; "$tool" worktree add --no-verify ../b > /dev/null && say 'past it'
 [ -z "$(git -C ../b status --porcelain)" ] || fail 'the worktree has changes'
 refuses 'from inside' 'no worktree' worktree remove ../c
+# another repository's worktree, of the same name, where this one had its own
+rm -rf ../b; git init -q ../second; git -C ../second commit -q --allow-empty -m one; git -C ../second worktree add -q ../b
+echo mine > ../b/mine; refuses 'the worktree of another' 'other git data' worktree remove --force ../b
+[ -e ../b/mine ] && [ -e .git/worktrees/b ] && git -C ../b status > /dev/null && say 'both left as they were' || fail 'something is gone'
+rm -rf ../b; "$tool" worktree remove ../b && [ ! -e .git/worktrees/b ] && [ -e ../second/.git/worktrees/b ] && say 'forgotten once gone'
+
 git fsck --strict > /dev/null 2>&1 && say 'git finds nothing wrong'
