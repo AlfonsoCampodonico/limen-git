@@ -19,12 +19,12 @@ fn main(root: Root) -> Result[(), Str] {
     // all but the commands that write have only this
     let reach = places.reach(here.read_only(), disk.read_only())
     let mut r = repo.open(reach, reach.find(reach.path)?)?
-    if let Ok(all) = settings.read(r, root.env) { r.reach = r.reach.ignoring(settings.ignores(r, root.env, all)) }
     let rest = args.skip(1)
-    let desk = || stage.desk(r, places.reach(here, disk), root.env, root.clock)
+    let few = args.get(0) != Some("worktree") && rest.len() <= 8 && !rest.any(|a| a.starts_with("-"))
+    let desk = || stage.desk(r, places.reach(here, disk), root.env, root.clock, few: few)
     match args.get(0) ?? "" {
         "log" => show_log(root.stdout, mut r, rest),
-        "status" => show_status(root.stdout, mut r, rest),
+        "status" => show_status(root.stdout, own(r, root.env), rest),
         "diff" => show_diff(root.stdout, mut r, rest),
         "worktree" => match rest.get(0) ?? "" {
             "add" => make_tree(root.stdout, desk()?, places.reach(here, disk), rest.skip(1)),
@@ -36,6 +36,12 @@ fn main(root: Root) -> Result[(), Str] {
         "commit" => commit(root.stdout, desk()?, rest),
         _ => Err(usage()),
     }
+}
+
+// The repository with what a person ignores everywhere.
+fn own(r: repo.Repo, env: Env) -> repo.Repo {
+    let Ok(all) = settings.read(r, env) else { return r }
+    { r with reach: r.reach.ignoring(settings.ignores(r, env, all)) }
 }
 
 fn usage() -> Str {
@@ -140,7 +146,7 @@ fn show_log(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
         from.push(h)
     }
     let ends = r.shallow()
-    if patches || short { r.store.warm() }
+    if (patches || short) && most > 16 { r.store.warm() }
     let mut w = r.walk(from)?
     // commits are written by several tasks at once, a batch at a time: small
     // ones first, for whoever reads only the start
@@ -157,6 +163,13 @@ fn show_log(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
         n = n + batch.len()
         let shared = r
         let start = first
+        if batch.len() <= if patches { 1 } else { 64 } {
+            // not worth starting tasks for
+            out.write((write_commits(shared, batch, short, patches, moves, start)?).to_str())
+            first = false
+            size = 512
+            continue
+        }
         let texts = group g {
             for (k, piece) in batch.chunks(((batch.len() + 15) / 16).max(16)).with_index() {
                 g.go(|| write_commits(shared, piece, short, patches, moves, start && k == 0))
@@ -196,7 +209,8 @@ fn write_commits(shared: repo.Repo, commits: List[repo.Commit], short: Bool, pat
 }
 
 // As `git status --porcelain`.
-fn show_status(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+fn show_status(out: Stdout, r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+    let mut r = r
     for a in args {
         if a != "--no-renames" { return Err("status does not know {a}") }
     }

@@ -26,15 +26,17 @@ pub struct Desk {
 
 // `reach` may write; only the folders of the repository's git data are taken
 // from it.
-pub fn desk(r: repo.Repo, reach: places.Reach, env: Env, clock: Clock) -> Result[Desk, Str] {
+// `few` is for what will ask for few objects.
+pub fn desk(r: repo.Repo, reach: places.Reach, env: Env, clock: Clock, few: Bool = false) -> Result[Desk, Str] {
+    let all = settings.read(r, env)?
+    let r = { r with reach: r.reach.ignoring(settings.ignores(r, env, all)) }
     let mut store = r.store.fork()
-    store.warm()
+    if !few { store.warm() }
     let has = |id: Bytes| {
         let mut s = store.fork()
         let (pack, _) = s.find(id)
         pack >= 0
     }
-    let all = settings.read(r, env)?
     let keep = config.get(all, "core", "", "logallrefupdates")
     let w = write.Where {
         git: reach.folder(r.at.git_path),
@@ -93,12 +95,7 @@ pub fn add(self: Desk, given: List[Str], known_only: Bool) -> Result[(), Str] {
 
 fn save(self: Desk, puts: List[write.Put], drops: List[Str]) -> Result[(), Str] {
     if puts.is_empty() && drops.is_empty() { return Ok(()) }
-    let mut s = write.open(self.w)?
-    if let Err(e) = s.change(puts, drops) {
-        s.abandon()
-        return Err(e)
-    }
-    s.save()
+    write.put(self.w, puts, drops)
 }
 
 // What is to be staged.
@@ -111,9 +108,9 @@ struct Gathered {
 
 fn gather(self: Desk, given: List[Str], known_only: Bool) -> Result[Gathered, Str] {
     let r = self.r
-    let known = index.read(r.git, r.wide)?
     // for files that are there and named, the others need no look
-    if !known_only && let Some(g) = self.named(given, known)? { return Ok(g) }
+    if !known_only && let Some(g) = self.named(given)? { return Ok(g) }
+    let known = index.read(r.git, r.wide)?
     let disk = changes.disk(r, known, !known_only)?
     let mut take: Map[Str, changes.Change] = map()
     let mut new: Map[Str, Bool] = map()
@@ -166,7 +163,7 @@ fn gather(self: Desk, given: List[Str], known_only: Bool) -> Result[Gathered, St
 
 // The same when each of what is given is a file or a link on the disk, `None`
 // when one is not.
-fn named(self: Desk, given: List[Str], known: index.Index) -> Result[Option[Gathered], Str] {
+fn named(self: Desk, given: List[Str]) -> Result[Option[Gathered], Str] {
     let r = self.r
     let mut paths: Map[Str, Bool] = map()
     for text in given {
@@ -174,6 +171,7 @@ fn named(self: Desk, given: List[Str], known: index.Index) -> Result[Option[Gath
         if path == "" || path.ends_with("/") || r.work.read_link(path).is_err() && !(r.work.info(path).map(|i| i.is_file) ?? false) { return Ok(None) }
         paths[path] = true
     }
+    let known = index.read(r.git, r.wide, trees: false)?
     let mut todo: List[(Str, Option[changes.Change])] = []
     for path in paths.keys() {
         if let Some(f) = known.find(path) {
@@ -194,6 +192,7 @@ fn named(self: Desk, given: List[Str], known: index.Index) -> Result[Option[Gath
 fn keep_all(self: Desk, todo: List[(Str, Option[changes.Change])]) -> Result[List[write.Put], Str] {
     let r = self.r
     let rules = attributes.open(r, self.settings, settings.attributes(r, self.env, self.settings))
+    if todo.len() <= 8 { return keep(r, self.w, rules, todo, self.now) }
     let found = group g {
         for (k, piece) in todo.chunks((todo.len() / 32).max(8)).with_index() {
             let w = { self.w with tag: "{self.w.tag}-{k}" }

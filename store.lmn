@@ -34,6 +34,8 @@ struct Pack {
     path: Str,
     fan: Bytes,
     count: Int,
+    // how many parts of its index were read
+    parts: Int,
     // names, and where the objects are, by first byte
     names: List[Bytes],
     places: List[Bytes],
@@ -64,33 +66,41 @@ fn open_pack(git: Fs, path: Str) -> Option[Pack] {
     let Ok(info) = git.info("{path}.pack") else { return None }
     let none = (0..<256).map(|_| bytes([]))
     let windows = (0..<info.size / window() + 1).map(|_| bytes([]))
-    Some(Pack { path: path, fan: head, count: head.u32_be(1028).to_int(), names: none, places: none, size: info.size, windows: windows })
+    Some(Pack { path: path, fan: head, count: head.u32_be(1028).to_int(), parts: 0, names: none, places: none, size: info.size, windows: windows })
 }
 
 fn range(self: Pack, first: Int) -> (Int, Int) {
     (if first == 0 { 0 } else { self.fan.u32_be(4 + first * 4).to_int() }, self.fan.u32_be(8 + first * 4).to_int())
 }
 
-// Reads the part of a pack's index with the names that start with a byte.
+// Reads the part of a pack's index with the names that start with a byte, or
+// all of a small one once a few parts were asked for.
 fn load(mut self: Store, i: Int, first: Int) {
+    self.packs[i].parts = self.packs[i].parts + 1
+    if self.packs[i].parts > 12 && self.packs[i].count < whole() { self.load_all(i) } else { self.load_part(i, first) }
+}
+
+fn load_part(mut self: Store, i: Int, first: Int) {
     let wide = self.wide
     let p = self.packs[i]
     let path = "{p.path}.idx"
     let places = 1032 + p.count * (wide + 4)
-    if p.count < whole() {
-        // the whole of a small one at once
-        let all = self.git.read_at(path, 0, places + p.count * 4) ?? bytes([])
-        if all.len() < places + p.count * 4 { return }
-        for b in 0..<256 {
-            let (lo, hi) = p.range(b)
-            self.packs[i].names[b] = all.slice(1032 + lo * wide, 1032 + hi * wide)
-            self.packs[i].places[b] = all.slice(places + lo * 4, places + hi * 4)
-        }
-        return
-    }
     let (lo, hi) = p.range(first)
     self.packs[i].names[first] = self.git.read_at(path, 1032 + lo * wide, (hi - lo) * wide) ?? bytes([])
     self.packs[i].places[first] = self.git.read_at(path, places + lo * 4, (hi - lo) * 4) ?? bytes([])
+}
+
+fn load_all(mut self: Store, i: Int) {
+    let wide = self.wide
+    let p = self.packs[i]
+    let places = 1032 + p.count * (wide + 4)
+    let all = self.git.read_at("{p.path}.idx", 0, places + p.count * 4) ?? bytes([])
+    if all.len() < places + p.count * 4 { return }
+    for b in 0..<256 {
+        let (lo, hi) = p.range(b)
+        self.packs[i].names[b] = all.slice(1032 + lo * wide, 1032 + hi * wide)
+        self.packs[i].places[b] = all.slice(places + lo * 4, places + hi * 4)
+    }
 }
 
 // Where names of a sorted part stop being below this one.
@@ -154,7 +164,7 @@ pub fn commits_from(mut self: Store, pack: Int, places: List[Int]) -> Int {
 pub fn warm(mut self: Store) {
     self.find_folders()
     for i in 0..<self.packs.len() {
-        if self.packs[i].count < whole() { self.load(i, 0) }
+        if self.packs[i].count < whole() { self.load_all(i) }
     }
 }
 
@@ -166,17 +176,41 @@ fn find_folders(mut self: Store) {
     }
 }
 
-// The index of a pack with fewer objects than this is read at once.
+// The index of a pack with fewer objects than this may be read at once.
 fn whole() -> Int { 400000 }
 
-// Where the objects of a pack start, in the order they are there.
-pub fn order(mut self: Store, pack: Int) -> List[Int] {
+// Where the objects of a pack start, as its index has them: by name.
+pub fn starts(self: Store, pack: Int) -> Bytes {
     let p = self.packs[pack]
-    let from = 1032 + p.count * (self.wide + 4)
-    let b = self.git.read_at("{p.path}.idx", from, p.count * 4) ?? bytes([])
-    if b.len() < p.count * 4 { return [] }
-    (0..<p.count).map(|i| b.u32_be(i * 4).to_int()).sort()
+    let b = self.git.read_at("{p.path}.idx", 1032 + p.count * (self.wide + 4), p.count * 4) ?? bytes([])
+    if b.len() < p.count * 4 { bytes([]) } else { b }
 }
+
+// The first `n` of them from a place in the pack on, in the order they are
+// there.
+pub fn next_of(starts: Bytes, at: Int, n: Int) -> List[Int] {
+    // not all are put in order: only those that are likely to be among them
+    let mut span = n * 512
+    while true {
+        let end = at + span
+        let mut out: List[Int] = []
+        let mut more = false
+        let mut i = 0
+        while i < starts.len() {
+            let here = starts.u32_be(i).to_int()
+            if here >= at {
+                if here < end { out.push(here) } else { more = true }
+            }
+            i = i + 4
+        }
+        if out.len() >= n || !more { return out.sort().take(n) }
+        span = span * 4
+    }
+    []
+}
+
+// How many objects are in a pack.
+pub fn count_in(self: Store, pack: Int) -> Int { self.packs[pack].count }
 
 pub fn read_as(mut self: Store, id: Bytes, kind: Int) -> Result[Bytes, Str] {
     let o = self.read(id)?

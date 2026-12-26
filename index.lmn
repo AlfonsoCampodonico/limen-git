@@ -36,7 +36,8 @@ pub struct Known {
     pub coming: Bool,
 }
 
-pub fn read(git: Fs, wide: Int) -> Result[Index, Str] {
+// Without `trees` it is read faster, and nothing is known of whole folders.
+pub fn read(git: Fs, wide: Int, trees: Bool = true) -> Result[Index, Str] {
     let none = bytes([])
     let Ok(info) = git.info("index") else { return Ok(Index { data: none, wide: wide, pieces: [], trees: map(), written: 0, modules: false }) }
     let file = (git.read("index").map_error(|e| e.message())?).to_bytes()
@@ -69,19 +70,19 @@ pub fn read(git: Fs, wide: Int) -> Result[Index, Str] {
     }
     if some > 0 { pieces.push(Piece { at: start, count: some }) }
     if version == 4 { i = end }
-    let mut trees: Map[Str, Bytes] = map()
+    let mut known: Map[Str, Bytes] = map()
     while i + 8 + wide <= file.len() {
         let name = file.u32_be(i).to_int()
         let size = file.u32_be(i + 4).to_int()
         i = i + 8
         if name == 0x6c696e6b { return Err("this repository uses a split index, which is not read yet") }
-        if name == 0x54524545 && i + size <= file.len() {
-            let _ = tree(file, i, i + size, wide, "", mut trees)
+        if trees && name == 0x54524545 && i + size <= file.len() {
+            let _ = tree(file, i, i + size, wide, "", mut known)
         }
         i = i + size
     }
     // read by every task: counting who holds it would have them wait
-    Ok(Index { data: arena.forever(b), wide: wide, pieces: pieces, trees: trees, written: info.modified_ms.value(), modules: modules })
+    Ok(Index { data: arena.forever(b), wide: wide, pieces: pieces, trees: known, written: info.modified_ms.value(), modules: modules })
 }
 
 // Where an entry's path starts.

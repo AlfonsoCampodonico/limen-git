@@ -25,18 +25,21 @@ struct Ahead {
     asked: Int,
     hits: Int,
     pack: Int,
-    order: List[Int],
+    // where the objects of that pack start
+    starts: Bytes,
     // by place in the pack
     got: Map[Int, Commit],
-    // how many the next batch reads, 0 when it has turned out not to help
+    // how many the next batch reads, 0 for none, and how many are to be asked
+    // for before one
     size: Int,
+    wait: Int,
 }
 
 pub fn open(reach: places.Reach, at: places.Places) -> Result[Repo, Str] {
     if config.get(at.config, "extensions", "", "refstorage").to_lower() == "reftable" { return Err("this repository keeps its branches in a reftable, which is not read yet") }
     if at.shared.exists("objects/info/alternates") { return Err("this repository borrows objects from another one, which is not read yet") }
     let wide = if config.get(at.config, "extensions", "", "objectformat").to_lower() == "sha256" { 32 } else { 20 }
-    Ok(Repo { work: at.work, git: at.git, at: at, reach: reach, store: store.open(at.shared, wide), wide: wide, modes: config.get(at.config, "core", "", "filemode").to_lower() != "false", ahead: Ahead { asked: 0, hits: 0, pack: -1, order: [], got: map(), size: 2048 } })
+    Ok(Repo { work: at.work, git: at.git, at: at, reach: reach, store: store.open(at.shared, wide), wide: wide, modes: config.get(at.config, "core", "", "filemode").to_lower() != "false", ahead: Ahead { asked: 0, hits: 0, pack: -1, starts: bytes([]), got: map(), size: 256, wait: 40 } })
 }
 
 // The same repository for another task.
@@ -155,9 +158,10 @@ pub struct Commit {
 
 pub fn commit(mut self: Repo, id: Bytes) -> Result[Commit, Str] {
     self.ahead.asked = self.ahead.asked + 1
-    if self.ahead.size == 0 || self.ahead.asked < 300 { return parse(self.store.read_as(id, 1)?, id, self.wide) }
+    if self.ahead.size == 0 || self.ahead.asked < self.ahead.wait { return parse(self.store.read_as(id, 1)?, id, self.wide) }
     let (pack, at) = self.store.find(id)
-    if pack >= 0 {
+    // where there are many objects, looking for the next commits takes longer
+    if pack >= 0 && self.ahead.asked > self.store.count_in(pack) / 2000 {
         if pack == self.ahead.pack && let Some(c) = self.ahead.got.get(at) {
             self.ahead.hits = self.ahead.hits + 1
             return Ok({ c with id: id })
@@ -171,27 +175,26 @@ fn read_ahead(mut self: Repo, pack: Int, at: Int) {
     let had = self.ahead.got.len()
     if had > 0 && self.ahead.hits < had / 2 {
         // a few from elsewhere are no reason to go there
-        self.ahead.asked = 200
+        self.ahead.asked = 0
         self.ahead.hits = self.ahead.hits + had / 16 + 1
         return
     }
     if pack != self.ahead.pack {
-        self.ahead.order = self.store.order(pack)
+        self.ahead.starts = self.store.starts(pack)
         self.ahead.pack = pack
     }
-    let order = self.ahead.order
-    let from = order.partition_point(|s| s < at)
-    let to = order.len().min(from + self.ahead.size)
-    if self.store.commits_from(pack, order.slice_of(from, to.min(from + 64))) < 64 {
-        // they are not together in this pack
-        self.ahead.size = 0
+    let next = store.next_of(self.ahead.starts, at, self.ahead.size)
+    let few = next.take(32)
+    if few.len() < 32 || self.store.commits_from(pack, few) < few.len() {
+        // they are not together here: look again after as many more
+        self.ahead.wait = self.ahead.wait * 2
         return
     }
     let wide = self.wide
-    let store = self.store
+    let shared = self.store
     let found = group g {
-        for piece in order.slice_of(from, to).chunks(256) {
-            g.go(|| read_piece(store, pack, piece, wide))
+        for piece in next.chunks((next.len() / 16).max(32)) {
+            g.go(|| read_piece(shared, pack, piece, wide))
         }
     }
     let mut got: Map[Int, Commit] = map()
@@ -199,11 +202,9 @@ fn read_ahead(mut self: Repo, pack: Int, at: Int) {
         for (place, c) in part { got[place] = c }
     }
     self.ahead.hits = 0
-    self.ahead.size = if got.len() < 256 { 0 } else { (self.ahead.size * 2).min(16384) }
+    self.ahead.size = (self.ahead.size * 4).min(16384)
     self.ahead.got = got
 }
-
-fn slice_of(self: List[Int], from: Int, to: Int) -> List[Int] { (from..<to).map(|i| self[i]) }
 
 // The commits at the start of these places; anything else ends them.
 fn read_piece(shared: store.Store, pack: Int, places: List[Int], wide: Int) -> List[(Int, Commit)] {

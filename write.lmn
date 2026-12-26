@@ -62,10 +62,13 @@ fn keep(w: Where, id: Bytes, whole: Bytes) -> Result[(), Str] {
     let folder = "objects/{text.slice(0, 2)}"
     let path = "{folder}/{text.slice(2, text.len())}"
     if w.shared.exists(path) || (w.has)(id) { return Ok(()) }
-    if !w.shared.is_dir(folder) && let Err(e) = w.shared.make_dir(folder) && !w.shared.is_dir(folder) { return Err("{folder}: {e.message()}") }
     // git clears away what is left behind under such a name
     let beside = "{folder}/tmp_obj_{text.slice(2, 12)}{w.tag}"
-    put_file(w.shared, beside, path, compress.zlib(whole, 1).to_str())
+    let small = compress.zlib(whole, 1).to_str()
+    // the folder is mostly there
+    if put_file(w.shared, beside, path, small).is_ok() { return Ok(()) }
+    if !w.shared.is_dir(folder) && let Err(e) = w.shared.make_dir(folder) && !w.shared.is_dir(folder) { return Err("{folder}: {e.message()}") }
+    put_file(w.shared, beside, path, small)
 }
 
 // Writes a file under one name and moves it to another.
@@ -166,6 +169,140 @@ pub fn save(self: Stage) -> Result[(), Str] {
     let done = put_file(git, "index.lock/new", "index", self.text().to_str())
     unlock(git, "index")
     done
+}
+
+// Has these in the index and not those, as `change` and `save` do: the way to
+// go for a few files, which leaves the rest of a large index as it is.
+pub fn put(w: Where, puts: List[Put], drops: List[Str]) -> Result[(), Str] {
+    if drops.is_empty() && puts.len() <= 64 {
+        lock(w.git, "index")?
+        let text = swapped(w, puts)
+        if let Some(b) = text {
+            let done = put_file(w.git, "index.lock/new", "index", b.to_str())
+            unlock(w.git, "index")
+            return done
+        }
+        unlock(w.git, "index")
+    }
+    let mut s = open(w)?
+    if let Err(e) = s.change(puts, drops) {
+        s.abandon()
+        return Err(e)
+    }
+    s.save()
+}
+
+// The index with some files put in it, `None` when that takes more than to
+// have their entries where they belong.
+fn swapped(w: Where, puts: List[Put]) -> Option[Bytes] {
+    let Ok(info) = w.git.info("index") else { return None }
+    let Ok(text) = w.git.read("index") else { return None }
+    let mut b = text.to_bytes()
+    let wide = w.wide
+    let end = b.len() - wide
+    if end < 12 || b.u32_be(0).to_int() != 0x44495243 { return None }
+    let sum = b.slice(end, b.len())
+    if sum != bytes_of(0, wide) && sum != name_of(w, b.slice(0, end)) { return None }
+    let version = b.u32_be(4).to_int()
+    if version != 2 && version != 3 { return None }
+    let written = info.modified_ms.value()
+    // where each entry starts
+    let mut at: List[Int] = []
+    let mut i = 12
+    for _ in 0..<b.u32_be(8).to_int() {
+        if i + 44 + wide > end { return None }
+        let flags = b.u16_be(i + 40 + wide).to_int()
+        if flags & 0x3000 != 0 || b.u32_be(i + 24).to_int() == 16384 { return None }
+        // see `read_index`
+        if b.u32_be(i + 8).to_int() * 1000 + b.u32_be(i + 12).to_int() / 1000000 >= written { b.put_u32_be(i + 36, 0.to_uint32()) }
+        at.push(i)
+        let from = i + 42 + wide + (flags >> 14 & 1) * 2
+        let to = if flags & 0xfff < 0xfff { from + (flags & 0xfff) } else { zero(b, from) }
+        i = i + (to - i + 8) / 8 * 8
+    }
+    let after = i
+    if after > end { return None }
+    let path_of = |i: Int| {
+        let from = i + 42 + wide + (b.u16_be(i + 40 + wide).to_int() >> 14 & 1) * 2
+        b.slice(from, zero(b, from)).to_str()
+    }
+    let first = |path: Str| at.partition_point(|i| path_of(i) < path)
+    let mut out = b.slice(0, 12)
+    let mut done = 12
+    let mut more = 0
+    let mut stale: Map[Str, Bool] = map([("", true)])
+    let mut last = ""
+    for p in puts.sort_by(|p| p.path) {
+        if !is_path(p.path) || p.id.len() != wide || p.path == last || last != "" && p.path.starts_with("{last}/") { return None }
+        last = p.path
+        for (k, _) in ends(p.path) {
+            let up = p.path.slice(0, k)
+            let j = first(up)
+            if j < at.len() && path_of(at[j]) == up { return None }
+            stale["{up}/"] = true
+        }
+        let k = first(p.path)
+        let here = if k < at.len() { at[k] } else { after }
+        let next = if k + 1 < at.len() { at[k + 1] } else { after }
+        let there = k < at.len() && path_of(here) == p.path
+        if !there {
+            let under = "{p.path}/"
+            let j = first(under)
+            if j < at.len() && path_of(at[j]).starts_with(under) { return None }
+            more = more + 1
+        }
+        out.push_all(b.slice(done, here))
+        let from = out.len()
+        let e = entry(w, p)
+        out.push_all(e.head)
+        out.push_all(p.path.to_bytes())
+        out.push_all(bytes_of(0, 8 - (out.len() - from) % 8))
+        done = if there { next } else { here }
+    }
+    out.push_all(b.slice(done, after))
+    out.put_u32_be(8, (at.len() + more).to_uint32())
+    i = after
+    while i + 8 <= end {
+        let name = b.slice(i, i + 4).to_str()
+        let size = b.u32_be(i + 4).to_int()
+        if i + 8 + size > end || name >= "a" { return None }
+        if name == "TREE" {
+            let mut trees = bytes([])
+            let _ = without(b, i + 8, i + 8 + size, wide, "", stale, mut trees)
+            out.push_all("TREE".to_bytes())
+            push_u32(mut out, trees.len())
+            out.push_all(trees)
+        }
+        if name == "REUC" { out.push_all(b.slice(i, i + 8 + size)) }
+        i = i + 8 + size
+    }
+    out.push_all(name_of(w, out))
+    Some(out)
+}
+
+// What is known of trees, but not of the folders in `stale`.
+fn without(b: Bytes, at: Int, end: Int, wide: Int, under: Str, stale: Map[Str, Bool], mut out: Bytes) -> Int {
+    let to = zero(b, at)
+    let mut i = to + 1
+    while i < end && b[i] != 10 { i = i + 1 }
+    if i >= end { return end }
+    let counts = b.slice(to + 1, i).to_str().split(" ")
+    let inner = (counts.get(1) ?? "").parse_int() ?? 0
+    let known = !(counts.get(0) ?? "-1").starts_with("-")
+    let next = i + 1 + if known { wide } else { 0 }
+    let here = if to == at { under } else { "{under}{b.slice(at, to).to_str()}/" }
+    if stale.contains(here) {
+        out.push_all(b.slice(at, to + 1))
+        out.push_all("-1 {inner}\n".to_bytes())
+    } else {
+        out.push_all(b.slice(at, next))
+    }
+    i = next
+    for _ in 0..<inner {
+        if i >= end { break }
+        i = without(b, i, end, wide, here, stale, mut out)
+    }
+    i
 }
 
 fn read_index(w: Where) -> Result[Stage, Str] {
@@ -855,7 +992,7 @@ fn fill_tree(w: Where, p: Plan, read: fn(List[Bytes]) -> Result[List[Bytes], Str
         if f.mode == module_mode() { make_folders(p.to, "{f.path}/x")? }
     }
     let done = group g {
-        for piece in p.files.filter(|f| f.mode >> 12 == 8).chunks(64) { g.go(|| fill(p.to, piece, read)) }
+        for piece in p.files.filter(|f| f.mode >> 12 == 8).chunks(256) { g.go(|| fill(p.to, piece, read)) }
     }
     let mut puts: List[Put] = []
     for part in done { puts = puts + part? }
