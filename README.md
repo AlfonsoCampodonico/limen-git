@@ -1,11 +1,11 @@
 # limen-git
 
 Git's `log`, `status`, `diff`, `blame`, `add`, `commit`, `branch`,
-`switch`, `merge` and `worktree`, written in
+`switch`, `merge`, `worktree`, `fetch` and `push`, written in
 [Limen](https://github.com/AlfonsoCampodonico/limen-lang) to see how fast that
 can be. It reads and writes `.git` itself: packs, deltas, the index and zlib's
-compression are all done in Limen, with no C library, and it never starts
-`git`.
+compression are all done in Limen, with no C library, and `limen-git` never
+starts another program. `fetch` and `push` are in a second one, which does.
 
 It is as fast as git on many of these and up to 2.6 times as fast where work
 can be shared out over the processor's cores. `switch`,
@@ -70,6 +70,18 @@ Writing, in the same two repositories:
 | `worktree add` | 329 | 324 | 1,445 | 1,448 |
 | `worktree remove` | 289 | 352 | 655 | 721 |
 
+Fetching and pushing limen-lang (26,500 objects), in milliseconds, with git at
+the other end in a folder of the same machine, unless it says GitHub:
+
+| | limen-git-remote | git |
+|---|---|---|
+| `fetch` of all | 1,390 | 1,800 |
+| `fetch` of all, from GitHub | 3,550 | 3,950 |
+| `fetch` with nothing new, from GitHub | 110 | 170 |
+| `push` of all | 2,087 | 1,669 |
+| `push` of 300 commits | 1,385 | 1,750 |
+| `push` of one commit | 29 | 31 |
+
 To time it yourself: `python3 dev/bench.py build/limen-git REPO` and
 `python3 dev/bench_writes.py build/limen-git REPO`.
 
@@ -78,7 +90,7 @@ To time it yourself: `python3 dev/bench.py build/limen-git REPO` and
 Building it takes Limen 0.9.23 or later.
 
 ```sh
-sh dev/build.sh            # makes build/limen-git
+sh dev/build.sh            # makes build/limen-git and build/limen-git-remote
 cd SOME/REPO
 limen-git log [-n N] [--oneline] [-p] [COMMIT...]
 limen-git status
@@ -97,6 +109,10 @@ limen-git merge [-m MESSAGE] [--no-ff | --ff-only] BRANCH
 limen-git merge --abort              # or resolve, add, and commit
 limen-git worktree add [-b BRANCH | --detach] [--no-verify] PATH [COMMIT]
 limen-git worktree remove [--force] PATH
+
+limen-git-remote fetch [--all | REMOTE [REFSPEC...]] [--prune] [--tags | --no-tags] [--force]
+limen-git-remote push [-u] [REMOTE [REFSPEC...]] [--force | --force-with-lease[=REF[:ID]]]
+                      [--delete] [--all] [--tags] [--follow-tags] [--no-verify] [--dry-run]
 ```
 
 Files that moved are shown as such, as git does; `--no-renames` leaves that
@@ -105,7 +121,7 @@ out in any of them.
 Start it anywhere in a repository: in a subfolder, a linked worktree, a
 submodule or a bare repository too.
 
-It can write files as git can, and it can neither reach the network nor start a
+`limen-git` can write files as git can, and it can neither reach the network nor start a
 program; the system's sandbox holds it to that. `log`, `status`, `diff`,
 `blame` and `worktree list` give up the right to write before they begin. The others write
 only to the git data of the repository they are for, and to the files of the
@@ -120,6 +136,33 @@ LIMEN_GRANTS=fs limen-git status
 
 What lies outside that folder is then refused: in a linked worktree it says
 where the git data is and stops.
+
+## Fetch and push
+
+`limen-git-remote` is a program of its own, so that all the rest needs no right
+to the network. It may start others and reach any address, and does this with it:
+
+- **https** goes through `curl`, with the certificates it trusts. A login comes
+  from the helper that git is set up to ask (`credential.helper`: the keychain
+  of a Mac, `gh`), or from `.netrc`. It goes from the helper to `curl` alone and
+  is in no file or argument. It cannot ask for a password in the terminal.
+  `http.sslVerify = false` is refused.
+- **ssh** is `ssh`, or what `GIT_SSH_COMMAND` or `core.sshCommand` say, with
+  your keys and agent. A command takes two connections, so a key that has to be
+  touched is asked for twice.
+- **Folders** are read by git's own `git-upload-pack` and `git-receive-pack`.
+- `push` runs the hook `pre-push`, as git does. That is how Git LFS sends its
+  files. `fetch` does not get files of Git LFS: `git lfs fetch` does.
+
+What comes in is looked through before it is kept: every object is named by what
+is in it, and one that needs something neither side has is refused, with
+nothing changed. What is said, `FETCH_HEAD`, the branches of remotes and their
+history are as git leaves them.
+
+It leaves to git: repositories cloned without some of their objects or that are
+mirrors, submodules along with their repository, signed pushes, refspecs that
+leave refs out (`^`), making a clone shorter or longer, and `git://`. `clone`
+and `pull` are not there; `fetch` and `merge` do the second.
 
 ## Beside git
 
@@ -189,6 +232,11 @@ and each takes another of them. With a seed of 100 and more both have files
 whose line ends, `$Id$` or place in Git LFS change on the way. `dev/worktree_writes.py` does so with worktrees, and `dev/choices_repo.sh` with
 a person's settings, hooks and attributes.
 
+`dev/remotes.py` and `dev/pushes.py` do the same to a repository and its
+remote, with changes on both sides, over a folder or a made-up ssh, and
+`dev/over_http.py` tries logins, wrong ones and addresses that send on to
+others with a server of its own.
+
 What it does not do:
 
 - Read mailmaps, or put the name of a function after `@@` as the `diff` of a
@@ -214,6 +262,9 @@ What it does not do:
 | `merge.lmn` | two changes to one file put together; to copy with `lines.lmn` |
 | `blame.lmn` | who last changed each line; to copy with `lines.lmn` |
 | `stage.lmn`, `branches.lmn`, `merges.lmn`, `worktrees.lmn` | the commands that write |
+| `limen_git_remote.lmn`, `remotes.lmn`, `push.lmn` | `fetch` and `push` |
+| `wire.lmn` | what is said to a remote, over https, ssh or a folder |
+| `packs.lmn` | packs looked through and put together |
 | `settings.lmn`, `attributes.lmn` | who you are, and what is to be done to a file |
 | `convert.lmn` | line ends, `$Id$` and Git LFS; it uses only Limen's library |
 | `lines.lmn`, `patch.lmn`, `log.lmn` | lines compared, and what is printed |

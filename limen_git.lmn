@@ -44,6 +44,7 @@ fn main(root: Root) -> Result[(), Str] {
         "switch" => switch(root.stdout, desk()?, places.reach(here, disk), rest),
         "merge" => merge_in(root.stdout, desk()?, places.reach(here, disk), rest),
         "commit" => commit(root.stdout, desk()?, rest),
+        "fetch" | "push" => Err("this cannot reach the network: use `limen-git-remote {args[0]}`, which can"),
         _ => Err(usage()),
     }
 }
@@ -69,6 +70,7 @@ fn usage() -> Str {
         "       limen-git worktree list [--porcelain]",
         "       limen-git worktree add [-b BRANCH | --detach] [--no-verify] PATH [COMMIT]",
         "       limen-git worktree remove [--force] PATH",
+        "       limen-git-remote fetch | push: see `limen-git-remote`",
         "--no-renames goes with the first three",
     ].join("\n")
 }

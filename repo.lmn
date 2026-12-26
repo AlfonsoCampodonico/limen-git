@@ -91,6 +91,21 @@ fn packed(self: Repo, name: Str) -> Option[Bytes] {
     if id.is_empty() { None } else { Some(id) }
 }
 
+// All refs that a repository's worktrees share, and what they are at.
+pub fn refs(self: Repo) -> Map[Str, Bytes] {
+    let mut out: Map[Str, Bytes] = map()
+    for l in (self.at.shared.read("packed-refs") ?? "").lines() {
+        let id = store.unhex(l.to_bytes(), 0, self.wide)
+        if !id.is_empty() && l.len() > self.wide * 2 + 1 { out[l.slice(self.wide * 2 + 1, l.len())] = id }
+    }
+    let mut loose: Map[Str, Bool] = map()
+    self.loose_refs("refs", "refs/", mut loose)
+    for name in loose.keys() {
+        if let Some(id) = self.ref(name) { out[name] = id }
+    }
+    out
+}
+
 // The names of the branches, in order.
 pub fn branches(self: Repo) -> List[Str] {
     let mut all: Map[Str, Bool] = map()

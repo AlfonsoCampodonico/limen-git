@@ -1,0 +1,567 @@
+// What this repository has and a remote does not: `push`. The remote says what
+// its refs are at, what is new is put together by packs.lmn, and what the
+// remote says of it is told as git tells it.
+use config
+use hex
+use packs
+use places
+use remotes
+use repo
+use settings
+use stage
+use store
+use wire
+use write
+
+pub struct Push {
+    // "" for the one the branch goes to
+    pub to: Str,
+    pub specs: List[Str],
+    pub force: Bool,
+    // `--force-with-lease`: "" for all, a ref, or a ref and what it has to be at
+    pub leases: List[Str],
+    pub follow: Bool,
+    // all branches, all tags, and new tags of commits that go
+    pub branches: Bool,
+    pub tags: Bool,
+    pub near_tags: Bool,
+    pub no_hooks: Bool,
+    pub dry: Bool,
+}
+
+// One ref of the remote that is to be something else.
+struct Move {
+    // as it is called here, "" for one that goes away
+    from: Str,
+    to: Str,
+    // none for one that is not there, or goes away
+    old: Bytes,
+    new: Bytes,
+    force: Bool,
+    // "" for one that goes, "same", or why it does not
+    state: Str,
+    forced: Bool,
+    // asked for by its name
+    exact: Bool,
+}
+
+struct Going {
+    moves: List[Move],
+    // a branch that is to follow what it is pushed to from now on
+    follow: Bool,
+}
+
+// Pushes, and gives what is said of it, what to say of branches that follow
+// from now on, and why not all went, if so.
+pub fn run(d: stage.Desk, exec: Exec, wish: Push) -> Result[(Str, Str, Str), Str] {
+    let mut r = d.r
+    let on = remotes.on_branch(d)
+    if wish.branches && wish.tags { return Err("push takes --all or --tags, not both") }
+    if wish.branches && !wish.specs.is_empty() { return Err("push --all takes no refs") }
+    let name = if wish.to != "" { wish.to } else { usual(d, on) }
+    let to = remotes.remote(d, name, true)?
+    if config.yes(config.get(d.settings, "remote", to.name, "mirror")) { return Err("{name} is a mirror, which is not known here: use git for it") }
+    if !["", "false", "no", "if-asked"].contains(config.get(d.settings, "push", "", "gpgsign").to_lower()) { return Err("push.gpgSign is on, and this does not sign: use git for it") }
+    if !["", "no", "false"].contains(config.get(d.settings, "push", "", "recursesubmodules").to_lower()) { return Err("push.recurseSubmodules is on, and this does not look into submodules: use git for it") }
+    let line = remotes.line_to(d, exec)
+    let mut far = to.far
+    let there = remotes.ask_refs(line, mut far, "receive-pack", [], r.wide)?
+    let theirs = there.refs.filter(|t| t.name.starts_with("refs/"))
+    let mine = r.refs()
+    let plan = planned(d, mut r, wish, name, on, theirs, mine)?
+    let mut moves = plan.moves
+    judge(d, mut r, wish, to.name, mine, mut moves)?
+
+    let mut said = ""
+    if !wish.no_hooks { said = hook(d, line, name, to.far.url, moves)? }
+    let going = moves.filter(|m| m.state == "")
+    if !going.is_empty() && !wish.dry {
+        let (heard, told) = send(d, mut r, line, mut far, there, going, mine)?
+        said = said + told
+        for i in 0..<moves.len() {
+            if moves[i].state != "" { continue }
+            let why = heard.get(moves[i].to) ?? "remote failed to report status"
+            if why != "" { moves[i].state = "remote: {why}" }
+        }
+    }
+    let me = remotes.who(d)
+    let own = d.settings.filter(|e| e.section == "remote" && e.name == to.name && to.name != "" && e.key == "fetch").map(|e| remotes.spec(e.value))
+    let mut follows = ""
+    let mut notes = ""
+    for m in moves {
+        if m.state != "" && m.state != "same" || wish.dry { continue }
+        // what is known of the remote here
+        for s in own {
+            let Some(part) = remotes.star(s.from, m.to) else { continue }
+            let at = s.to.replace("*", part)
+            if s.to == "" || !write.is_ref(at) { continue }
+            let was = mine.get(at)
+            if m.new.is_empty() {
+                if let Some(old) = was { write.unset_ref(d.w, at, old)? }
+            } else if was != Some(m.new) && let Err(e) = write.set_ref(d.w, at, was, m.new, me, "update by push") {
+                // it is there all the same, only not known of here
+                notes = "{notes}error: {e}\n"
+            }
+            break
+        }
+        let from = if m.from == "HEAD" { "refs/heads/{on}" } else { m.from }
+        if (wish.follow || plan.follow) && from.starts_with("refs/heads/") && from.len() > 11 && m.to.starts_with("refs/heads/") {
+            write.follow(d.w, remotes.short(from), name, m.to)?
+            follows = "{follows}branch '{remotes.short(from)}' set up to track '{if to.name == "" { "" } else { "{name}/" }}{remotes.short(m.to)}'.\n"
+        }
+    }
+    let shown = to.far.shown
+    let mut text = ""
+    let wide = r.store.digits() * 2 + 3
+    for rank in [true, false] {
+        for m in moves {
+            if m.state == "same" || m.state == "" != rank { continue }
+            text = text + row(mut r, m, wide)
+        }
+    }
+    if text != "" { text = "To {shown}\n{text}" } else { text = "Everything up-to-date\n" }
+    let good = moves.all(|m| m.state == "" || m.state == "same")
+    Ok((said + text + notes, follows, if good { "" } else { "failed to push some refs to '{shown}'" }))
+}
+
+fn row(mut r: repo.Repo, m: Move, wide: Int) -> Str {
+    let names = if m.new.is_empty() && m.state != "" && !m.state.starts_with("remote: ") { "(delete) -> {remotes.short(m.to)}" } else if m.new.is_empty() { remotes.short(m.to) } else { "{remotes.short(m.from)} -> {remotes.short(m.to)}" }
+    let line = |sign: Str, what: Str, why: Str| " {sign} {remotes.padded(what, wide)} {names}{if why == "" { "" } else { " ({why})" }}\n"
+    if m.state.starts_with("remote: ") { return line("!", "[remote rejected]", m.state.slice(8, m.state.len())) }
+    if m.state != "" { return line("!", "[rejected]", m.state) }
+    if m.new.is_empty() { return line("-", "[deleted]", "") }
+    if m.old.is_empty() {
+        return line("*", if m.to.starts_with("refs/tags/") { "[new tag]" } else if m.to.starts_with("refs/heads/") { "[new branch]" } else { "[new reference]" }, "")
+    }
+    let dots = if m.forced { "..." } else { ".." }
+    line(if m.forced { "+" } else { " " }, "{r.store.brief(m.old)}{dots}{r.store.brief(m.new)}", if m.forced { "forced update" } else { "" })
+}
+
+// Where a branch goes when nothing is said.
+fn usual(d: stage.Desk, on: Str) -> Str {
+    let own = config.get(d.settings, "branch", on, "pushremote")
+    if own != "" { return own }
+    let all = config.get(d.settings, "remote", "", "pushdefault")
+    if all != "" { all } else { remotes.usual(d) }
+}
+
+// ---------- which refs ----------
+
+fn unders() -> List[Str] { ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] }
+
+// Those that a short name can stand for: branches and tags before others.
+fn meant(names: List[Str], short: Str) -> List[Str] {
+    let all = names.filter(|n| unders().any(|u| n == "{u}{short}"))
+    let first = all.filter(|n| n == short || n.starts_with("refs/heads/") || n.starts_with("refs/tags/"))
+    if first.is_empty() { all } else { first }
+}
+
+fn planned(d: stage.Desk, mut r: repo.Repo, wish: Push, name: Str, on: Str, theirs: List[remotes.Theirs], mine: Map[Str, Bytes]) -> Result[Going, Str] {
+    let mut specs = wish.specs.map(|s| remotes.spec(s))
+    // `main` alone and `:main` differ, which a refspec does not show
+    let mut bare = wish.specs.map(|s| !s.contains(":"))
+    let mut follow = false
+    if wish.branches {
+        specs.push(remotes.spec("refs/heads/*:refs/heads/*"))
+        bare.push(false)
+    }
+    if wish.tags {
+        specs.push(remotes.spec("refs/tags/*:refs/tags/*"))
+        bare.push(false)
+    }
+    if specs.is_empty() {
+        for e in d.settings {
+            if e.section == "remote" && e.name == name && name != "" && e.key == "push" {
+                specs.push(remotes.spec(e.value))
+                bare.push(!e.value.contains(":"))
+            }
+        }
+    }
+    if specs.is_empty() {
+        let own = own_way(d, name, on)?
+        specs.push(remotes.spec(own.0))
+        bare.push(false)
+        follow = own.1
+    }
+    let known = map(theirs.map(|t| (t.name, t.id)))
+    let names = mine.keys().sort()
+    let there = theirs.map(|t| t.name)
+    let none = bytes([])
+    let mut moves: List[Move] = []
+    let mut stars: List[remotes.Spec] = []
+    let mut both: Option[Bool] = None
+    for (k, s) in specs.with_index() {
+        let force = s.force || wish.force
+        if s.from.starts_with("^") { return Err("a refspec that leaves refs out is not known here: use git for it") }
+        if s.from == "" && s.to == "" {
+            both = Some(force)
+            continue
+        }
+        if s.from.contains("*") {
+            stars.push({ s with force: force })
+            continue
+        }
+        let mut from = ""
+        let mut id = none
+        if s.from != "" {
+            let some = meant(names, s.from)
+            if some.len() > 1 { return Err("{s.from} is more than one ref here: {some.join(", ")}") }
+            if s.from == "HEAD" || s.from == "@" {
+                from = "HEAD"
+                id = r.resolve("HEAD")?
+            } else if let Some(n) = some.first() {
+                from = n
+                id = mine[n]
+            } else {
+                id = r.resolve(s.from).map_error(|_| "{s.from} is no ref here, and no commit")?
+                from = s.from
+            }
+        }
+        let whole = if from == "HEAD" && on != "" { "refs/heads/{on}" } else { from }
+        let mut to = s.to
+        if bare[k] {
+            if !whole.starts_with("refs/") { return Err("{s.from} is not a branch or tag: say what it is to be called there, as {s.from}:refs/heads/NAME") }
+            to = whole
+        }
+        if s.to == "" && !bare[k] { return Err("{s.from}: says nothing of where it goes") }
+        let some = meant(there, to)
+        if some.len() > 1 { return Err("{to} is more than one ref of the remote: {some.join(", ")}") }
+        if let Some(n) = some.first() { to = n } else if !to.starts_with("refs/") {
+            if id.is_empty() { return Err("the remote has no {to} to delete") }
+            if whole.starts_with("refs/heads/") { to = "refs/heads/{to}" } else if whole.starts_with("refs/tags/") { to = "refs/tags/{to}" } else { return Err("{to} is not known to the remote: say whether it is to be a branch or a tag, as refs/heads/{to}") }
+        } else if id.is_empty() { return Err("the remote has no {to} to delete") }
+        moves.push(Move { from: from, to: to, old: none, new: id, force: force, state: "", forced: false, exact: true })
+    }
+    // the first `*` that a ref fits is the one that counts, and `:` is for the
+    // other branches that both have
+    for n in names {
+        if let Some(s) = stars.find(|s| remotes.star(s.from, n).is_some()) {
+            let to = if s.to == "" { n } else { s.to.replace("*", remotes.star(s.from, n) ?? "") }
+            moves.push(Move { from: n, to: to, old: none, new: mine[n], force: s.force, state: "", forced: false, exact: false })
+        } else if let Some(force) = both && n.starts_with("refs/heads/") && known.contains(n) { moves.push(Move { from: n, to: n, old: none, new: mine[n], force: force, state: "", forced: false, exact: false }) }
+    }
+    if wish.near_tags || config.yes(config.get(d.settings, "push", "", "followtags")) {
+        // what the remote has already counts too
+        let mut tips = moves.filter(|m| !m.new.is_empty()).map(|m| m.new)
+        for t in theirs {
+            if !moves.any(|m| m.to == t.name && !m.new.is_empty()) && remotes.there_is(mut r, t.id) { tips.push(t.id) }
+        }
+        for n in names {
+            if !n.starts_with("refs/tags/") || known.contains(n) || moves.any(|m| m.to == n) { continue }
+            if (r.store.read(mine[n])?).kind != 4 { continue }
+            let Ok(c) = r.peel(mine[n], 1) else { continue }
+            let mut near = false
+            for t in tips {
+                if let Ok(tip) = r.peel(t, 1) && !near { near = r.has(tip, c)? }
+            }
+            if near { moves.push(Move { from: n, to: n, old: none, new: mine[n], force: false, state: "", forced: false, exact: false }) }
+        }
+    }
+    let mut once: Map[Str, Move] = map()
+    let mut kept: List[Move] = []
+    // what `*` stands for gives way to what is asked for by name
+    for m in moves.filter(|m| m.exact) + moves.filter(|m| !m.exact) {
+        if !write.is_ref(m.to) { return Err("`{m.to}` cannot be the name of a ref") }
+        if let Some(o) = once.get(m.to) {
+            if m.exact { return Err("{o.from} and {m.from} would both go to {m.to}") }
+            continue
+        }
+        once[m.to] = m
+        kept.push({ m with old: known.get(m.to) ?? none })
+    }
+    // as the remote has them, and what is new to it last
+    let mut out: List[Move] = []
+    for t in there {
+        if let Some(m) = kept.find(|m| m.to == t) { out.push(m) }
+    }
+    Ok(Going { moves: out + kept.filter(|m| !known.contains(m.to)), follow: follow })
+}
+
+// What `push.default` says goes, and whether the branch follows it then.
+fn own_way(d: stage.Desk, name: Str, on: Str) -> Result[(Str, Bool), Str] {
+    let how = config.get(d.settings, "push", "", "default")
+    if how == "matching" { return Ok((":", false)) }
+    if how == "nothing" { return Err("push.default is `nothing`: say what is to be pushed") }
+    if !["", "simple", "current", "upstream", "tracking"].contains(how) { return Err("push.default is `{how}`, which git does not know") }
+    if on == "" { return Err("no branch is checked out: say what goes where, as HEAD:refs/heads/NAME") }
+    let full = "refs/heads/{on}"
+    let merge = config.get(d.settings, "branch", on, "merge")
+    // one that is fetched from elsewhere has the same name there
+    let elsewhere = remotes.usual(d) != name
+    if merge == "" && config.yes(config.get(d.settings, "push", "", "autosetupremote")) { return Ok(("{full}:{full}", true)) }
+    if how == "current" || elsewhere && (how == "" || how == "simple") { return Ok(("{full}:{full}", false)) }
+    if elsewhere { return Err("{on} does not follow a branch of {name}: say what is to be pushed") }
+    if merge == "" || config.get(d.settings, "branch", on, "remote") == "" { return Err("{on} follows no branch of a remote yet: `limen-git-remote push -u {if name == "" { "REMOTE" } else { name }} {on}` pushes it and has it do so") }
+    if (how == "" || how == "simple") && merge != full { return Err("{on} follows {remotes.short(merge)}, which is called another way: say where it goes, as HEAD:{remotes.short(merge)} or {on}") }
+    Ok(("{full}:{merge}", false))
+}
+
+// What is not to go, and why.
+fn judge(d: stage.Desk, mut r: repo.Repo, wish: Push, name: Str, mine: Map[Str, Bytes], mut moves: List[Move]) -> Result[(), Str] {
+    let own = d.settings.filter(|e| e.section == "remote" && e.name == name && name != "" && e.key == "fetch").map(|e| remotes.spec(e.value))
+    for i in 0..<moves.len() {
+        let m = moves[i]
+        if m.new == m.old && !m.new.is_empty() {
+            moves[i].state = "same"
+            continue
+        }
+        let mut force = m.force
+        let mut why = ""
+        for lease in wish.leases {
+            let k = lease.index_of(":") ?? -1
+            let of = if k < 0 { lease } else { lease.slice(0, k) }
+            if of != "" && meant([m.to], of).is_empty() { continue }
+            let mut want = bytes([])
+            if k >= 0 {
+                if k + 1 < lease.len() { want = r.resolve(lease.slice(k + 1, lease.len()))? }
+            } else {
+                for s in own {
+                    if let Some(part) = remotes.star(s.from, m.to) && s.to != "" {
+                        want = mine.get(s.to.replace("*", part)) ?? bytes([])
+                        break
+                    }
+                }
+            }
+            if want == m.old { force = true } else { why = "stale info" }
+            // what is said of one ref counts more than what is said of all
+            if of != "" { break }
+        }
+        if why == "" && !m.new.is_empty() && !m.old.is_empty() {
+            if m.to.starts_with("refs/tags/") { why = "already exists" } else if !remotes.there_is(mut r, m.old) { why = "fetch first" } else if r.peel(m.old, 1) != Ok(m.old) || r.peel(m.new, 1) != Ok(m.new) { why = "needs force" } else if !r.has(m.new, m.old)? { why = "non-fast-forward" }
+        }
+        if why != "" {
+            if force { moves[i].forced = true } else { moves[i].state = why }
+        }
+    }
+    Ok(())
+}
+
+// Runs the hook that may stop a push, as git does. Git LFS sends its files
+// from there.
+fn hook(d: stage.Desk, line: wire.Line, name: Str, url: Str, moves: List[Move]) -> Result[Str, Str] {
+    let at = d.r.at
+    let top = if at.root == "" { at.git_path } else { at.root }
+    let said = settings.at_home(config.get(d.settings, "core", "", "hookspath"), d.env.get("HOME") ?? "")
+    let path = if said == "" { "{at.shared_path}/hooks/pre-push" } else { "{places.join(top, said)}/pre-push" }
+    let zero = (0..<d.r.wide * 2).map(|_| "0").join("")
+    let id = |b: Bytes| if b.is_empty() { zero } else { hex.encode(b) }
+    let mut text = ""
+    for m in moves {
+        if ["same", "non-fast-forward", "stale info"].contains(m.state) { continue }
+        text = "{text}{if m.new.is_empty() { "(delete)" } else { m.from }} {id(m.new)} {m.to} {id(m.old)}\n"
+    }
+    let put = "limen_hook_{d.w.tag}"
+    defer if line.at.exists(put) {
+        let _ = line.at.remove(put)
+    }
+    write.told(line.at.write(put, text), put)?
+    let done = line.run(wire.finds() + "h=$1; in=$2; cd \"$3\" || exit 1; shift 3; if [ -x \"$h\" ] && [ ! -d \"$h\" ]; then exec \"$h\" \"$@\" < \"$in\" 2>&1; fi", [path, "{line.path}/{put}", top, name, url])?
+    if done.code != 0 { return Err("the hook pre-push says no{if done.stdout.trim() == "" { "" } else { ":\n{done.stdout.trim()}" }}") }
+    Ok(done.stdout)
+}
+
+// ---------- what goes ----------
+
+// Sends it, and gives for each ref why it was not taken, "" when it was, and
+// what the remote says besides.
+fn send(d: stage.Desk, mut r: repo.Repo, line: wire.Line, mut far: wire.Far, there: remotes.Answer, moves: List[Move], mine: Map[Str, Bytes]) -> Result[(Map[Str, Str], Str), Str] {
+    let can = there.can.split(" ")
+    if !can.contains("report-status") { return Err("the remote does not say what became of a push, so there is none from here: use git for it") }
+    let gone = moves.any(|m| m.new.is_empty())
+    if gone && !can.contains("delete-refs") { return Err("the remote does not let refs be deleted") }
+    let aside = can.contains("side-band-64k")
+    let zero = (0..<r.wide * 2).map(|_| "0").join("")
+    let id = |b: Bytes| if b.is_empty() { zero } else { hex.encode(b) }
+    let mut q = bytes([])
+    for (k, m) in moves.with_index() {
+        let does = if k > 0 { "" } else { "\u{0} report-status{if aside { " side-band-64k" } else { "" }}{if can.contains("quiet") { " quiet" } else { "" }}{if r.wide == 32 { " object-format=sha256" } else { "" }} {remotes.agent()}" }
+        wire.say(mut q, "{id(m.old)} {id(m.new)} {m.to}{does}")
+    }
+    wire.flush(mut q)
+    if moves.any(|m| !m.new.is_empty()) {
+        let all = new_to(d, mut r, moves.filter(|m| !m.new.is_empty()).map(|m| m.new), there.refs.map(|t| t.id))?
+        q.push_all(packs.make(r.store, all)?)
+    }
+    let back = line.ask(mut far, "receive-pack", q, false, false)?
+    let mut l = wire.lines(back)
+    if !far.is_web() {
+        // what its refs were comes first
+        while let Text(_) = l.next()? {}
+    }
+    let mut report = bytes([])
+    let mut told = bytes([])
+    while true {
+        match l.next()? {
+            Over => { break },
+            End(_) => {
+                if !aside { break }
+            },
+            Text(b) => {
+                if !aside {
+                    wire.say(mut report, b.to_str())
+                } else if !b.is_empty() {
+                    if b[0] == 1 { report.push_all(b.slice(1, b.len())) } else if b[0] == 2 { told.push_all(b.slice(1, b.len())) } else if b[0] == 3 { return Err("the remote says: {wire.plain(b.slice(1, b.len())).trim()}") } else if b.to_str().starts_with("ERR ") { return Err("the remote says: {wire.plain(b.slice(4, b.len())).trim()}") }
+                }
+            },
+        }
+    }
+    let mut heard: Map[Str, Str] = map()
+    let mut lines = wire.lines(report)
+    let mut whole = ""
+    while let Text(b) = lines.next()? {
+        let t = wire.plain(b).trim()
+        if t.starts_with("unpack ") && t != "unpack ok" { whole = t.slice(7, t.len()) }
+        if t.starts_with("ok ") { heard[t.slice(3, t.len())] = "" }
+        if t.starts_with("ng ") {
+            let k = t.slice(3, t.len()).index_of(" ") ?? (t.len() - 3)
+            heard[t.slice(3, 3 + k)] = if 3 + k >= t.len() { "failed" } else { t.slice(4 + k, t.len()) }
+        }
+    }
+    if whole != "" && heard.is_empty() { return Err("the remote could not take what was sent: {whole}") }
+    let text = last_said(told).lines().filter(|x| x.trim() != "").map(|x| "remote: {x}\n").join("")
+    Ok((heard, text))
+}
+
+// What stays on the screen of all that was said.
+fn last_said(b: Bytes) -> Str {
+    b.to_str().split("\n").map(|l| wire.plain(l.slice((l.last_index_of("\r") ?? -1) + 1, l.len()).to_bytes())).join("\n")
+}
+
+struct Pick {
+    // what goes, and what the remote has for certain
+    goes: Map[Bytes, Bool],
+    had: Map[Bytes, Bool],
+    out: List[packs.Going],
+}
+
+// All that these lead to and the refs of the remote do not.
+fn new_to(d: stage.Desk, mut r: repo.Repo, tips: List[Bytes], theirs: List[Bytes]) -> Result[List[packs.Going], Str] {
+    let ends = r.shallow()
+    let none = bytes([])
+    let mut p = Pick { goes: map(), had: map(), out: [] }
+    let mut open: Map[Bytes, Bool] = map()
+    let mut from: List[Bytes] = []
+    for t in theirs {
+        if !remotes.there_is(mut r, t) { continue }
+        p.had[t] = true
+        if let Ok(c) = r.peel(t, 1) {
+            p.had[c] = true
+            from.push(c)
+        }
+    }
+    let mut after: List[packs.Going] = []
+    for t in tips {
+        let mut id = t
+        // a tag, and what it is on
+        while !p.had.contains(id) && !open.contains(id) && !p.goes.contains(id) {
+            let o = r.store.read(id)?
+            if o.kind == 1 {
+                open[id] = true
+                from.push(id)
+            } else if o.kind == 2 {
+                tree(mut r, mut p, id, [])?
+            } else {
+                p.goes[id] = true
+                after.push(packs.Going { id: id, like: none })
+                if o.kind == 4 { id = store.unhex(o.data, 7, r.wide) }
+            }
+        }
+    }
+    let mut w = r.walk(from.distinct())?
+    let mut seen = map(from.map(|id| (id, true)))
+    let mut new: Map[Bytes, repo.Commit] = map()
+    let mut order: List[Bytes] = []
+    while !open.is_empty() {
+        let Some(c) = r.step(mut w, map())? else { break }
+        let _ = open.remove(c.id)
+        let has = p.had.contains(c.id)
+        if !has {
+            if ends.contains(c.id) { return Err("the history of this repository ends at {hex.encode(c.id)}, which the remote does not have: fetch first") }
+            new[c.id] = { c with text: none }
+            order.push(c.id)
+        }
+        for q in c.parents {
+            if has {
+                p.had[q] = true
+                let _ = open.remove(q)
+            } else if !seen.contains(q) && !p.had.contains(q) { open[q] = true }
+            seen[q] = true
+        }
+    }
+    // each after all that it comes from
+    let mut done: Map[Bytes, Bool] = map()
+    let mut todo = order
+    while let Some(id) = todo.pop() {
+        if done.contains(id) { continue }
+        let c = new[id]
+        let before = c.parents.filter(|q| new.contains(q) && !done.contains(q))
+        if !before.is_empty() {
+            todo.push(id)
+            todo = todo + before
+            continue
+        }
+        done[id] = true
+        p.goes[id] = true
+        p.out.push(packs.Going { id: id, like: none })
+        let mut trees: List[Bytes] = []
+        for q in c.parents {
+            trees.push(if let Some(n) = new.get(q) { n.tree } else { (r.commit(q)?).tree })
+        }
+        tree(mut r, mut p, c.tree, trees)?
+    }
+    Ok(p.out + after)
+}
+
+struct Item {
+    kind: Int,
+    name: Bytes,
+    id: Bytes,
+}
+
+fn items(mut r: repo.Repo, id: Bytes) -> Result[List[Item], Str] {
+    let b = r.store.read_as(id, 2)?
+    let mut out: List[Item] = []
+    let mut i = 0
+    while i < b.len() {
+        let mut mode = 0
+        while i < b.len() && b[i] != 32 {
+            mode = mode << 3 | b[i] & 7
+            i = i + 1
+        }
+        let end = write.zero(b, i)
+        if end + 1 + r.wide > b.len() { return Err("the tree {hex.encode(id)} is damaged") }
+        out.push(Item { kind: mode >> 12, name: b.slice(i + 1, end), id: b.slice(end + 1, end + 1 + r.wide) })
+        i = end + 1 + r.wide
+    }
+    Ok(out)
+}
+
+// What is in a tree and not in the ones before it, which the remote has or
+// gets before this.
+fn tree(mut r: repo.Repo, mut p: Pick, id: Bytes, before: List[Bytes]) -> Result[(), Str] {
+    if p.goes.contains(id) || p.had.contains(id) || before.contains(id) { return Ok(()) }
+    p.goes[id] = true
+    let like = before.first() ?? bytes([])
+    if !like.is_empty() && !p.goes.contains(like) { p.had[like] = true }
+    p.out.push(packs.Going { id: id, like: like })
+    let mut olds: List[Map[Bytes, Item]] = []
+    for t in before.distinct() { olds.push(map((items(mut r, t)?).map(|x| (x.name, x)))) }
+    for x in items(mut r, id)? {
+        // a submodule is somewhere else
+        if x.kind == 14 { continue }
+        let mut was: List[Bytes] = []
+        for o in olds {
+            if let Some(y) = o.get(x.name) && y.kind != 14 && (y.kind == 4) == (x.kind == 4) { was.push(y.id) }
+        }
+        if was.contains(x.id) || p.goes.contains(x.id) || p.had.contains(x.id) { continue }
+        if x.kind == 4 {
+            tree(mut r, mut p, x.id, was)?
+            continue
+        }
+        p.goes[x.id] = true
+        let old = was.first() ?? bytes([])
+        if !old.is_empty() && !p.goes.contains(old) { p.had[old] = true }
+        p.out.push(packs.Going { id: x.id, like: old })
+    }
+    Ok(())
+}

@@ -37,6 +37,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tar -czf "limen-git-${{ matrix.name }}.tar.gz" -C build limen-git -C .. LICENSE README.md
+          tar -czf "limen-git-${{ matrix.name }}.tar.gz" -C build limen-git limen-git-remote -C .. LICENSE README.md
           gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "limen-git $GITHUB_REF_NAME" --generate-notes || true
           gh release upload "$GITHUB_REF_NAME" "limen-git-${{ matrix.name }}.tar.gz" --clobber

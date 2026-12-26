@@ -869,12 +869,41 @@ pub fn commit(w: Where, tree: Bytes, parents: List[Bytes], author: Person, commi
 // Makes a branch, which must not be there yet.
 pub fn branch(w: Where, name: Str, at: Bytes, who: Person, note: Str) -> Result[(), Str] {
     if !is_branch(name) { return Err("`{name}` cannot be the name of a branch") }
-    let full = "refs/heads/{name}"
+    room_for(w, "refs/heads/{name}")?
+    move_ref(w, w.shared, "refs/heads/{name}", None, at, who, note)
+}
+
+// Moves any ref, such as `refs/remotes/origin/main`, or makes it where `was`
+// is `None`. Of tags git keeps no history.
+pub fn set_ref(w: Where, full: Str, was: Option[Bytes], to: Bytes, who: Person, note: Str) -> Result[(), Str] {
+    if !is_ref(full) { return Err("`{full}` cannot be the name of a ref") }
+    if was.is_none() { room_for(w, full)? }
+    let logs = full.starts_with("refs/heads/") || full.starts_with("refs/remotes/") || full.starts_with("refs/notes/")
+    move_ref({ w with log: w.log && logs }, w.shared, full, was, to, who, note)
+}
+
+// Removes any ref that is at `was`, and its history.
+pub fn unset_ref(w: Where, full: Str, was: Bytes) -> Result[(), Str] {
+    if !is_ref(full) { return Err("`{full}` cannot be the name of a ref") }
+    drop_ref(w, full, was)?
+    let _ = w.shared.remove("logs/{full}")
+    tidy_folders(w.shared, "logs/{full}", "logs/{top(full)}")
+    Ok(())
+}
+
+// `refs/heads` of `refs/heads/a/b`, which stays when it is empty.
+fn top(full: Str) -> Str { full.split("/").take(2).join("/") }
+
+pub fn is_ref(full: Str) -> Bool { full.starts_with("refs/") && full.split("/").len() > 2 && is_branch(full) }
+
+// Whether a ref can be made, as none can be a folder of others.
+fn room_for(w: Where, full: Str) -> Result[(), Str] {
+    let short = |name: Str| if name.starts_with("refs/heads/") { name.slice(11, name.len()) } else { name }
     for l in (w.shared.read("packed-refs") ?? "").lines() {
         let other = l.slice((l.index_of(" ") ?? -1) + 1, l.len())
-        if other.starts_with("{full}/") || full.starts_with("{other}/") { return Err("there is a branch {other.slice(11, other.len())}, so there cannot be one called {name}") }
+        if other.starts_with("{full}/") || full.starts_with("{other}/") { return Err("there is a branch {short(other)}, so there cannot be one called {short(full)}") }
     }
-    move_ref(w, w.shared, full, None, at, who, note)
+    Ok(())
 }
 
 // Has HEAD be on a branch, `refs/heads/main`, or with "" on none but at a
@@ -944,7 +973,7 @@ fn drop_ref(w: Where, full: Str, was: Bytes) -> Result[(), Str] {
     let done = drop_locked(w, full, was)
     unlock(w.shared, full)
     done?
-    tidy_folders(w.shared, full, "refs/heads")
+    tidy_folders(w.shared, full, top(full))
     Ok(())
 }
 
@@ -1027,7 +1056,19 @@ pub fn rename_branch(w: Where, old: Str, new: Str, who: Person) -> Result[(), St
 pub fn follow(w: Where, name: Str, remote: Str, theirs: Str) -> Result[(), Str] {
     edit_config(w, |text| {
         let rest = section(text, "branch", name, None)
-        "{rest}{if rest == "" || rest.ends_with("\n") { "" } else { "\n" }}[branch \"{escaped(name)}\"]\n\tremote = {remote}\n\tmerge = {theirs}\n"
+        // what else is said of it stays
+        let mut own = ""
+        let mut inside = false
+        for l in text.lines() {
+            let t = l.trim()
+            if t.starts_with("[") {
+                inside = t == "[branch \"{escaped(name)}\"]"
+                continue
+            }
+            let key = t.slice(0, t.index_of("=") ?? t.len()).trim().to_lower()
+            if inside && t != "" && key != "remote" && key != "merge" { own = own + l + "\n" }
+        }
+        "{rest}{if rest == "" || rest.ends_with("\n") { "" } else { "\n" }}[branch \"{escaped(name)}\"]\n\tremote = {remote}\n\tmerge = {theirs}\n{own}"
     })
 }
 

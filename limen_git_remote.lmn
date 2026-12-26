@@ -1,0 +1,88 @@
+// The commands that reach other repositories. They are a program of their own,
+// so that limen-git itself needs no right to the network or to start others:
+// this one starts curl, ssh and what a person has git ask for a login.
+use places
+use push
+use remotes
+use repo
+use stage
+
+fn main(root: Root) -> Result[(), Str] {
+    let args = root.args()
+    let what = args.get(0) ?? ""
+    if what != "fetch" && what != "push" { return Err(usage()) }
+    // it has all of the disk, and has to be told where in it this is
+    let at = (root.exec.run("pwd", ["-P"]).map_error(|e| "pwd: {e.message()}")?).stdout.trim()
+    if !at.starts_with("/") { return Err("where this was started cannot be told") }
+    let reach = places.reach(if at == "/" { root.fs } else { root.fs.under(at.slice(1, at.len())) }, root.fs)
+    let r = repo.open(reach, reach.find(reach.path)?)?
+    let d = stage.desk(r, reach, root.env, root.clock)?
+    if what == "push" { send(root.stdout, root.stderr, d, root.exec, args.skip(1)) } else { fetch(root.stderr, d, root.exec, args.skip(1)) }
+}
+
+fn usage() -> Str {
+    [
+        "usage: limen-git-remote fetch [--all | REMOTE [REFSPEC...]] [--prune] [--tags | --no-tags] [--force]",
+        "       limen-git-remote push [-u] [REMOTE [REFSPEC...]] [--force | --force-with-lease[=REF[:ID]]] [--delete]",
+        "                             [--all] [--tags] [--follow-tags] [--no-verify] [--dry-run]",
+    ].join("\n")
+}
+
+fn fetch(err: Stderr, d: stage.Desk, exec: Exec, args: List[Str]) -> Result[(), Str] {
+    let mut wish = remotes.Fetch { from: "", specs: [], prune: None, tags: None, force: false, said: (["fetch"] + args).join(" ") }
+    let mut every = false
+    for a in args {
+        match a {
+            "-p" | "--prune" => { wish.prune = Some(true) },
+            "--no-prune" => { wish.prune = Some(false) },
+            "-t" | "--tags" => { wish.tags = Some(true) },
+            "-n" | "--no-tags" => { wish.tags = Some(false) },
+            "-f" | "--force" => { wish.force = true },
+            "--all" => { every = true },
+            _ => {
+                if a.starts_with("-") { return Err("fetch does not know {a}") }
+                if wish.from == "" { wish.from = a } else { wish.specs.push(a) }
+            },
+        }
+    }
+    if every && wish.from != "" { return Err("fetch --all takes no remote") }
+    let mut bad = false
+    for from in if every { remotes.all(d) } else { [wish.from] } {
+        let (text, good) = remotes.fetch(d, exec, { wish with from: from })?
+        err.write(text)
+        if !good { bad = true }
+    }
+    if bad { Err("some refs were left as they are") } else { Ok(()) }
+}
+
+fn send(out: Stdout, err: Stderr, d: stage.Desk, exec: Exec, args: List[Str]) -> Result[(), Str] {
+    let mut wish = push.Push { to: "", specs: [], force: false, leases: [], follow: false, branches: false, tags: false, near_tags: false, no_hooks: false, dry: false }
+    let mut names: List[Str] = []
+    let mut gone = false
+    for a in args {
+        match a {
+            "-f" | "--force" => { wish.force = true },
+            "--force-with-lease" => { wish.leases.push("") },
+            "-u" | "--set-upstream" => { wish.follow = true },
+            "-d" | "--delete" => { gone = true },
+            "--all" | "--branches" => { wish.branches = true },
+            "--tags" => { wish.tags = true },
+            "--follow-tags" => { wish.near_tags = true },
+            "--no-verify" => { wish.no_hooks = true },
+            "-n" | "--dry-run" => { wish.dry = true },
+            _ => {
+                if a.starts_with("--force-with-lease=") { wish.leases.push(a.slice(19, a.len())) } else if a.starts_with("-") { return Err("push does not know {a}") } else { names.push(a) }
+            },
+        }
+    }
+    // what is said of one ref counts more than what is said of all
+    wish.leases = wish.leases.filter(|l| l != "") + wish.leases.filter(|l| l == "")
+    wish.to = names.first() ?? ""
+    let specs = names.skip(1)
+    if gone && (specs.is_empty() || specs.any(|s| s.contains(":")) || wish.branches || wish.tags) { return Err("push --delete takes a remote and the names of what is to go, and no --all or --tags") }
+    wish.specs = if gone { specs.map(|s| ":{s}") } else { specs }
+    let (said, follows, why) = push.run(d, exec, wish)?
+    err.write(said)
+    out.write(follows)
+    if why == "" { Ok(()) } else { Err(why) }
+}
