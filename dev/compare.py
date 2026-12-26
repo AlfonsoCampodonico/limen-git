@@ -95,7 +95,18 @@ head = subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=repo, 
 if head:
     same("log", run(tool, "log"), run("git", "log"))
     same("log --oneline", run(tool, "log", "--oneline"), run("git", "log", "--oneline"))
+for how in ([], ["--porcelain"]):
+    same(" ".join(["worktree list", *how]), run(tool, "worktree", "list", *how), run("git", "worktree", "list", *how))
+bare = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=repo, capture_output=True).stdout != b"true\n"
+if bare and head:
+    patches("diff HEAD~1 HEAD", run(tool, "diff", "HEAD~1", "HEAD"), run("git", "diff", "HEAD~1", "HEAD"), None, None)
 for how in ([], ["--no-renames"]):
+    if bare:
+        # there are no files to tell of, and both say so
+        for a in (tool, "status"), ("git", "status"):
+            if subprocess.run(a, cwd=repo, capture_output=True).returncode == 0:
+                sys.exit(f"{a} should have failed")
+        break
     also = "".join(" " + h for h in how)
     same("status" + also, run(tool, "status", *how), run("git", "status", "--porcelain", *how))
     patches("diff" + also, run(tool, "diff", *how), run("git", "diff", *how), None, None)

@@ -49,3 +49,10 @@ jobs:
             python3 dev/compare.py build/limen-git "$RUNNER_TEMP/moved$seed"
           done
           python3 dev/compare.py build/limen-git .
+          for kind in sha1 sha256; do
+            sh dev/places_repos.sh "$RUNNER_TEMP/places-$kind" $kind > "$RUNNER_TEMP/list"
+            while read -r folder; do
+              echo "== $kind $folder"
+              python3 dev/compare.py build/limen-git "$RUNNER_TEMP/places-$kind/$folder" 5
+            done < "$RUNNER_TEMP/list"
+          done

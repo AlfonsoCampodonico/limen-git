@@ -70,14 +70,29 @@ limen-git status
 limen-git diff                       # files against the index
 limen-git diff --cached [COMMIT]     # the index against a commit
 limen-git diff COMMIT COMMIT
+limen-git worktree list [--porcelain]
 ```
 
 Files that moved are shown as such, as git does; `--no-renames` leaves that
 out in any of them.
 
-Start it in the folder that holds `.git`. The program is built with one grant,
-to read the folder it is started in (`fs=.:ro`). It can write nothing and
-reach no network, and the system's sandbox holds it to that.
+Start it anywhere in a repository: in a subfolder, a linked worktree, a
+submodule or a bare repository too.
+
+It can write nothing and reach no network, and the system's sandbox holds it to
+that. It is built with two grants, both to read: the folder it is started in
+(`fs=.:ro`) and the rest of the disk (`folder=disk=/:ro`). The second is there
+because a linked worktree keeps its branch, index and commits in the main
+repository's folder, outside its own, and only a file inside says where. It is
+used to find the repository above a subfolder and to read what such a file
+points to. To hold a run to the folder it is started in, take the second away:
+
+```sh
+LIMEN_GRANTS=fs limen-git status
+```
+
+Everything works as before then, except what lies outside that folder: in a
+linked worktree it says where the git data is and stops.
 
 ## The same as git
 
@@ -87,7 +102,9 @@ print the same bytes as `git log`, `git log --oneline` and
 one: of the 8,015 files that limen-lang's last 300 commits changed, 7,664
 patches are git's to the byte. The other 351 put a change elsewhere, and
 `git apply` makes the same files of them. `dev/hard_repo.sh` makes a small
-repository of what is awkward to read, in SHA-1 and SHA-256.
+repository of what is awkward to read, in SHA-1 and SHA-256, and
+`dev/places_repos.sh` repositories whose git data is not simply in `.git`:
+linked worktrees, bare repositories and submodules in many states.
 
 Which files moved, and how much of each is the same, is worked out as git
 does it. `dev/moved_repo.py` makes repositories where that is often a close
@@ -98,12 +115,12 @@ What it does not do:
 
 - See a change to a file's mode alone on the disk, since Limen does not tell
   whether a file can be run.
-- Look into submodules, or read your global gitignore, `.gitattributes`,
-  mailmaps or filters such as Git LFS and `core.autocrlf`.
+- Read your global gitignore and config, `.gitattributes`, mailmaps or filters
+  such as Git LFS and `core.autocrlf`.
 - Show both sides of a conflict in `diff`.
-- Open linked worktrees, reftables, split or sparse indexes, or repositories
+- Open reftables, split or sparse indexes, or repositories
   that borrow objects from others. It says so and stops.
-- Write anything.
+- Write anything, so it lists worktrees but does not make or remove them.
 
 ## The code
 
@@ -111,6 +128,7 @@ What it does not do:
 |---|---|
 | `limen_git.lmn` | the commands, and how work is shared out |
 | `store.lmn`, `inflate.lmn` | objects, packs and their compression |
+| `places.lmn`, `config.lmn` | where the git data is, and the worktrees |
 | `repo.lmn` | refs, commits and the walk through them |
 | `index.lmn`, `changes.lmn`, `ignore.lmn` | which files differ |
 | `renames.lmn` | which of them moved |

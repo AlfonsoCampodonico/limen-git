@@ -1,0 +1,109 @@
+// The text of a git config file, or of `.gitmodules`: `[section "name"]` and
+// lines of `key = value`. Files it includes are not read.
+
+pub struct Entry {
+    // in small letters
+    pub section: Str,
+    pub name: Str,
+    pub key: Str,
+    pub value: Str,
+}
+
+pub fn parse(text: Str) -> List[Entry] {
+    let mut out: List[Entry] = []
+    let mut section = ""
+    let mut name = ""
+    let mut before = ""
+    for l in text.lines() {
+        let mut line = (before + l).trim()
+        before = ""
+        if line.starts_with("[") {
+            let end = closing(line)
+            let head = line.slice(1, end)
+            match head.index_of("\"") {
+                Some(at) => {
+                    section = head.slice(0, at).trim().to_lower()
+                    name = plain(head.slice(at, head.len()))
+                },
+                None => {
+                    // `[section.name]` is how it was once written
+                    let at = head.index_of(".") ?? head.len()
+                    section = head.slice(0, at).trim().to_lower()
+                    name = head.slice(at + 1, head.len()).trim()
+                },
+            }
+            line = line.slice(end + 1, line.len()).trim()
+        }
+        if line == "" || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.ends_with("\\") && !line.ends_with("\\\\") {
+            before = line.slice(0, line.len() - 1)
+            continue
+        }
+        let at = line.index_of("=") ?? line.len()
+        // a key alone says yes
+        let value = if at == line.len() { "true" } else { plain(line.slice(at + 1, line.len()).trim()) }
+        out.push(Entry { section: section, name: name, key: line.slice(0, at).trim().to_lower(), value: value })
+    }
+    out
+}
+
+// Where the `]` of a section is, which its name can have in it too.
+fn closing(line: Str) -> Int {
+    let b = line.to_bytes()
+    let mut inside = false
+    let mut i = 1
+    while i < b.len() {
+        if b[i] == 34 { inside = !inside }
+        if b[i] == 92 { i = i + 1 }
+        if i < b.len() && b[i] == 93 && !inside { return i }
+        i = i + 1
+    }
+    b.len()
+}
+
+// A value without its quotes and what is after `#` or `;`.
+fn plain(text: Str) -> Str {
+    let b = text.to_bytes()
+    let mut out = bytes([])
+    let mut inside = false
+    // where it ends when what follows is blank
+    let mut end = 0
+    let mut i = 0
+    while i < b.len() {
+        let mut c = b[i]
+        i = i + 1
+        if c == 34 {
+            inside = !inside
+            end = out.len()
+            continue
+        }
+        if !inside && (c == 35 || c == 59) { break }
+        if c == 92 && i < b.len() {
+            c = if b[i] == 110 { 10 } else if b[i] == 116 { 9 } else { b[i] }
+            i = i + 1
+        }
+        out.push(c)
+        if inside || c != 32 && c != 9 { end = out.len() }
+    }
+    out.slice(0, end).to_str()
+}
+
+// The last word on something, "" when there is none.
+pub fn get(all: List[Entry], section: Str, name: Str, key: Str) -> Str {
+    let mut found = ""
+    for e in all {
+        if e.section == section && e.name == name && e.key == key { found = e.value }
+    }
+    found
+}
+
+pub fn yes(value: Str) -> Bool { ["true", "yes", "on", "1"].contains(value.to_lower()) }
+
+test "a config" {
+    let all = parse("[core]\n\tbare = false ; no\n Bare=TRUE\n[submodule \"a \\\"b] c\"] ignore = \" x # y\" # z\n[a]b\n[x]\nk = one \\\n  two\n")
+    assert(yes(get(all, "core", "", "bare")))
+    assert(get(all, "submodule", "a \"b] c", "ignore") == " x # y")
+    assert(get(all, "a", "", "b") == "true")
+    assert(get(all, "x", "", "k").starts_with("one"))
+    assert(get(all, "x", "", "none") == "")
+}

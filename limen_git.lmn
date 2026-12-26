@@ -1,20 +1,25 @@
 // git's reading commands, in Limen. Build it with the folder it may read:
-//   limen build limen_git.lmn --grant fs=.:ro -o limen-git
+//   limen build limen_git.lmn --grant fs=.:ro --grant folder=disk=/:ro -o limen-git
+// Without the second it reads only the folder it is started in.
 use changes
+use hex
 use index
 use log
 use patch
+use places
 use renames
 use repo
 
 fn main(root: Root) -> Result[(), Str] {
     let args = root.args()
-    let mut r = repo.open(root.fs)?
+    let reach = places.reach(root.fs, root.folder("disk"))
+    let mut r = repo.open(reach, reach.find(reach.path)?)?
     match args.get(0) ?? "" {
         "log" => show_log(root.stdout, mut r, args.skip(1)),
         "status" => show_status(root.stdout, mut r, args.skip(1)),
         "diff" => show_diff(root.stdout, mut r, args.skip(1)),
-        _ => Err("usage: limen-git log [-n N] [--oneline] [-p] [COMMIT...] | status | diff [--cached] [COMMIT [COMMIT]]; --no-renames with any of them"),
+        "worktree" => show_trees(root.stdout, mut r, args.skip(1)),
+        _ => Err("usage: limen-git log [-n N] [--oneline] [-p] [COMMIT...] | status | diff [--cached] [COMMIT [COMMIT]] | worktree list [--porcelain]; --no-renames with any of them"),
     }
 }
 
@@ -99,7 +104,7 @@ fn write_commits(shared: repo.Repo, commits: List[repo.Commit], short: Bool, pat
         }
         if patches && c.parents.len() < 2 {
             let before = if c.parents.is_empty() { bytes([]) } else { (r.commit(c.parents[0])?).tree }
-            let found = changes.trees(mut r, before, c.tree)?
+            let found = changes.shown(r, changes.trees(mut r, before, c.tree)?)
             let all = if moves { renames.find(mut r, found, false)? } else { found }
             if !all.is_empty() && !short { text.push(10) }
             for x in all { patch.write(mut text, mut r, x, false)? }
@@ -113,10 +118,11 @@ fn show_status(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str
     for a in args {
         if a != "--no-renames" { return Err("status does not know {a}") }
     }
+    if r.at.root == "" { return Err(no_files()) }
     let known = index.read(r.git, r.wide)?
     let last = head_tree(mut r)?
     let mut staged = changes.staged(mut r, last, known)?
-    let disk = changes.disk(r, known, true)
+    let disk = changes.disk(r, known, true)?
     let mut changed = disk.changed
     if args.is_empty() {
         staged = renames.find(mut r, staged, false)?
@@ -187,12 +193,14 @@ fn show_diff(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] 
         let known = index.read(r.git, r.wide)?
         all = changes.staged(mut r, tree, known)?
     } else if of.is_empty() {
+        if r.at.root == "" { return Err(no_files()) }
         let known = index.read(r.git, r.wide)?
-        all = changes.disk(r, known, false).changed
+        all = (changes.disk(r, known, false)?).changed
         disk = true
     } else {
         return Err("diff takes --cached with a commit or none, two commits, or nothing")
     }
+    all = changes.shown(r, all)
     if !all.is_empty() { r.store.warm() }
     if moves { all = renames.find(mut r, all, disk)? }
     // a batch of files at a time, by several tasks at once
@@ -213,4 +221,49 @@ fn write_changes(shared: repo.Repo, all: List[changes.Change], disk: Bool) -> Re
     let mut text = bytes([])
     for c in all { patch.write(mut text, mut r, c, disk)? }
     Ok(text)
+}
+
+fn no_files() -> Str { "this repository has no files beside it, only their history: start it in a worktree" }
+
+fn blank(n: Int) -> Str { (0..<n).map(|_| " ").join("") }
+
+// As `git worktree list`.
+fn show_trees(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+    let long = args.get(1) == Some("--porcelain")
+    if args.get(0) != Some("list") || args.len() > (if long { 2 } else { 1 }) { return Err("worktree takes list, and --porcelain after it") }
+    let all = r.at.trees(r.reach)
+    let mut heads: List[(Str, Bytes)] = []
+    let mut briefs: List[Str] = []
+    let mut wide = 0
+    let mut digits = 0
+    for t in all {
+        let (branch, id) = r.head_of(t.git)
+        // no commit yet
+        let id = id ?? bytes((0..<r.wide).map(|_| 0))
+        let brief = if long { "" } else { r.store.brief(id) }
+        heads.push((branch, id))
+        briefs.push(brief)
+        wide = wide.max(t.path.chars().len())
+        if !t.bare { digits = digits.max(brief.len()) }
+    }
+    let mut text = ""
+    for (i, t) in all.with_index() {
+        let (branch, id) = heads[i]
+        if long {
+            text = text + "worktree {t.path}\n"
+            text = text + if t.bare { "bare\n" } else { "HEAD {hex.encode(id)}\n{if branch == "" { "detached" } else { "branch {branch}" }}\n" }
+            if t.locked { text = text + "locked{if t.why == "" { "" } else { " {patch.quoted("", t.why)}" }}\n" }
+            if t.gone != "" { text = text + "prunable {t.gone}\n" }
+            text = text + "\n"
+        } else {
+            text = text + t.path + blank(wide + 2 - t.path.chars().len())
+            let name = if branch.starts_with("refs/heads/") { branch.slice(11, branch.len()) } else { branch }
+            text = text + if t.bare { "(bare)" } else { "{briefs[i]}{blank(digits + 1 - briefs[i].len())}{if branch == "" { "(detached HEAD)" } else { "[{name}]" }}" }
+            if t.locked { text = text + " locked" }
+            if t.gone != "" { text = text + " prunable" }
+            text = text + "\n"
+        }
+    }
+    out.write(text)
+    Ok(())
 }

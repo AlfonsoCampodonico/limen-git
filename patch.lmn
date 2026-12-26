@@ -25,7 +25,9 @@ pub fn write(mut out: Bytes, mut r: repo.Repo, c: changes.Change, disk: Bool) ->
     let mut new = none
     let mut new_id = c.new
     if c.new_mode != 0 {
-        if disk {
+        if disk && changes.is_module(c.new_mode) {
+            new = "Subproject commit {hex.encode(c.new)}{if c.dirty { "-dirty" } else { "" }}\n".to_bytes()
+        } else if disk {
             new = on_disk(r, c)?
             new_id = store.name_of(new, r.wide)
             if c.how == "M" && new_id == c.old && c.old_mode == c.new_mode { return Ok(()) }
@@ -40,10 +42,12 @@ pub fn write(mut out: Bytes, mut r: repo.Repo, c: changes.Change, disk: Bool) ->
     let modes = c.old_mode != 0 && c.new_mode != 0 && c.old_mode != c.new_mode
     if modes { text(mut out, "old mode {octal(c.old_mode)}\nnew mode {octal(c.new_mode)}\n") }
     if c.how == "R" { text(mut out, "similarity index {c.score}%\nrename from {quoted("", c.from)}\nrename to {quoted("", c.path)}\n") }
-    if c.old == new_id { return Ok(()) }
-    let from = if c.old_mode == 0 { nothing(mut r) } else { r.store.brief(c.old) }
-    let to = if c.new_mode == 0 { nothing(mut r) } else { r.store.brief(new_id) }
-    text(mut out, "index {from}..{to}{if c.old_mode == c.new_mode { " {octal(c.old_mode)}" } else { "" }}\n")
+    if c.old == new_id && !c.dirty { return Ok(()) }
+    if c.old != new_id {
+        let from = if c.old_mode == 0 { nothing(mut r) } else { r.store.brief(c.old) }
+        let to = if c.new_mode == 0 { nothing(mut r) } else { r.store.brief(new_id) }
+        text(mut out, "index {from}..{to}{if c.old_mode == c.new_mode { " {octal(c.old_mode)}" } else { "" }}\n")
+    }
     if old == new { return Ok(()) }
     let a = if c.old_mode == 0 { "/dev/null" } else { a }
     let b = if c.new_mode == 0 { "/dev/null" } else { b }
