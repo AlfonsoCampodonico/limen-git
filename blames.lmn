@@ -2,14 +2,18 @@
 use blame
 use changes
 use hex
+use index
 use log
 use renames
 use repo
 use settings
 use stage
+use write
 
 struct Files {
     r: repo.Repo,
+    // what is staged
+    index: fn() -> Result[index.Index, Str],
     // commits and their trees that another task reads ahead
     more: fn() -> List[Ahead],
     // the last of those that came, and those before them
@@ -79,6 +83,13 @@ fn read(mut self: Files, id: Bytes) -> Result[Bytes, Str] {
 }
 
 fn moved(mut self: Files, old: Bytes, new: Bytes, path: Str) -> Result[Option[Str], Str] {
+    if new.is_empty() {
+        // from there to what is staged, but this one as it is on the disk
+        let none = bytes([])
+        let came = changes.Change { path: path, how: "A", old: none, new: none, old_mode: 0, new_mode: write.file_mode(false), from: "", score: 0, dirty: false }
+        let some = (changes.staged(mut self.r, old, (self.index)()?)?).filter(|c| c.how == "D" && c.path != path) + [came]
+        return Ok((renames.find(mut self.r, some, true)?).find(|c| c.how == "R").map(|c| c.from))
+    }
     let all = changes.trees(mut self.r, old, new)?
     // a file that came can only be one that went
     let some = all.filter(|c| c.how == "D" || c.path == path)
@@ -106,15 +117,26 @@ pub fn write(d: stage.Desk, path: Str, name: Str, lines: (Int, Int)) -> Result[B
         if text != raw && let Some(f) = (d.index_of()?).files().find(|f| f.path == path && f.stage % 2 == 0) { text = (r.keeps)(path, raw, f.id) }
         disk = Some(text)
     }
+    // what is being merged comes before the files too
+    let others = if disk.is_some() { write.merging(d.w) } else { [] }
+    if !others.is_empty() && !(d.index_of()?).files().any(|f| f.path == path && f.stage > 0) {
+        // it can come with the merge
+        let mut there = false
+        for id in [from] + others {
+            let tree = r.peel(id, 2)?
+            if changes.file_in(mut r, tree, path)? != None { there = true }
+        }
+        if !there { return Err("there is no file {path} in that commit") }
+    }
     let more: Chan[List[Ahead]] = channel(4)
-    let mut mine = Files { r: r, more: || more.recv() ?? [], got: map(), past: map(), next: from }
+    let mut mine = Files { r: r, index: || d.index_of(), more: || more.recv() ?? [], got: map(), past: map(), next: from }
     let enough: Chan[()] = channel(0)
     let ends = r.shallow().keys()
     let (shared, wide) = (r, r.wide)
     let mut all: Result[blame.Blame, Str] = Err("")
     group g {
         g.go(|| read_ahead(shared, from, more, enough))
-        all = whose(wide, from, path, disk, mut mine, ends)
+        all = whose(wide, from, path, disk, mut mine, ends, others)
         enough.close()
     }
     let mut b = all?
@@ -177,8 +199,8 @@ pub fn write(d: stage.Desk, path: Str, name: Str, lines: (Int, Int)) -> Result[B
     Ok(out)
 }
 
-fn whose(wide: Int, from: Bytes, path: Str, disk: Option[Bytes], mut mine: Files, ends: List[Bytes]) -> Result[blame.Blame, Str] {
-    let mut b = blame.start(wide, from, path, disk, mut mine, ends)?
+fn whose(wide: Int, from: Bytes, path: Str, disk: Option[Bytes], mut mine: Files, ends: List[Bytes], others: List[Bytes]) -> Result[blame.Blame, Str] {
+    let mut b = blame.start(wide, from, path, disk, mut mine, ends, others)?
     while !b.go_on(1000, mut mine)? {}
     Ok(b)
 }
