@@ -4,6 +4,7 @@ use arena
 use config
 use ignore
 use index
+use path
 use places
 use repo
 use store
@@ -163,10 +164,12 @@ fn leaves(mut r: repo.Repo, id: Bytes, under: Str, trees: Map[Str, Bytes], mut o
 // What is staged: from a commit's tree to the index.
 pub fn staged(mut r: repo.Repo, root: Bytes, index: index.Index) -> Result[List[Change], Str] {
     let mut out: List[Change] = []
+    // nothing is staged at all
+    if !root.is_empty() && index.trees.get("") == Some(root) { return Ok(out) }
     let mut last: List[Leaf] = []
     leaves(mut r, root, "", index.trees, mut last)?
     let none = bytes([])
-    let files = index.files
+    let files = index.files()
     let mut i = 0
     let mut j = 0
     while i < last.len() || j < files.len() {
@@ -205,19 +208,10 @@ fn add(mut out: List[Change], f: index.Known, old: Bytes, old_mode: Int) {
 
 // ---------- the index and the disk ----------
 
-// One folder git has files in.
-struct Folder {
-    // "" or ending in a slash
-    path: Str,
-    // places in the index
-    files: List[Int],
-    folders: List[Str],
-}
-
 // What one task finds.
 struct Found {
     changed: List[Change],
-    // by folder: what git does not know of there, before ignore rules
+    // what git does not know of in a folder, before ignore rules
     strange: List[(Str, List[Str])],
     // what kept it from looking, "" for nothing
     fault: Str,
@@ -239,32 +233,45 @@ pub struct Disk {
     pub untracked: List[Str],
 }
 
-pub fn disk(r: repo.Repo, known: index.Index, untracked: Bool) -> Result[Disk, Str] {
-    // read by every task: counting who holds it would have them wait
-    let index = arena.forever(known)
-    let folders = arena.forever(folders_of(index.files))
-    // enough pieces for the slowest to matter little
-    let size = (folders.len() / 64).max(1)
+pub fn disk(r: repo.Repo, index: index.Index, untracked: Bool) -> Result[Disk, Str] {
     let work = r.work
-    let wide = r.wide
-    let modules = modules_of(r, known)
+    let modules = modules_of(r, index)
+    // a folder that several pieces have files under is read once, for all
+    let wanted = if untracked { on_the_way(index) } else { [] }
+    let read = group g {
+        for some in wanted.chunks((wanted.len() / 16).max(1)) { g.go(|| some.map(|under| (under, path.items(work, under) ?? []))) }
+    }
+    let mut known: Map[Str, List[path.Item]] = map()
+    for part in read {
+        for (under, items) in part { known[under] = items }
+    }
+    let ready = arena.forever(known)
     let found = group g {
-        for piece in folders.chunks(size) {
-            g.go(|| look(work, wide, index, piece, untracked, modules))
-        }
+        for piece in index.pieces { g.go(|| look(work, r.modes, index, ready, piece, untracked, modules)) }
     }
     let mut changed: List[Change] = []
     let mut strange: Map[Str, List[Str]] = map()
     for f in found {
         if f.fault != "" { return Err(f.fault) }
         changed = changed + f.changed
-        for (under, names) in f.strange { strange[under] = names }
+        for (under, names) in f.strange {
+            // a folder in two pieces: strange is what neither of them knows
+            strange[under] = match strange.get(under) {
+                Some(before) => {
+                    let too: Map[Str, Bool] = map(names.map(|n| (n, true)))
+                    before.filter(|n| too.contains(n))
+                },
+                None => names,
+            }
+        }
     }
+    if untracked && index.pieces.is_empty() { strange[""] = (work.list("") ?? []).filter(|n| n != ".git") }
     let mut fresh: List[Str] = []
     if untracked {
         let mut rules: Map[Str, ignore.Rules] = map()
         rules[""] = with_own(ignore.none().with_file("", r.at.shared.read("info/exclude") ?? ""), work, "")
         for (under, names) in strange.entries() {
+            if names.is_empty() { continue }
             let own = rules_of(work, under, mut rules)
             for name in names { judge(work, "{under}{name}", own, mut fresh) }
         }
@@ -273,7 +280,7 @@ pub fn disk(r: repo.Repo, known: index.Index, untracked: Bool) -> Result[Disk, S
 }
 
 fn modules_of(r: repo.Repo, known: index.Index) -> Modules {
-    let skip = if known.files.any(|f| is_module(f.mode)) { skipped(r) } else { map() }
+    let skip = if known.modules { skipped(r) } else { map() }
     Modules { reach: r.reach, root: r.at.root, skip: skip, others: config.get(r.at.config, "diff", "", "ignoresubmodules") }
 }
 
@@ -364,110 +371,174 @@ fn holds(work: Fs, under: Str, rules: ignore.Rules) -> Bool {
     false
 }
 
-fn folders_of(files: List[index.Known]) -> List[Folder] {
-    let mut out = [Folder { path: "", files: [], folders: [] }]
-    let mut at: Map[Str, Int] = map([("", 0)])
-    let mut here = ""
-    let mut k = 0
-    for i in 0..<files.len() {
-        let path = files[i].path
-        let end = (path.last_index_of("/") ?? -1) + 1
-        if end != here.len() || !path.starts_with(here) {
-            here = path.slice(0, end)
-            k = folder(here, mut out, mut at)
+// A folder of a piece, before it is looked at.
+struct Folder {
+    // its path, "" or ending in a slash, is what a path in the index has here
+    from: Int,
+    to: Int,
+    // the entries of its files, and their names
+    files: List[Int],
+    names: List[Str],
+    // the folders in it, and their names
+    inner: List[Int],
+    inner_names: List[Str],
+}
+
+fn starts(b: Bytes, folder: Folder, from: Int, to: Int) -> Bool {
+    let n = folder.to - folder.from
+    if n > to - from { return false }
+    // from the end, where the names of folders next to each other differ
+    let mut i = n - 1
+    while i >= 0 && b[folder.from + i] == b[from + i] { i = i - 1 }
+    i < 0
+}
+
+// The folders on the way to where a piece starts.
+fn on_the_way(index: index.Index) -> List[Str] {
+    let mut out: Map[Str, Bool] = map([("", true)])
+    for piece in index.pieces {
+        let (from, end, _) = index.path(piece.at)
+        for i in from..<end {
+            if index.data[i] == 47 { out[index.data.slice(from, i + 1).to_str()] = true }
         }
-        out[k].files.push(i)
+    }
+    out.keys()
+}
+
+fn folders_of(index: index.Index, piece: index.Piece) -> List[Folder] {
+    let b = index.data
+    let mut out = [Folder { from: 0, to: 0, files: [], names: [], inner: [], inner_names: [] }]
+    // the folders on the way to the file, the outermost first
+    let mut way = [0]
+    let mut at = piece.at
+    for _ in 0..<piece.count {
+        let (from, end, next) = index.path(at)
+        let mut cut = end
+        while cut > from && b[cut - 1] != 47 { cut = cut - 1 }
+        while !starts(b, out[way[way.len() - 1]], from, cut) {
+            let _ = way.pop()
+        }
+        let mut k = way[way.len() - 1]
+        while out[k].to - out[k].from < cut - from {
+            let start = from + out[k].to - out[k].from
+            let mut to = start
+            while b[to] != 47 { to = to + 1 }
+            out[k].inner.push(out.len())
+            out[k].inner_names.push(b.slice(start, to).to_str())
+            k = out.len()
+            way.push(k)
+            out.push(Folder { from: from, to: to + 1, files: [], names: [], inner: [], inner_names: [] })
+        }
+        out[k].files.push(at)
+        out[k].names.push(b.slice(cut, end).to_str())
+        at = next
     }
     out
 }
 
-fn folder(path: Str, mut out: List[Folder], mut at: Map[Str, Int]) -> Int {
-    if let Some(k) = at.get(path) { return k }
-    let start = (path.slice(0, path.len() - 1).last_index_of("/") ?? -1) + 1
-    let up = folder(path.slice(0, start), mut out, mut at)
-    out[up].folders.push(path.slice(start, path.len() - 1))
-    let k = out.len()
-    out.push(Folder { path: path, files: [], folders: [] })
-    at[path] = k
-    k
-}
-
-fn look(work: Fs, wide: Int, index: index.Index, folders: List[Folder], untracked: Bool, modules: Modules) -> Found {
+fn look(work: Fs, modes: Bool, index: index.Index, ready: Map[Str, List[path.Item]], piece: index.Piece, untracked: Bool, modules: Modules) -> Found {
     let mut changed: List[Change] = []
     let mut strange: List[(Str, List[Str])] = []
     let mut fault = ""
-    for f in folders {
+    let folders = folders_of(index, piece)
+    // whether each is a folder on the disk too, and not a link to one
+    let mut there = folders.map(|_| false)
+    there[0] = true
+    for (n, f) in folders.with_index() {
+        // everything in it at once: the folder is opened one time, whatever it holds
+        let under = index.data.slice(f.from, f.to).to_str()
+        let items = if !there[n] { [] } else if untracked { ready.get(under) ?? (path.items(work, under) ?? []) } else { path.items(work, under, only: Some(f.names + f.inner_names)) ?? [] }
+        let mut known = if untracked { items.map(|_| false) } else { [] }
+        for (i, inner) in f.inner.with_index() {
+            let k = find(items, f.inner_names[i])
+            if k >= 0 && items[k].is_dir {
+                there[inner] = true
+                if untracked { known[k] = true }
+            }
+        }
         let mut torn = ""
-        for i in f.files {
-            let k = index.files[i]
-            if k.stage > 0 {
-                if k.path != torn { changed.push(unmerged(index.files, i)) }
-                torn = k.path
-            } else if k.away {
+        let mut k = 0
+        for (i, at) in f.files.with_index() {
+            // both are in the order of the names
+            let name = f.names[i]
+            while k < items.len() && items[k].name < name { k = k + 1 }
+            let here = k < items.len() && items[k].name == name
+            if here {
+                let item = items[k]
+                let when = item.modified_ms.value()
+                // git does not name a folder where a file was, either
+                if untracked { known[k] = true }
+                // one changed in the moment the index was written can look as it was
+                if item.is_file && when < index.written && index.says(at, if !modes { index.mode(at) } else if item.is_executable { 33261 } else { 33188 }, item.size, when) { continue }
+            }
+            let (file, _) = index.entry(at)
+            if file.stage > 0 {
+                if file.path != torn { changed.push(unmerged(index, at, f.files.len() - i, file)) }
+                torn = file.path
+            } else if file.away {
                 continue
-            } else if is_module(k.mode) && is_folder(work, k.path) {
-                match module(modules, k, untracked) {
+            } else if is_module(file.mode) && here && items[k].is_dir {
+                match module(modules, file, untracked) {
                     Ok(Some(c)) => changed.push(c),
                     Ok(None) => {},
                     Err(e) => { fault = e },
                 }
             } else {
-                if let Some(c) = touched(work, wide, k, index.written) { changed.push(c) }
+                if let Some(c) = touched(work, modes, index.wide, file, if here { Some(items[k]) } else { None }) { changed.push(c) }
             }
         }
         if untracked {
-            let names = work.list(f.path) ?? []
-            let inner = f.folders.sort()
-            let skip = f.path.len()
-            let mut others: List[Str] = []
-            let mut i = 0
-            let mut j = 0
-            for name in names {
-                // both lists are in the order of the names
-                while i < f.files.len() && index.files[f.files[i]].path.slice(skip, 1 << 30) < name { i = i + 1 }
-                while j < inner.len() && inner[j] < name { j = j + 1 }
-                if i < f.files.len() && index.files[f.files[i]].path.slice(skip, 1 << 30) == name || j < inner.len() && inner[j] == name { continue }
-                if name != ".git" { others.push(name) }
+            // none too: another piece may have the folder as well
+            let mut names: List[Str] = []
+            for (i, item) in items.with_index() {
+                if !known[i] && item.name != ".git" { names.push(item.name) }
             }
-            if !others.is_empty() { strange.push((f.path, others)) }
+            strange.push((under, names))
         }
     }
     Found { changed: changed, strange: strange, fault: fault }
 }
 
-fn unmerged(files: List[index.Known], from: Int) -> Change {
-    let f = files[from]
+// The place of a name among items in the order of names, or -1.
+fn find(items: List[path.Item], name: Str) -> Int {
+    let mut low = 0
+    let mut high = items.len()
+    while low < high {
+        let half = (low + high) / 2
+        if items[half].name < name { low = half + 1 } else { high = half }
+    }
+    if low < items.len() && items[low].name == name { low } else { -1 }
+}
+
+// A conflict, whose sides are among the `most` entries from here.
+fn unmerged(index: index.Index, from: Int, most: Int, f: index.Known) -> Change {
     let mut sides = 0
-    let mut i = from
-    while i < files.len() && files[i].path == f.path {
-        sides = sides | 1 << (files[i].stage - 1)
-        i = i + 1
+    let mut at = from
+    for _ in 0..<most {
+        let (side, next) = index.entry(at)
+        if side.path != f.path { break }
+        sides = sides | 1 << (side.stage - 1)
+        at = next
     }
     let how = ["", "DD", "AU", "UD", "UA", "DU", "AA", "UU"][sides]
     Change { path: f.path, how: how, old: f.id, new: bytes([]), old_mode: f.mode, new_mode: f.mode, from: "", score: 0, dirty: false }
 }
 
 // A known file that is not as git last saw it.
-fn touched(work: Fs, wide: Int, f: index.Known, written: Int) -> Option[Change] {
+fn touched(work: Fs, modes: Bool, wide: Int, f: index.Known, there: Option[path.Item]) -> Option[Change] {
     let none = bytes([])
     let gone = Some(change(f.path, f.id, f.mode, none, 0))
-    if is_link(f.mode) {
-        return match work.read_link(f.path) {
-            Ok(to) if store.name_of(to.to_bytes(), wide) == f.id => None,
-            Ok(_) => Some(change(f.path, f.id, f.mode, none, f.mode)),
-            Err(_) => if work.info(f.path).map(|i| i.is_file) ?? false { Some(change(f.path, f.id, f.mode, none, 33188)) } else { gone },
-        }
+    let Some(item) = there else { return gone }
+    if item.is_link {
+        if !is_link(f.mode) { return Some(change(f.path, f.id, f.mode, none, 40960)) }
+        let Ok(to) = work.read_link(f.path) else { return gone }
+        return if store.name_of(to.to_bytes(), wide) == f.id { None } else { Some(change(f.path, f.id, f.mode, none, f.mode)) }
     }
-    let Ok(info) = work.info(f.path) else {
-        return if work.read_link(f.path).is_ok() { Some(change(f.path, f.id, f.mode, none, 40960)) } else { gone }
-    }
-    if !info.is_file { return gone }
+    if !item.is_file { return gone }
     if is_module(f.mode) { return Some(change(f.path, f.id, f.mode, none, 33188)) }
-    if f.coming { return Some(change(f.path, none, 0, none, f.mode)) }
-    let when = info.modified_ms.value()
-    // one changed in the moment the index was written can look as it was
-    if when == f.modified && info.size & 0xffff_ffff == f.size && when < written { return None }
-    if work.read_link(f.path).is_ok() { return Some(change(f.path, f.id, f.mode, none, 40960)) }
-    if let Ok(text) = work.read(f.path) && store.name_of(text.to_bytes(), wide) == f.id { return None }
-    Some(change(f.path, f.id, f.mode, none, f.mode))
+    let mode = if !modes && !is_link(f.mode) { f.mode } else if item.is_executable { 33261 } else { 33188 }
+    if f.coming { return Some(change(f.path, none, 0, none, mode)) }
+    let same = work.read(f.path).map(|text| store.name_of(text.to_bytes(), wide) == f.id) ?? false
+    if same && mode == f.mode { return None }
+    Some(change(f.path, f.id, f.mode, none, mode))
 }

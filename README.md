@@ -113,8 +113,6 @@ and so does this, so an older git gives a few files another percentage.
 
 What it does not do:
 
-- See a change to a file's mode alone on the disk, since Limen does not tell
-  whether a file can be run.
 - Read your global gitignore and config, `.gitattributes`, mailmaps or filters
   such as Git LFS and `core.autocrlf`.
 - Show both sides of a conflict in `diff`.

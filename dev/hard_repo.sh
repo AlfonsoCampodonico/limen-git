@@ -19,6 +19,7 @@ ln -s lines link
 mkdir -p src/deep/er src-b src.c
 echo 'fn main() {}' > src/a.lmn; echo b > src/deep/er/b; echo c > src-b/c; echo d > src.c/d; echo s > src.d
 printf '*.log\n!keep.log\n/out/\nbuild/\n' > .gitignore
+mkdir -p here/a here/b turned gone/deep; echo 1 > here/a/1; echo 2 > here/b/2; echo 3 > turned/3; echo 4 > gone/deep/4; echo 5 > solid; echo 6 > run
 git add -A
 GIT_AUTHOR_DATE='1700000000 -0330' git commit -q -m 'First
 
@@ -70,3 +71,6 @@ echo x > a.log; echo x > keep.log; echo '/fresh/' > src/.gitignore; echo '*' > f
 mkdir fresh/not; echo x > fresh/not/b; git init -q nested; mkdir void
 touch -t 200101010000 lines
 mv new/unix came; git add -N came; echo seven >> came
+# a folder that is now a link or a file, a file that is a folder, and a mode
+mv here/a here/c; ln -s c here/a; rm -r turned; echo x > turned; rm -r gone/deep
+rm solid; mkdir solid; echo x > solid/x; chmod +x run

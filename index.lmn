@@ -1,12 +1,25 @@
 // `.git/index`: the files git knows of, as they were when it last looked.
+use arena
 use store
 
 pub struct Index {
-    pub files: List[Known],
+    pub data: Bytes,
+    // how many bytes an object's name has
+    pub wide: Int,
+    // the entries in pieces, for as many tasks
+    pub pieces: List[Piece],
     // the trees git has already made of whole folders, by path
     pub trees: Map[Str, Bytes],
     // when it was written, in milliseconds
     pub written: Int,
+    // whether there are submodules in it
+    pub modules: Bool,
+}
+
+// Entries one after another: where the first starts, and how many.
+pub struct Piece {
+    pub at: Int,
+    pub count: Int,
 }
 
 pub struct Known {
@@ -24,70 +37,153 @@ pub struct Known {
 }
 
 pub fn read(git: Fs, wide: Int) -> Result[Index, Str] {
-    let nothing = Index { files: [], trees: map(), written: 0 }
-    let Ok(info) = git.info("index") else { return Ok(nothing) }
-    let b = (git.read("index").map_error(|e| e.message())?).to_bytes()
-    if b.len() < 32 || b.u32_be(0).to_int() != 0x44495243 { return Err("the index is not one that can be read") }
-    let version = b.u32_be(4).to_int()
+    let none = bytes([])
+    let Ok(info) = git.info("index") else { return Ok(Index { data: none, wide: wide, pieces: [], trees: map(), written: 0, modules: false }) }
+    let file = (git.read("index").map_error(|e| e.message())?).to_bytes()
+    if file.len() < 32 || file.u32_be(0).to_int() != 0x44495243 { return Err("the index is not one that can be read") }
+    let version = file.u32_be(4).to_int()
     if version < 2 || version > 4 { return Err("the index has version {version}, which is not read yet") }
-    // where an entry's flags are, after its name
+    let count = file.u32_be(8).to_int()
+    // the entries as version 3 has them, and where they end in the file
+    let (b, end) = if version == 4 { spelled(file, count, wide)? } else { (file, 0) }
     let mark = 40 + wide
-    let count = b.u32_be(8).to_int()
-    let mut files: List[Known] = []
+    let mut pieces: List[Piece] = []
+    let mut start = 12
+    let mut some = 0
+    let mut modules = false
     let mut i = 12
-    let mut last = ""
     for _ in 0..<count {
-        let from = i
         if i + mark + 3 > b.len() { return Err("the index is cut short") }
         let flags = b.u16_be(i + mark).to_int()
-        let modified = b.u32_be(i + 8).to_int() * 1000 + b.u32_be(i + 12).to_int() / 1000000
+        // the sides of one conflict stay together
+        if some >= 512 && flags & 0x3000 == 0 {
+            pieces.push(Piece { at: start, count: some })
+            start = i
+            some = 0
+        }
+        some = some + 1
         let mode = b.u32_be(i + 24).to_int()
-        let size = b.u32_be(i + 36).to_int()
-        let id = b.slice(i + 40, i + mark)
-        i = i + mark + 2
-        let mut away = flags & 0x8000 != 0
-        let mut coming = false
-        if flags & 0x4000 != 0 {
-            let more = b.u16_be(i).to_int()
-            away = away || more & 0x4000 != 0
-            coming = more & 0x2000 != 0
-            i = i + 2
-        }
-        let mut path = ""
-        if version == 4 {
-            // what it shares with the path before it is left out
-            let mut c = b[i]
-            i = i + 1
-            let mut drop = c & 127
-            while c >= 128 {
-                c = b[i]
-                i = i + 1
-                drop = (drop + 1) << 7 | c & 127
-            }
-            let end = zero(b, i)
-            path = last.slice(0, last.len() - drop) + b.slice(i, end).to_str()
-            last = path
-            i = end + 1
-        } else {
-            let end = if flags & 0xfff < 0xfff { i + (flags & 0xfff) } else { zero(b, i) }
-            path = b.slice(i, end).to_str()
-            i = from + (end - from + 8) / 8 * 8
-        }
+        modules = modules || mode == 57344
         if mode == 16384 { return Err("this repository uses a sparse index, which is not read yet") }
-        files.push(Known { path: path, id: id, mode: mode, size: size, modified: modified, stage: flags >> 12 & 3, away: away, coming: coming })
+        i = after(b, i, mark, flags)
     }
+    if some > 0 { pieces.push(Piece { at: start, count: some }) }
+    if version == 4 { i = end }
     let mut trees: Map[Str, Bytes] = map()
-    while i + 8 + wide <= b.len() {
-        let name = b.u32_be(i).to_int()
-        let size = b.u32_be(i + 4).to_int()
+    while i + 8 + wide <= file.len() {
+        let name = file.u32_be(i).to_int()
+        let size = file.u32_be(i + 4).to_int()
         i = i + 8
         if name == 0x6c696e6b { return Err("this repository uses a split index, which is not read yet") }
-        if name == 0x54524545 && i + size <= b.len() {
-            let _ = tree(b, i, i + size, wide, "", mut trees)
+        if name == 0x54524545 && i + size <= file.len() {
+            let _ = tree(file, i, i + size, wide, "", mut trees)
         }
         i = i + size
     }
-    Ok(Index { files: files, trees: trees, written: info.modified_ms.value() })
+    // read by every task: counting who holds it would have them wait
+    Ok(Index { data: arena.forever(b), wide: wide, pieces: pieces, trees: trees, written: info.modified_ms.value(), modules: modules })
+}
+
+// Where an entry's path starts.
+fn path_at(at: Int, mark: Int, flags: Int) -> Int { at + mark + 2 + (flags >> 14 & 1) * 2 }
+
+fn path_end(b: Bytes, from: Int, flags: Int) -> Int {
+    if flags & 0xfff < 0xfff { from + (flags & 0xfff) } else { zero(b, from) }
+}
+
+// Where the entry after the one at `at` starts.
+fn after(b: Bytes, at: Int, mark: Int, flags: Int) -> Int { at + (path_end(b, path_at(at, mark, flags), flags) - at + 8) / 8 * 8 }
+
+// The entries of version 4, which leave out what a path shares with the one
+// before it, with their paths whole; and where they end.
+fn spelled(file: Bytes, count: Int, wide: Int) -> Result[(Bytes, Int), Str] {
+    let mark = 40 + wide
+    let mut out = file.slice(0, 12)
+    let mut last = bytes([])
+    let mut i = 12
+    for _ in 0..<count {
+        if i + mark + 3 > file.len() { return Err("the index is cut short") }
+        let from = out.len()
+        let path = path_at(i, mark, file.u16_be(i + mark).to_int())
+        out.push_all(file.slice(i, path))
+        i = path
+        let mut c = file[i]
+        i = i + 1
+        let mut drop = c & 127
+        while c >= 128 {
+            c = file[i]
+            i = i + 1
+            drop = (drop + 1) << 7 | c & 127
+        }
+        let end = zero(file, i)
+        last.truncate(last.len() - drop)
+        last.push_all(file.slice(i, end))
+        out.push_all(last)
+        i = end + 1
+        let full = from + (out.len() - from + 8) / 8 * 8
+        while out.len() < full { out.push(0) }
+    }
+    Ok((out, i))
+}
+
+// The entry at a place, and where the next one is.
+pub fn entry(self: Index, at: Int) -> (Known, Int) {
+    let b = self.data
+    let mark = 40 + self.wide
+    let flags = b.u16_be(at + mark).to_int()
+    let more = if flags & 0x4000 != 0 { b.u16_be(at + mark + 2).to_int() } else { 0 }
+    let from = path_at(at, mark, flags)
+    let known = Known {
+        path: b.slice(from, path_end(b, from, flags)).to_str(),
+        id: b.slice(at + 40, at + mark),
+        mode: self.mode(at),
+        size: b.u32_be(at + 36).to_int(),
+        modified: self.modified(at),
+        stage: flags >> 12 & 3,
+        away: (flags & 0x8000 | more & 0x4000) != 0,
+        coming: more & 0x2000 != 0,
+    }
+    (known, after(b, at, mark, flags))
+}
+
+// Where the path of the entry at a place starts and ends, and the next entry.
+pub fn path(self: Index, at: Int) -> (Int, Int, Int) {
+    let mark = 40 + self.wide
+    let flags = self.data.u16_be(at + mark).to_int()
+    let from = path_at(at, mark, flags)
+    let end = path_end(self.data, from, flags)
+    (from, end, at + (end - at + 8) / 8 * 8)
+}
+
+fn modified(self: Index, at: Int) -> Int { self.data.u32_be(at + 8).to_int() * 1000 + self.data.u32_be(at + 12).to_int() / 1000000 }
+
+pub fn mode(self: Index, at: Int) -> Int { self.data.u32_be(at + 24).to_int() }
+
+// Whether an ordinary entry says just this of its file.
+pub fn says(self: Index, at: Int, mode: Int, size: Int, when: Int) -> Bool {
+    // no flag set but the length of the path
+    self.data.u16_be(at + 40 + self.wide).to_int() < 0x1000 && self.mode(at) == mode && self.data.u32_be(at + 36).to_int() == size & 0xffff_ffff && self.modified(at) == when
+}
+
+// Every file, in the order of paths.
+pub fn files(self: Index) -> List[Known] {
+    let parts = group g {
+        for piece in self.pieces { g.go(|| self.some(piece)) }
+    }
+    let mut all: List[Known] = []
+    for part in parts { all = all + part }
+    all
+}
+
+pub fn some(self: Index, piece: Piece) -> List[Known] {
+    let mut out: List[Known] = []
+    let mut at = piece.at
+    for _ in 0..<piece.count {
+        let (known, next) = self.entry(at)
+        out.push(known)
+        at = next
+    }
+    out
 }
 
 fn zero(b: Bytes, at: Int) -> Int {
