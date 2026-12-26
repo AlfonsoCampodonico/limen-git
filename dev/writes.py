@@ -4,17 +4,20 @@
     python3 dev/writes.py LIMEN_GIT [SEED [ROUNDS]]
 
 Makes two equal repositories in a new temporary folder, changes files in both
-at random, stages, unstages and commits with git in one and limen-git in the
-other, and after each command compares the index, the status, every commit
-with its message, the branches and their history, and has git check all of it.
+at random, stages, unstages, commits, makes branches and goes between them
+with git in one and limen-git in the other, and after each command compares
+the files, the index, the status, every commit with its message, the branches,
+their history and the settings, and has git check all of it.
 Nothing outside that folder is touched.
 """
-import difflib, os, random, shutil, subprocess, sys, tempfile
+import difflib, hashlib, os, random, shutil, subprocess, sys, tempfile
 
 tool = os.path.abspath(sys.argv[1])
 seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
 rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 60
 rng = random.Random(seed)
+# in every other run most of it is about branches
+branchy = 0.15 if seed % 2 else 0.6
 kind = "sha256" if seed % 3 == 0 else "sha1"
 version = str(2 + seed % 3)
 top = os.path.realpath(tempfile.mkdtemp(prefix="writes"))
@@ -41,6 +44,21 @@ def git(where, *a, **k):
     return run(where, "git", *a, ok=True, **k).stdout
 
 
+def look(where):
+    for d, ds, fs in os.walk(where):
+        if ".git" in ds:
+            ds.remove(".git")
+        # git leaves no empty folder, and nor should this
+        if not ds and not fs:
+            yield repr(os.path.relpath(d, where)) + " empty"
+        for n in ds + fs:
+            p = os.path.join(d, n)
+            if os.path.islink(p):
+                yield f"{os.path.relpath(p, where)!r} to {os.readlink(p)}"
+            elif not os.path.isdir(p):
+                yield f"{os.path.relpath(p, where)!r} {os.stat(p).st_mode & 0o111:o} {hashlib.sha1(open(p, 'rb').read()).hexdigest()}"
+
+
 def state(where):
     out = {
         "index": git(where, "ls-files", "-s", "-t"),
@@ -52,9 +70,13 @@ def state(where):
     if run(where, "git", "rev-parse", "-q", "--verify", "HEAD").returncode == 0:
         out["commits"] = git(where, "log", "--format=raw", "--all")
         out["history"] = git(where, "reflog", "show", "--format=%H %gd %gn %ge %gs", "HEAD")
-    for f in "HEAD", "refs/heads/main":
-        p = os.path.join(where, ".git/logs", f)
-        out["log " + f] = open(p, "rb").read() if os.path.exists(p) else b""
+    logs = os.path.join(where, ".git/logs")
+    for d, ds, fs in os.walk(logs):
+        for f in fs:
+            p = os.path.join(d, f)
+            out["log " + os.path.relpath(p, logs)] = open(p, "rb").read()
+    out["settings"] = open(os.path.join(where, ".git/config"), "rb").read()
+    out["files"] = "\n".join(sorted(look(where))).encode()
     out["left"] = b"".join(os.fsencode(os.path.join(d, n)) for d, ds, fs in os.walk(os.path.join(where, ".git")) for n in ds + fs if ".lock" in n or n.startswith("tmp_obj"))
     return out
 
@@ -140,7 +162,27 @@ def known():
     return [p for p in git(theirs, "ls-files", "-z").decode().split("\0") if p]
 
 
+names_of = ["main", "one", "two", "two/deep", "far", "x.y", "-bad", "b..c", "HEAD", "é"]
+
+
+def turning():
+    """A branch command: where to go, what to make, rename or remove."""
+    # git tells of a branch renamed to what it is, which changes nothing
+    now = open(os.path.join(theirs, ".git/HEAD")).read().strip()[16:]
+    a, b = rng.sample([n for n in names_of if n != now], 2)
+    if rng.random() < 0.1 and now:
+        return rng.choice([["switch", now], ["branch", "-m", now, a], ["branch", "-d", now], ["branch", "-D", now], ["branch", now]])
+    start = rng.choice(["HEAD", "HEAD~1", "main", "one", "origin/far", "refs/heads/two", "nowhere", "HEAD~3"])
+    return rng.choice([
+        ["switch", a], ["switch", a], ["switch", a], ["switch", "-"], ["switch", "-c", a], ["switch", "-c", a, start],
+        ["switch", "--detach", start], ["switch", "--detach"], ["branch", a], ["branch", a, start], ["branch"],
+        ["branch", "-d", a], ["branch", "-D", a], ["branch", "-m", a, b], ["branch", "-m", a],
+    ])
+
+
 def command():
+    if rng.random() < branchy:
+        return turning()
     r = rng.random()
     paths = [rng.choice(files() + known() + [some_path(), "deep"]) for _ in range(rng.randint(1, 3))]
     if r < 0.25:
@@ -172,6 +214,7 @@ for where in mine, theirs:
     os.mkdir(where)
     git(where, "init", "-q", "--object-format=" + kind)
     git(where, "config", "index.version", version)
+    git(where, "remote", "add", "origin", "/nowhere")
 counts = {}
 for n in range(rounds):
     stir()
@@ -179,15 +222,26 @@ for n in range(rounds):
         # git's own work in between: a pack, packed branches, or no branch
         what = rng.choice([["gc", "-q"], ["pack-refs", "--all"], ["checkout", "-q", "--detach"], ["checkout", "-q", "-f", "-B", "main"]])
         a, b = (run(w, "git", *what) for w in (mine, theirs))
+    if n % 11 == 6:
+        # what a fetch would have brought
+        for w in mine, theirs:
+            run(w, "git", "update-ref", "refs/remotes/origin/far", "HEAD")
+    if branchy > 0.5 and rng.random() < 0.6:
+        # tidy, so that there is a way to go
+        for w in mine, theirs:
+            run(w, "git", "add", "-A")
+            run(w, "git", "commit", "-qm", "tidy")
     if n % 13 == 7:
         # a conflict in the index, as a merge leaves it
         ids = [git(w, "hash-object", "-w", "--stdin", data=b"side\n").decode().strip() for w in (mine, theirs)]
         for w, i in zip((mine, theirs), ids):
             git(w, "update-index", "--index-info", data=(f"0 {'0' * len(i)}\tlines\n" + "".join(f"100644 {i} {s}\tlines\n" for s in (1, 2, 3))).encode())
     if n % 17 == 5 and files():
+        # not in a folder that is still a file in the index: git loses its way
         p = rng.choice(files())
         for w in mine, theirs:
-            run(w, "git", "add", "-N", p)
+            if not any(p.startswith(k + "/") for k in known()):
+                run(w, "git", "add", "-N", p)
     c = command()
     sub = rng.choice(["", "", "deep"])
     if not all(os.path.isdir(os.path.join(w, sub)) for w in (mine, theirs)):
@@ -198,6 +252,8 @@ for n in range(rounds):
         b = run(theirs, "git", "reset", "-q", "--", *c[2:], sub=sub)
         if b"matches no files" in a.stderr:
             a = run(mine, "git", "reset", "-q", "--", *c[2:], sub=sub)
+    if c == ["branch"] and a.stdout != b.stdout:
+        a.returncode, a.stderr = 99, a.stdout + b"rather than\n" + b.stdout
     counts[c[0], b.returncode == 0] = counts.get((c[0], b.returncode == 0), 0) + 1
     x, y = state(mine), state(theirs)
     wrong = [k for k in y if x.get(k) != y[k]]
@@ -208,7 +264,7 @@ for n in range(rounds):
         for k in wrong:
             old, new = (v.get(k, b"").decode("utf8", "replace").splitlines() for v in (y, x))
             print(f"--- {k}: - is git's, + is here")
-            print("\n".join(l for l in difflib.unified_diff(old, new, n=0, lineterm="") if not l.startswith(("---", "+++", "@@")))[:1500])
+            print("\n".join(l for l in difflib.unified_diff(old, new, n=0, lineterm="") if k != "history" and not l.startswith(("---", "+++", "@@")))[:1500])
         print("left in", top)
         sys.exit(1)
     clock += 60

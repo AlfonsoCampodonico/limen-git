@@ -49,8 +49,31 @@ pub fn desk(r: repo.Repo, reach: places.Reach, env: Env, clock: Clock, few: Bool
     Ok(Desk { r: r, w: w, settings: all, env: env, clock: clock, now: clock.now_ms().value() })
 }
 
+// Gives what is in some objects, in the order they are asked for.
+pub fn reader(self: Desk) -> fn(List[Bytes]) -> Result[List[Bytes], Str] {
+    let shared = self.r.store
+    |ids| {
+        let mut s = shared.fork()
+        let mut out: List[Bytes] = []
+        let mut bad = ""
+        for id in ids {
+            match s.read(id) {
+                Ok(o) => out.push(o.data),
+                Err(e) => { bad = e },
+            }
+        }
+        if bad == "" { Ok(out) } else { Err(bad) }
+    }
+}
+
 // A path given on the command line, as the repository has it: "" is all of
 // it, and one ending in "/" only what is in a folder.
+// The folder this was started in, from the worktree's.
+pub fn here(self: Desk) -> Str {
+    let at = self.inside("") ?? ""
+    if at.ends_with("/") { at.slice(0, at.len() - 1) } else { at }
+}
+
 fn inside(self: Desk, given: Str, on_disk: Bool = false) -> Result[Str, Str] {
     let root = self.r.at.root
     if root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
@@ -345,7 +368,7 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
 fn make(self: Desk, mut s: write.Stage, puts: List[write.Put], drops: List[Str], wish: Wish, last: Bytes, parents: List[Bytes], author: write.Person, committer: write.Person, message: Str, was: write.Head) -> Result[Bytes, Str] {
     s.change(puts, drops)?
     let tree = s.tree()?
-    let nothing = if last.is_empty() { s.is_empty() } else { tree == last && parents.len() < 2 }
+    let nothing = if last.is_empty() { tree == write.empty_tree(self.w) } else { tree == last && parents.len() < 2 }
     if nothing && !wish.empty {
         return Err(if wish.amend { "nothing would be left in this commit; use --allow-empty to have it so" } else { "nothing is staged to commit" })
     }

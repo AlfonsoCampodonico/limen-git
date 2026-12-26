@@ -92,4 +92,18 @@ echo mine > ../b/mine; refuses 'the worktree of another' 'other git data' worktr
 [ -e ../b/mine ] && [ -e .git/worktrees/b ] && git -C ../b status > /dev/null && say 'both left as they were' || fail 'something is gone'
 rm -rf ../b; "$tool" worktree remove ../b && [ ! -e .git/worktrees/b ] && [ -e ../second/.git/worktrees/b ] && say 'forgotten once gone'
 
+# branches, and going between them
+rm -rf ../b; git worktree prune; git branch elsewhere; git worktree add -q ../b elsewhere
+refuses 'a branch in another worktree' 'can only be in one' switch --no-verify elsewhere
+refuses 'removing one that is in use' 'elsewhere' branch -D elsewhere
+refuses 'the hook of a switch' 'post-checkout' switch -c next
+"$tool" switch --no-verify -c next > /dev/null && [ "$(git branch --show-current)" = next ] && say 'past that one too'
+rm .git/hooks/post-checkout; echo theirs > new; git add new; git commit -qm new; "$tool" switch main > /dev/null 2>&1 || "$tool" switch master > /dev/null
+echo mine > new; refuses 'a file in the way' 'not in git' switch next
+[ "$(cat new)" = mine ] && [ ! -e .git/index.lock ] && say 'left as it was' || fail 'it was written over'; rm new
+refuses 'a branch with commits of its own' 'not in HEAD' branch -d next
+git switch -q next; echo x > x.big; echo '*.big filter=lfs' > .gitattributes; git add -f . 2> /dev/null; git commit -qm big; git switch -q -
+refuses 'a filter in a switch' 'filter `lfs`' switch next; [ ! -e x.big ] && [ ! -e new ] && say 'with nothing written'
+touch .git/CHERRY_PICK_HEAD; refuses 'an unfinished pick' 'not finished' switch next; rm .git/CHERRY_PICK_HEAD
+
 git fsck --strict > /dev/null 2>&1 && say 'git finds nothing wrong'

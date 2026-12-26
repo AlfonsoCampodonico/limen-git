@@ -394,6 +394,24 @@ pub fn fresh(r: repo.Repo, path: Str) -> Result[Option[List[Str]], Str] {
     Ok(Some(out))
 }
 
+// Tells whether a path is to be ignored, itself or a folder it is in. A
+// folder's ends in a slash.
+pub fn ignoring(r: repo.Repo) -> fn(Str) -> Bool {
+    let first = with_own(ignore.none().with_file("", r.reach.ignores).with_file("", r.at.shared.read("info/exclude") ?? ""), r.work, "")
+    |path| {
+        let mut rules = first
+        let mut at = 0
+        let mut ignored = false
+        while !ignored && let Some(k) = path.slice(at, path.len()).index_of("/") {
+            let up = path.slice(0, at + k)
+            ignored = rules.ignores(up, true)
+            at = at + k + 1
+            if !ignored && at < path.len() { rules = with_own(rules, r.work, "{up}/") }
+        }
+        ignored || at < path.len() && rules.ignores(path, false)
+    }
+}
+
 fn gather(work: Fs, under: Str, rules: ignore.Rules, mut out: List[Str]) -> Result[(), Str] {
     if under != "" && work.exists("{under}.git") { return Err("{under} is a repository of its own; add it as a submodule with git, or leave it out") }
     for item in path.items(work, under).map_error(|e| "{under}: {e.message()}")? {

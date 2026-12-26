@@ -1,6 +1,7 @@
 // Some of git's commands, in Limen. dev/build.sh builds it with what it needs:
 // the folder it is started in, the rest of the disk for a repository that is
 // not all there, and the few variables that tell git who a person is.
+use branches
 use changes
 use hex
 use index
@@ -33,6 +34,11 @@ fn main(root: Root) -> Result[(), Str] {
         },
         "add" => add(desk()?, rest),
         "restore" => restore(desk()?, rest),
+        "branch" => {
+            let plain = rest.filter(|a| a != "--list" && a != "-l")
+            if plain.is_empty() { show_branches(root.stdout, r) } else { branch(root.stdout, desk()?, plain) }
+        },
+        "switch" => switch(root.stdout, desk()?, places.reach(here, disk), rest),
         "commit" => commit(root.stdout, desk()?, rest),
         _ => Err(usage()),
     }
@@ -52,6 +58,8 @@ fn usage() -> Str {
         "       limen-git add PATH... | -A | -u",
         "       limen-git restore --staged PATH...",
         "       limen-git commit -m MESSAGE [-a] [--amend] [--allow-empty] [--no-verify] [--no-gpg-sign]",
+        "       limen-git branch [NAME [COMMIT]] | -d NAME | -D NAME | -m [OLD] NEW",
+        "       limen-git switch BRANCH | - | -c NEW [COMMIT] | --detach COMMIT",
         "       limen-git worktree list [--porcelain]",
         "       limen-git worktree add [-b BRANCH | --detach] [--no-verify] PATH [COMMIT]",
         "       limen-git worktree remove [--force] PATH",
@@ -81,6 +89,55 @@ fn restore(d: stage.Desk, args: List[Str]) -> Result[(), Str] {
     }
     if !staged || paths.is_empty() { return Err("restore takes --staged and the files to unstage; it does not change files") }
     d.unstage(paths)
+}
+
+fn show_branches(out: Stdout, r: repo.Repo) -> Result[(), Str] {
+    let mut on: Map[Str, Bool] = map()
+    for t in r.at.trees(r.reach) {
+        let (branch, _) = r.head_of(t.git)
+        if !t.bare { on[branch] = true }
+    }
+    out.write(branches.list(r, on))
+    Ok(())
+}
+
+fn branch(out: Stdout, d: stage.Desk, args: List[Str]) -> Result[(), Str] {
+    let how = if args[0].starts_with("-") { args[0] } else { "" }
+    let names = if how == "" { args } else { args.skip(1) }
+    if let Some(a) = names.find(|a| a.starts_with("-")) { return Err("branch does not know {a} here") }
+    match how {
+        "" if names.len() < 3 => {
+            let said = branches.make(d, names[0], names.get(1) ?? "")?
+            if said != "" { out.print(said) }
+        },
+        "-d" | "-D" if !names.is_empty() => {
+            for name in names { out.print(branches.drop(d, name, how == "-D")?) }
+        },
+        "-m" if names.len() == 1 => { return branches.rename(d, "", names[0]) },
+        "-m" if names.len() == 2 => { return branches.rename(d, names[0], names[1]) },
+        _ => { return Err(usage()) },
+    }
+    Ok(())
+}
+
+fn switch(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Result[(), Str] {
+    let mut wish = branches.Wish { name: "", fresh: false, from: "", loose: false, no_hooks: false }
+    let mut rest: List[Str] = []
+    for a in args {
+        match a {
+            "-c" | "--create" => { wish.fresh = true },
+            "-d" | "--detach" => { wish.loose = true },
+            "--no-verify" => { wish.no_hooks = true },
+            _ if a.starts_with("-") && a != "-" => { return Err("switch does not know {a}") },
+            _ => rest.push(a),
+        }
+    }
+    if wish.loose && rest.is_empty() { rest.push("") }
+    if rest.is_empty() || rest.len() > (if wish.fresh { 2 } else { 1 }) || wish.fresh && wish.loose { return Err("switch takes a branch, -c and a new one, or --detach and a commit") }
+    wish.name = rest[0]
+    wish.from = rest.get(1) ?? ""
+    out.print(branches.switch(d, reach.folder(d.r.at.root), wish)?)
+    Ok(())
 }
 
 fn commit(out: Stdout, d: stage.Desk, args: List[Str]) -> Result[(), Str] {

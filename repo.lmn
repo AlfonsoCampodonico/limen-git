@@ -83,6 +83,33 @@ fn packed(self: Repo, name: Str) -> Option[Bytes] {
     if id.is_empty() { None } else { Some(id) }
 }
 
+// The names of the branches, in order.
+pub fn branches(self: Repo) -> List[Str] {
+    let mut all: Map[Str, Bool] = map()
+    for l in (self.at.shared.read("packed-refs") ?? "").lines() {
+        if let Some(k) = l.index_of(" refs/heads/") { all[l.slice(k + 12, l.len())] = true }
+    }
+    self.loose_refs("refs/heads", "", mut all)
+    all.keys().sort()
+}
+
+fn loose_refs(self: Repo, at: Str, under: Str, mut out: Map[Str, Bool]) {
+    for name in self.at.shared.list(at) ?? [] {
+        if name.ends_with(".lock") { continue }
+        if self.at.shared.is_dir("{at}/{name}") { self.loose_refs("{at}/{name}", "{under}{name}/", mut out) } else { out["{under}{name}"] = true }
+    }
+}
+
+// Whether a commit is another one or before it.
+pub fn has(mut self: Repo, from: Bytes, id: Bytes) -> Result[Bool, Str] {
+    let ends = self.shallow()
+    let mut w = self.walk([from])?
+    while let Some(c) = self.step(mut w, ends)? {
+        if c.id == id { return Ok(true) }
+    }
+    Ok(false)
+}
+
 // The commit at HEAD, `None` before the first one.
 pub fn head(self: Repo) -> Option[Bytes] { self.ref("HEAD") }
 

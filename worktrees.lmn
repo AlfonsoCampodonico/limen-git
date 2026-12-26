@@ -49,19 +49,7 @@ pub fn add(d: stage.Desk, reach: places.Reach, wish: Wish) -> Result[Str, Str] {
     let said = r.resolve(if from == "" { "HEAD" } else { from }).map_error(|e| if from == "" { "there is no commit yet to have in it" } else { e })?
     let commit = r.peel(said, 1)?
     let c = r.commit(commit)?
-    let shared = r.store
-    let read = |ids: List[Bytes]| {
-        let mut s = shared.fork()
-        let mut out: List[Bytes] = []
-        let mut bad = ""
-        for id in ids {
-            match s.read(id) {
-                Ok(o) => out.push(o.data),
-                Err(e) => { bad = e },
-            }
-        }
-        if bad == "" { Ok(out) } else { Err(bad) }
-    }
+    let read = d.reader()
     let files = write.files(d.w, c.tree, read)?
     let rules = files.filter(|f| f.path == ".gitattributes" || f.path.ends_with("/.gitattributes"))
     let texts = read(rules.map(|f| f.id))?

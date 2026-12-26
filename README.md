@@ -1,6 +1,7 @@
 # limen-git
 
-Git's `log`, `status`, `diff`, `add`, `commit` and `worktree`, written in
+Git's `log`, `status`, `diff`, `add`, `commit`, `branch`, `switch` and
+`worktree`, written in
 [Limen](https://github.com/AlfonsoCampodonico/limen-lang) to see how fast that
 can be. It reads and writes `.git` itself: packs, deltas, the index and zlib's
 compression are all done in Limen, with no C library, and it never starts
@@ -87,6 +88,8 @@ limen-git worktree list [--porcelain]
 limen-git add PATH... | -A | -u
 limen-git restore --staged PATH...
 limen-git commit -m MESSAGE [-a] [--amend] [--allow-empty] [--no-verify] [--no-gpg-sign]
+limen-git branch [NAME [COMMIT]] | -d NAME | -D NAME | -m [OLD] NEW
+limen-git switch BRANCH | - | -c NEW [COMMIT] | --detach COMMIT
 limen-git worktree add [-b BRANCH | --detach] [--no-verify] PATH [COMMIT]
 limen-git worktree remove [--force] PATH
 ```
@@ -100,8 +103,8 @@ submodule or a bare repository too.
 It can write files as git can, and it can neither reach the network nor start a
 program; the system's sandbox holds it to that. `log`, `status`, `diff` and
 `worktree list` give up the right to write before they begin. The others write
-only to the git data of the repository they are for, and to the worktree they
-make or remove. It may use the whole disk because a linked worktree keeps its
+only to the git data of the repository they are for, and to the files of the
+worktree they switch, make or remove. It may use the whole disk because a linked worktree keeps its
 branch, index and commits in the main repository's folder, and a new one is
 made beside it. The grants are in `dev/build.sh`. To hold a run to the folder it
 is started in, take the rest away:
@@ -119,6 +122,10 @@ Git and this can work in one repository at a time. Each file is written beside
 its place and moved there, the index and the branches are locked as git locks
 them, and a branch is moved only when it is still where it was. The lock is a
 folder where git makes a file, and either stops the other.
+
+`switch` looks before it leaps: it names the changes that would be lost and the
+files in the way, and writes nothing when there are any. Changes to files that
+are the same on both sides come along, as with git.
 
 Some of what git does at a commit is not done here. Rather than leave it out
 unsaid, it refuses and says so:
@@ -152,11 +159,12 @@ does it. `dev/moved_repo.py` makes repositories where that is often a close
 call. git counts a last line with no line break at its end since version 2.44,
 and so does this, so an older git gives a few files another percentage.
 
-What is written is held against git too. `dev/writes.py` makes two equal
-repositories, changes files in both at random, and stages, unstages, commits
-and amends with git in one and limen-git in the other. After each command the
-index, the status, the commits with their names and the history of the branches
-have to be the same, and `git fsck --strict` has to find nothing.
+What is written is held against git too. `dev/writes.py` makes two equal repositories, changes files in both at random,
+and stages, unstages, commits, amends, makes, renames and removes branches and
+goes between them with git in one and limen-git in the other. After each
+command the files, the index, the status, the commits with their names and the
+history of the branches have to be the same, and `git fsck --strict` has to
+find nothing.
 `dev/worktree_writes.py` does so with worktrees, and `dev/choices_repo.sh` with
 a person's settings, hooks and attributes.
 
@@ -167,8 +175,8 @@ What it does not do:
 - Show both sides of a conflict in `diff`.
 - Open reftables, split or sparse indexes, or repositories
   that borrow objects from others. It says so and stops.
-- Have a new branch follow a remote one, or find a branch on a remote by its
-  name alone.
+- Have the branch of a new worktree follow a remote one, as `branch` and
+  `switch` do.
 
 ## The code
 
@@ -181,7 +189,8 @@ What it does not do:
 | `index.lmn`, `changes.lmn`, `ignore.lmn` | which files differ |
 | `renames.lmn` | which of them moved |
 | `write.lmn` | objects, the index, trees, commits, branches and worktrees written; it uses only Limen's library, for other programs to copy |
-| `stage.lmn`, `worktrees.lmn` | the commands that write |
+| `turn.lmn` | the files of a worktree taken from one commit to another; to copy with `write.lmn` |
+| `stage.lmn`, `branches.lmn`, `worktrees.lmn` | the commands that write |
 | `settings.lmn`, `attributes.lmn` | who you are, and what git would do to a file |
 | `diff.lmn`, `patch.lmn`, `log.lmn` | lines compared, and what is printed |
 
