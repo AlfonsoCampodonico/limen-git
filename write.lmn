@@ -882,7 +882,6 @@ pub fn set_ref(w: Where, full: Str, was: Option[Bytes], to: Bytes, who: Person, 
     move_ref({ w with log: w.log && logs }, w.shared, full, was, to, who, note)
 }
 
-// Removes any ref that is at `was`, and its history.
 // Has one ref be what another is at, as `refs/remotes/origin/HEAD` is.
 pub fn point_ref(w: Where, full: Str, to: Str, was: Option[Bytes], id: Bytes, who: Person, note: Str) -> Result[(), Str] {
     if !is_ref(full) || !is_ref(to) { return Err("`{full}` cannot be the name of a ref") }
@@ -895,6 +894,7 @@ pub fn point_ref(w: Where, full: Str, to: Str, was: Option[Bytes], id: Bytes, wh
     add_log(w, w.shared, full, was, id, who, note)
 }
 
+// Removes any ref that is at `was`, and its history.
 pub fn unset_ref(w: Where, full: Str, was: Bytes) -> Result[(), Str] {
     if !is_ref(full) { return Err("`{full}` cannot be the name of a ref") }
     drop_ref(w, full, was)?
