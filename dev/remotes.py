@@ -119,10 +119,16 @@ def state(d):
     return out
 
 
+version = tuple(map(int, re.findall(r"\d+", git(top, "version"))[:2]))
+new = version >= (2, 50)
+
+
 def held(what, a, b):
     x, y = state(mine), state(theirs)
     said = [r.stderr.decode().replace(d, "HERE") for r, d in ((a, mine), (b, theirs))]
     said = ["\n".join(l for l in s.splitlines() if re.match(r"From | [-+*t! ] |   ", l) or l.startswith("To ")) for s in said]
+    # git 2.56 leaves out the room between columns at times
+    said = [re.sub(" +", " ", s) for s in said] if new else said
     if (a.returncode != 0) != (b.returncode != 0) or x != y or said[0] != said[1]:
         print(f"seed {seed} ({kind}): {what}: here {a.returncode}, git {b.returncode}")
         print("HERE", a.stderr.decode(), "\nGIT", b.stderr.decode())
@@ -151,7 +157,7 @@ if rng.random() < 0.3:
     both("config", "fetch.unpackLimit", rng.choice(["1", "10"]))
 if rng.random() < 0.3:
     both("config", "protocol.version", "0")
-if tuple(map(int, re.findall(r"\d+", git(top, "version"))[:2])) < (2, 50):
+if version < (2, 50):
     # git has kept what branch a remote is on in this way since then
     for name in ("origin", "other"):
         both("config", f"remote.{name}.followRemoteHEAD", "never")

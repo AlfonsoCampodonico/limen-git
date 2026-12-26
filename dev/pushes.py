@@ -153,6 +153,10 @@ if rng.random() < 0.5:
         f.write('#!/bin/sh\necho "$1" >> hooked; cat >> hooked; ! grep -q "refs/heads/one1 " hooked\n')
     os.chmod(p, 0o755)
 
+# git takes an address for the remote that has it since 2.56
+new = tuple(map(int, re.findall(r"\d+", git(top, "version"))[:2])) >= (2, 56)
+address = "../up.git" if not ssh else "ann@host:up.git" if new else "ann@host:./up.git"
+
 names = ["one", "two", "far/away", "far/off", "a-very-long-name-for-a-branch"]
 counts = {}
 for n in range(rounds):
@@ -176,7 +180,7 @@ for n in range(rounds):
         if rng.random() < how:
             args += some
     if rng.random() < 0.8:
-        args.append(rng.choice(["origin", "origin", "origin", "other", "ann@host:up.git" if ssh else "../up.git"]))
+        args.append(rng.choice(["origin", "origin", "origin", "other", address]))
         short = [h[11:] for h in refs(mine)]
         far = [h[11:] for h in refs(up)]
         pick = rng.random()

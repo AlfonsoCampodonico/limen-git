@@ -68,9 +68,14 @@ pub fn run(d: stage.Desk, exec: Exec, wish: Push) -> Result[(Str, Str, Str), Str
     let there = remotes.ask_refs(line, mut far, "receive-pack", [], r.wide)?
     let theirs = there.refs.filter(|t| t.name.starts_with("refs/"))
     let mine = r.refs()
+    // an address is as good as the name of the one remote that has it, which
+    // git does too since 2.56
+    let same = d.settings.filter(|e| e.section == "remote" && e.key == "url" && e.value == name).map(|e| e.name).distinct()
+    let known = if to.name == "" && same.len() == 1 { same[0] } else { to.name }
+    let own = d.settings.filter(|e| e.section == "remote" && e.name == known && known != "" && e.key == "fetch").map(|e| remotes.spec(e.value))
     let plan = planned(d, mut r, wish, name, on, theirs, mine)?
     let mut moves = plan.moves
-    judge(d, mut r, wish, to.name, mine, mut moves)?
+    judge(mut r, wish, own, mine, mut moves)?
 
     let mut said = ""
     if !wish.no_hooks { said = hook(d, line, name, to.far.url, moves)? }
@@ -85,7 +90,6 @@ pub fn run(d: stage.Desk, exec: Exec, wish: Push) -> Result[(Str, Str, Str), Str
         }
     }
     let me = remotes.who(d)
-    let own = d.settings.filter(|e| e.section == "remote" && e.name == to.name && to.name != "" && e.key == "fetch").map(|e| remotes.spec(e.value))
     let mut follows = ""
     let mut notes = ""
     for m in moves {
@@ -297,8 +301,7 @@ fn own_way(d: stage.Desk, name: Str, on: Str) -> Result[(Str, Bool), Str] {
 }
 
 // What is not to go, and why.
-fn judge(d: stage.Desk, mut r: repo.Repo, wish: Push, name: Str, mine: Map[Str, Bytes], mut moves: List[Move]) -> Result[(), Str] {
-    let own = d.settings.filter(|e| e.section == "remote" && e.name == name && name != "" && e.key == "fetch").map(|e| remotes.spec(e.value))
+fn judge(mut r: repo.Repo, wish: Push, own: List[remotes.Spec], mine: Map[Str, Bytes], mut moves: List[Move]) -> Result[(), Str] {
     for i in 0..<moves.len() {
         let m = moves[i]
         if m.new == m.old && !m.new.is_empty() {
