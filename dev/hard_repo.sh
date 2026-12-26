@@ -56,4 +56,4 @@ mkdir -p out build/x src/out fresh/deep only
 echo x > out/a; echo x > build/x/a; echo x > src/out/a; echo x > fresh/deep/a; echo x > only/a.log
 echo x > a.log; echo x > keep.log; echo '/fresh/' > src/.gitignore; echo '*' > fresh/deep/.gitignore
 mkdir fresh/not; echo x > fresh/not/b; git init -q nested; mkdir void
-touch -d '2001-01-01' lines
+touch -t 200101010000 lines
