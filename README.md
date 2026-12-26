@@ -1,7 +1,7 @@
 # limen-git
 
-Git's `log`, `status`, `diff`, `add`, `commit`, `branch`, `switch`,
-`merge` and `worktree`, written in
+Git's `log`, `status`, `diff`, `blame`, `add`, `commit`, `branch`,
+`switch`, `merge` and `worktree`, written in
 [Limen](https://github.com/AlfonsoCampodonico/limen-lang) to see how fast that
 can be. It reads and writes `.git` itself: packs, deltas, the index and zlib's
 compression are all done in Limen, with no C library, and it never starts
@@ -83,6 +83,7 @@ limen-git status
 limen-git diff                       # files against the index
 limen-git diff --cached [COMMIT]     # the index against a commit
 limen-git diff COMMIT COMMIT
+limen-git blame [-L FIRST,LAST] [COMMIT] FILE
 limen-git worktree list [--porcelain]
 
 limen-git add PATH... | -A | -u
@@ -103,8 +104,8 @@ Start it anywhere in a repository: in a subfolder, a linked worktree, a
 submodule or a bare repository too.
 
 It can write files as git can, and it can neither reach the network nor start a
-program; the system's sandbox holds it to that. `log`, `status`, `diff` and
-`worktree list` give up the right to write before they begin. The others write
+program; the system's sandbox holds it to that. `log`, `status`, `diff`,
+`blame` and `worktree list` give up the right to write before they begin. The others write
 only to the git data of the repository they are for, and to the files of the
 worktree they switch, make or remove. It may use the whole disk because a linked worktree keeps its
 branch, index and commits in the main repository's folder, and a new one is
@@ -155,12 +156,11 @@ Who makes a commit is read as git reads it: the `GIT_AUTHOR_*` and
 
 ## The same as git
 
-`dev/compare.py` holds it against git. `log`, `log --oneline` and `status`
-print the same bytes as `git log`, `git log --oneline` and
-`git status --porcelain`. A diff can be right in more ways than
-one: of the 8,015 files that limen-lang's last 300 commits changed, 7,664
-patches are git's to the byte. The other 351 put a change elsewhere, and
-`git apply` makes the same files of them. `dev/hard_repo.sh` makes a small
+`dev/compare.py` holds it against git. `log`, `log --oneline`, `blame` and
+`status` print the same bytes as `git log`, `git log --oneline`, `git blame`
+and `git status --porcelain`. A diff can be right in more ways than one, and
+these are git's too: all 8,014 patches of limen-lang's last 300 commits are the
+same to the byte. `dev/hard_repo.sh` makes a small
 repository of what is awkward to read, in SHA-1 and SHA-256, and
 `dev/places_repos.sh` repositories whose git data is not simply in `.git`:
 linked worktrees, bare repositories and submodules in many states.
@@ -177,7 +177,7 @@ command the files, the index, the status, the commits with their names and the
 history of the branches have to be the same, and `git fsck --strict` has to
 find nothing.
 `dev/merges.py` grows branches at random and merges them in both, conflicts and
-all. The two differ only where several equal files could be the one that moved,
+all, and asks both who changed the lines. The two differ only where several equal files could be the one that moved,
 and each takes another of them. `dev/worktree_writes.py` does so with worktrees, and `dev/choices_repo.sh` with
 a person's settings, hooks and attributes.
 
@@ -195,7 +195,7 @@ What it does not do:
 
 | File | |
 |---|---|
-| `limen_git.lmn` | the commands, and how work is shared out |
+| `limen_git.lmn`, `blames.lmn` | the commands, and how work is shared out |
 | `store.lmn`, `inflate.lmn` | objects, packs and their compression |
 | `places.lmn`, `config.lmn` | where the git data is, and the worktrees |
 | `repo.lmn` | refs, commits and the walk through them |
@@ -204,6 +204,7 @@ What it does not do:
 | `write.lmn` | objects, the index, trees, commits, branches and worktrees written; it uses only Limen's library, for other programs to copy |
 | `turn.lmn` | the files of a worktree taken from one commit to another; to copy with `write.lmn` |
 | `merge.lmn` | two changes to one file put together; to copy with `lines.lmn` |
+| `blame.lmn` | who last changed each line; to copy with `lines.lmn` |
 | `stage.lmn`, `branches.lmn`, `merges.lmn`, `worktrees.lmn` | the commands that write |
 | `settings.lmn`, `attributes.lmn` | who you are, and what git would do to a file |
 | `lines.lmn`, `patch.lmn`, `log.lmn` | lines compared, and what is printed |

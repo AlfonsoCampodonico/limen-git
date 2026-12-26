@@ -76,6 +76,12 @@ pub fn here(self: Desk) -> Str {
     if at.ends_with("/") { at.slice(0, at.len() - 1) } else { at }
 }
 
+// A file given on the command line, from the worktree's folder. Where there is
+// none it is as it was given.
+pub fn path_of(self: Desk, given: Str) -> Result[Str, Str] {
+    if self.r.at.root == "" { Ok(given) } else { self.inside(given) }
+}
+
 fn inside(self: Desk, given: Str, on_disk: Bool = false) -> Result[Str, Str] {
     let root = self.r.at.root
     if root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
@@ -370,8 +376,14 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
 }
 
 fn make(self: Desk, mut s: write.Stage, puts: List[write.Put], drops: List[Str], wish: Wish, last: Bytes, parents: List[Bytes], author: write.Person, committer: write.Person, message: Str, was: write.Head) -> Result[Bytes, Str] {
-    // with -a git would take conflicts as they are, marks and all
-    if s.torn() { return Err("there are conflicts: put the files right and add them first") }
+    if s.torn() {
+        // git takes them with their marks when told -a
+        for k in s.below("") {
+            if k.side == 0 { continue }
+            let text = self.r.work.read(k.path) ?? ""
+            if !wish.all || text.starts_with("<<<<<<< ") || text.contains("\n<<<<<<< ") { return Err("there are conflicts: put {k.path} right and add it first") }
+        }
+    }
     s.change(puts, drops)?
     let tree = s.tree()?
     let nothing = if last.is_empty() { tree == write.empty_tree(self.w) } else { tree == last && parents.len() < 2 }

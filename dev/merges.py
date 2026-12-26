@@ -8,7 +8,8 @@ them: files edited, moved, removed and made executable, some of it the same on
 two branches. Then merges them with git in one and limen-git in the other, ends
 the merges that have conflicts or stops them, and compares the files, the
 index, every commit, the branches and what git is told of an unfinished merge.
-What limen-git leaves to git is done with git, once it is sure that nothing was
+Who changed the lines of some files
+is compared as well. What limen-git leaves to git is done with git, once it is sure that nothing was
 touched. Nothing outside that folder is written.
 """
 import difflib, hashlib, os, random, re, shutil, subprocess, sys, tempfile
@@ -214,5 +215,19 @@ for n in range(rounds):
             held("commit of a merge", a, b)
     both("reset", "-q", "--hard")
     both("clean", "-fdq")
+    for p in rng.sample(files(), 3):
+        if not os.path.isfile(os.path.join(mine, p)) or os.path.islink(os.path.join(mine, p)):
+            continue
+        of = rng.choice([[], ["HEAD"], ["HEAD~1"], ["-L2,4"]])
+        if rng.random() < 0.3:
+            write(p, edit(read(p)))
+        a, b = (run(mine, t, "blame", *of, "--", p) for t in (tool, "git"))
+        a, b = (re.sub(rb"(Not Committed Yet) \S+ \S+", rb"\1", x.stdout) for x in (a, b))
+        if a != b:
+            print(f"seed {seed}: blame {of} {p}")
+            print("\n".join(difflib.unified_diff(b.decode("utf8", "replace").splitlines(), a.decode("utf8", "replace").splitlines(), n=0, lineterm="")))
+            sys.exit(f"left in {top}")
+        counts["blames"] = counts.get("blames", 0) + 1
+    both("reset", "-q", "--hard")
 shutil.rmtree(top)
 print(f"seed {seed}: {rounds} merges the same:", ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))

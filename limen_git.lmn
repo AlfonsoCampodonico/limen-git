@@ -1,6 +1,7 @@
 // Some of git's commands, in Limen. dev/build.sh builds it with what it needs:
 // the folder it is started in, the rest of the disk for a repository that is
 // not all there, and the few variables that tell git who a person is.
+use blames
 use branches
 use changes
 use hex
@@ -35,6 +36,7 @@ fn main(root: Root) -> Result[(), Str] {
         },
         "add" => add(desk()?, rest),
         "restore" => restore(desk()?, rest),
+        "blame" => show_blame(root.stdout, stage.desk(r, reach, root.env, root.clock)?, rest),
         "branch" => {
             let plain = rest.filter(|a| a != "--list" && a != "-l")
             if plain.is_empty() { show_branches(root.stdout, r) } else { branch(root.stdout, desk()?, plain) }
@@ -63,6 +65,7 @@ fn usage() -> Str {
         "       limen-git branch [NAME [COMMIT]] | -d NAME | -D NAME | -m [OLD] NEW",
         "       limen-git switch BRANCH | - | -c NEW [COMMIT] | --detach COMMIT",
         "       limen-git merge [-m MESSAGE] [--no-ff | --ff-only] BRANCH | --abort",
+        "       limen-git blame [-L FIRST,LAST] [COMMIT] [--] FILE",
         "       limen-git worktree list [--porcelain]",
         "       limen-git worktree add [-b BRANCH | --detach] [--no-verify] PATH [COMMIT]",
         "       limen-git worktree remove [--force] PATH",
@@ -92,6 +95,30 @@ fn restore(d: stage.Desk, args: List[Str]) -> Result[(), Str] {
     }
     if !staged || paths.is_empty() { return Err("restore takes --staged and the files to unstage; it does not change files") }
     d.unstage(paths)
+}
+
+fn show_blame(out: Stdout, d: stage.Desk, args: List[Str]) -> Result[(), Str] {
+    let mut lines = (0, 0)
+    let mut names: List[Str] = []
+    let mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        i = i + 1
+        if a.starts_with("-L") {
+            let said = if a == "-L" { args.get(i) ?? "" } else { a.slice(2, a.len()) }
+            if a == "-L" { i = i + 1 }
+            let parts = said.split(",")
+            let first = if parts[0] == "" { Some(1) } else { parts[0].parse_int() }
+            let last = if parts.len() < 2 || parts[1] == "" { Some(0) } else if parts[1].starts_with("+") { parts[1].slice(1, parts[1].len()).parse_int().map(|n| (first ?? 1) + n - 1) } else { parts[1].parse_int() }
+            let (Some(x), Some(y)) = (first, last) else { return Err("-L takes two numbers of lines, as 10,20 or 10,+5") }
+            if x < 1 || y != 0 && y < x { return Err("-L takes the first line and one after it") }
+            lines = (x, y)
+        } else if a.starts_with("-") && a != "--" { return Err("blame does not know {a}") } else if a != "--" { names.push(a) }
+    }
+    if names.is_empty() || names.len() > 2 { return Err("blame takes a file, and a commit before it if you want one") }
+    let path = d.path_of(names[names.len() - 1])?
+    out.write((blames.write(d, path, if names.len() == 2 { names[0] } else { "" }, lines)?).to_str())
+    Ok(())
 }
 
 fn show_branches(out: Stdout, r: repo.Repo) -> Result[(), Str] {
@@ -393,6 +420,11 @@ fn show_diff(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] 
     // a batch of files at a time, by several tasks at once
     for batch in all.chunks(1024) {
         let shared = r
+        if batch.len() <= 4 {
+            // not worth starting a task for
+            out.write((write_changes(shared, batch, disk)?).to_str())
+            continue
+        }
         let texts = group g {
             for piece in batch.chunks(((batch.len() + 15) / 16).max(4)) {
                 g.go(|| write_changes(shared, piece, disk))
