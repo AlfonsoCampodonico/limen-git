@@ -1,0 +1,42 @@
+# A tag `v1.2.3` makes a release with a program for each system.
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, name: macos-arm64 }
+          - { os: ubuntu-22.04, name: linux-x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Limen
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install AlfonsoCampodonico/limen/limen
+          else
+            curl -fsSL https://limen-lang.org/install | sh
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build
+        run: sh dev/build.sh
+      - name: Compare with git
+        run: |
+          sh dev/hard_repo.sh "$RUNNER_TEMP/hard"
+          python3 dev/compare.py build/limen-git "$RUNNER_TEMP/hard"
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -czf "limen-git-${{ matrix.name }}.tar.gz" -C build limen-git -C .. LICENSE README.md
+          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "limen-git $GITHUB_REF_NAME" --generate-notes || true
+          gh release upload "$GITHUB_REF_NAME" "limen-git-${{ matrix.name }}.tar.gz" --clobber
