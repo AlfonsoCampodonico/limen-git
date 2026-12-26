@@ -144,6 +144,21 @@ fn between(mut r: repo.Repo, old: Bytes, new: Bytes, under: Str, mut out: List[C
     Ok(())
 }
 
+// The mode and the object of a file in a tree.
+pub fn file_in(mut r: repo.Repo, root: Bytes, path: Str) -> Result[Option[(Int, Bytes)], Str] {
+    let mut at = root
+    let parts = path.split("/")
+    for (i, part) in parts.with_index() {
+        if at.is_empty() { return Ok(None) }
+        let mut c = cursor(mut r, at)?
+        while c.mode != 0 && (c.name() != part || is_tree(c.mode) != (i < parts.len() - 1)) { c.next(r.wide) }
+        if c.mode == 0 { return Ok(None) }
+        if i == parts.len() - 1 { return Ok(Some((c.mode, c.id()))) }
+        at = c.id()
+    }
+    Ok(None)
+}
+
 // ---------- a tree and the index ----------
 
 fn leaves(mut r: repo.Repo, id: Bytes, under: Str, trees: Map[Str, Bytes], mut out: List[Leaf]) -> Result[(), Str] {
@@ -357,6 +372,37 @@ fn judge(work: Fs, path: Str, rules: ignore.Rules, mut out: List[Str]) {
 
 // A link is a file, whatever it leads to.
 fn is_folder(work: Fs, path: Str) -> Bool { work.is_dir(path) && work.read_link(path).is_err() }
+
+// The files at or under a path that git does not know, without those to be
+// ignored: `None` when the path itself is. Another repository is an error.
+pub fn fresh(r: repo.Repo, path: Str) -> Result[Option[List[Str]], Str] {
+    let mut rules = with_own(ignore.none().with_file("", r.at.shared.read("info/exclude") ?? ""), r.work, "")
+    let mut at = 0
+    while let Some(k) = path.slice(at, path.len()).index_of("/") {
+        let up = path.slice(0, at + k)
+        if rules.ignores(up, true) { return Ok(None) }
+        at = at + k + 1
+        rules = with_own(rules, r.work, "{up}/")
+    }
+    let mut out: List[Str] = []
+    if at == path.len() { gather(r.work, path, rules, mut out)? } else {
+        let folder = is_folder(r.work, path)
+        if !r.work.exists(path) && r.work.read_link(path).is_err() { return Ok(Some([])) }
+        if rules.ignores(path, folder) { return Ok(None) }
+        if folder { gather(r.work, "{path}/", with_own(rules, r.work, "{path}/"), mut out)? } else { out.push(path) }
+    }
+    Ok(Some(out))
+}
+
+fn gather(work: Fs, under: Str, rules: ignore.Rules, mut out: List[Str]) -> Result[(), Str] {
+    if under != "" && work.exists("{under}.git") { return Err("{under} is a repository of its own; add it as a submodule with git, or leave it out") }
+    for item in path.items(work, under).map_error(|e| "{under}: {e.message()}")? {
+        let at = "{under}{item.name}"
+        if item.name == ".git" || rules.ignores(at, item.is_dir) { continue }
+        if item.is_dir { gather(work, "{at}/", with_own(rules, work, "{at}/"), mut out)? } else if item.is_file || item.is_link { out.push(at) }
+    }
+    Ok(())
+}
 
 // Whether a folder has a file that is not ignored.
 fn holds(work: Fs, under: Str, rules: ignore.Rules) -> Bool {

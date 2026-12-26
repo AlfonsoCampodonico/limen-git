@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Have limen-git and git write the same things, and hold one against the other.
+
+    python3 dev/writes.py LIMEN_GIT [SEED [ROUNDS]]
+
+Makes two equal repositories in a new temporary folder, changes files in both
+at random, stages, unstages and commits with git in one and limen-git in the
+other, and after each command compares the index, the status, every commit
+with its message, the branches and their history, and has git check all of it.
+Nothing outside that folder is touched.
+"""
+import difflib, os, random, shutil, subprocess, sys, tempfile
+
+tool = os.path.abspath(sys.argv[1])
+seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 60
+rng = random.Random(seed)
+kind = "sha256" if seed % 3 == 0 else "sha1"
+version = str(2 + seed % 3)
+top = os.path.realpath(tempfile.mkdtemp(prefix="writes"))
+home = os.path.join(top, "home")
+os.mkdir(home)
+with open(os.path.join(home, ".gitconfig"), "w") as f:
+    f.write('[user]\n\tname = "Ann O. Nymous, "\n[include]\n\tpath = more\n[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n')
+with open(os.path.join(home, "more"), "w") as f:
+    f.write("[user]\n\temail = ann@example.com\n")
+base = {"PATH": os.environ["PATH"], "HOME": home, "GIT_CONFIG_NOSYSTEM": "1", "TZ": "UTC", "LC_ALL": "C"}
+clock = 1700000000
+mine, theirs = os.path.join(top, "mine"), os.path.join(top, "theirs")
+
+
+def run(where, *a, sub="", ok=None, data=None):
+    env = dict(base, GIT_AUTHOR_DATE=f"{clock} +0130", GIT_COMMITTER_DATE=f"{clock + 5} -0800")
+    r = subprocess.run(a, cwd=os.path.join(where, sub), env=env, capture_output=True, input=data)
+    if ok and r.returncode:
+        sys.exit(f"{a} in {where}: {r.stderr.decode()}")
+    return r
+
+
+def git(where, *a, **k):
+    return run(where, "git", *a, ok=True, **k).stdout
+
+
+def state(where):
+    out = {
+        "index": git(where, "ls-files", "-s", "-t"),
+        "status": git(where, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"),
+        "refs": git(where, "for-each-ref"),
+        "HEAD": open(os.path.join(where, ".git/HEAD"), "rb").read(),
+        "check": git(where, "fsck", "--strict", "--no-dangling", "--no-reflogs"),
+    }
+    if run(where, "git", "rev-parse", "-q", "--verify", "HEAD").returncode == 0:
+        out["commits"] = git(where, "log", "--format=raw", "--all")
+        out["history"] = git(where, "reflog", "show", "--format=%H %gd %gn %ge %gs", "HEAD")
+    for f in "HEAD", "refs/heads/main":
+        p = os.path.join(where, ".git/logs", f)
+        out["log " + f] = open(p, "rb").read() if os.path.exists(p) else b""
+    out["left"] = b"".join(os.fsencode(os.path.join(d, n)) for d, ds, fs in os.walk(os.path.join(where, ".git")) for n in ds + fs if ".lock" in n or n.startswith("tmp_obj"))
+    return out
+
+
+names = ["a", "b", "a.x", "a-b", "a0", "with space", "é", "Z", "tab\there", "deep", "lines", "run.sh"]
+
+
+def some_path():
+    return "/".join(rng.choice(names) for _ in range(rng.choice([1, 1, 2, 2, 3, 4])))
+
+
+def both(f):
+    for where in mine, theirs:
+        f(where)
+
+
+def clear(p):
+    if os.path.islink(p) or os.path.isfile(p):
+        os.unlink(p)
+    elif os.path.isdir(p):
+        shutil.rmtree(p)
+
+
+def put(path, data=None, link=None, mode=0o644):
+    def f(where):
+        # what is in the way goes
+        at = where
+        for part in path.split("/")[:-1]:
+            at = os.path.join(at, part)
+            if os.path.islink(at) or os.path.isfile(at):
+                os.unlink(at)
+            os.makedirs(at, exist_ok=True)
+        p = os.path.join(where, path)
+        clear(p)
+        if link is not None:
+            os.symlink(link, p)
+        else:
+            with open(p, "wb") as f:
+                f.write(data)
+            os.chmod(p, mode)
+    both(f)
+
+
+def files():
+    out = []
+    for d, ds, fs in os.walk(mine):
+        if ".git" in ds:
+            ds.remove(".git")
+        out += [os.path.relpath(os.path.join(d, n), mine) for n in fs + [x for x in ds if os.path.islink(os.path.join(d, x))]]
+    return sorted(out)
+
+
+def stir():
+    for _ in range(rng.randint(1, 6)):
+        there = files()
+        what = rng.random()
+        if what < 0.45 or not there:
+            put(some_path(), bytes(rng.choice(b"ab\n\0\r") for _ in range(rng.choice([0, 1, 5, 300, 70000]))), mode=rng.choice([0o644, 0o644, 0o755]))
+        elif what < 0.55:
+            # none that leads to itself: git stops at those
+            p, to = some_path(), rng.choice(["a", "../b", "/nowhere", "deep/a"])
+            if not set(p.split("/")) & {"a", "b", "deep"}:
+                put(p, link=to)
+        elif what < 0.75:
+            p = rng.choice(there)
+            both(lambda w: clear(os.path.join(w, p)))
+        elif what < 0.85:
+            p = rng.choice(there)
+            mode = rng.choice([0o644, 0o755])
+            both(lambda w: os.path.islink(os.path.join(w, p)) or os.chmod(os.path.join(w, p), mode))
+        elif what < 0.9:
+            put(".gitignore", rng.choice([b"*.x\n", b"deep/\n!deep/a\n", b"/Z\n", b""]))
+        else:
+            p = rng.choice(there)
+            def more(w):
+                if not os.path.islink(os.path.join(w, p)):
+                    with open(os.path.join(w, p), "ab") as f:
+                        f.write(b"more\n")
+            both(more)
+
+
+def known():
+    return [p for p in git(theirs, "ls-files", "-z").decode().split("\0") if p]
+
+
+def command():
+    r = rng.random()
+    paths = [rng.choice(files() + known() + [some_path(), "deep"]) for _ in range(rng.randint(1, 3))]
+    if r < 0.25:
+        return ["add", "-A"]
+    if r < 0.45:
+        return ["add", "--", *paths]
+    if r < 0.5:
+        return ["add", "-u"]
+    if r < 0.6:
+        return ["restore", "--staged", *paths]
+    if r < 0.65:
+        return ["restore", "--staged", "."]
+    message = rng.choice(["One\n\n\n  two  \n\n", "Short", "é — ü", "# not a comment", "a\n\tb \n", " \n"])
+    c = ["commit", "-m", message]
+    if rng.random() < 0.3:
+        c.append("-a")
+    if rng.random() < 0.2:
+        c.append("--amend")
+    elif rng.random() < 0.1:
+        c = ["commit", "--amend", "--no-edit"]
+    if rng.random() < 0.15:
+        c.append("--allow-empty")
+    if rng.random() < 0.1:
+        c += ["-m", "and more"]
+    return c
+
+
+for where in mine, theirs:
+    os.mkdir(where)
+    git(where, "init", "-q", "--object-format=" + kind)
+    git(where, "config", "index.version", version)
+counts = {}
+for n in range(rounds):
+    stir()
+    if n % 9 == 4:
+        # git's own work in between: a pack, packed branches, or no branch
+        what = rng.choice([["gc", "-q"], ["pack-refs", "--all"], ["checkout", "-q", "--detach"], ["checkout", "-q", "-f", "-B", "main"]])
+        a, b = (run(w, "git", *what) for w in (mine, theirs))
+    if n % 13 == 7:
+        # a conflict in the index, as a merge leaves it
+        ids = [git(w, "hash-object", "-w", "--stdin", data=b"side\n").decode().strip() for w in (mine, theirs)]
+        for w, i in zip((mine, theirs), ids):
+            git(w, "update-index", "--index-info", data=(f"0 {'0' * len(i)}\tlines\n" + "".join(f"100644 {i} {s}\tlines\n" for s in (1, 2, 3))).encode())
+    if n % 17 == 5 and files():
+        p = rng.choice(files())
+        for w in mine, theirs:
+            run(w, "git", "add", "-N", p)
+    c = command()
+    sub = rng.choice(["", "", "deep"])
+    if not all(os.path.isdir(os.path.join(w, sub)) for w in (mine, theirs)):
+        sub = ""
+    a, b = run(mine, tool, *c, sub=sub), run(theirs, "git", *c, sub=sub)
+    if c[0] == "restore" and (b"could not resolve HEAD" in b.stderr or b"is unmerged" in b.stderr):
+        # this unstages before the first commit too, and what is in conflict
+        b = run(theirs, "git", "reset", "-q", "--", *c[2:], sub=sub)
+        if b"matches no files" in a.stderr:
+            a = run(mine, "git", "reset", "-q", "--", *c[2:], sub=sub)
+    counts[c[0], b.returncode == 0] = counts.get((c[0], b.returncode == 0), 0) + 1
+    x, y = state(mine), state(theirs)
+    wrong = [k for k in y if x.get(k) != y[k]]
+    # git stages a file that it knows in an ignored folder, and complains of it
+    fine = b"pathspec '.' did not match" in b.stderr or c[0] == "add" and b"ignored by one of" in b.stderr and a.returncode == 0
+    if (a.returncode == 0) != (b.returncode == 0) and not fine or wrong:
+        print(f"seed {seed}, round {n}: {c} in '{sub}'\n  here: {a.returncode} {a.stderr.decode()}  git:  {b.returncode} {b.stderr.decode()}")
+        for k in wrong:
+            old, new = (v.get(k, b"").decode("utf8", "replace").splitlines() for v in (y, x))
+            print(f"--- {k}: - is git's, + is here")
+            print("\n".join(l for l in difflib.unified_diff(old, new, n=0, lineterm="") if not l.startswith(("---", "+++", "@@")))[:1500])
+        print("left in", top)
+        sys.exit(1)
+    clock += 60
+shutil.rmtree(top)
+print(f"seed {seed}: {kind}, index version {version}, {rounds} commands the same:", ", ".join(f"{k} {'done' if ok else 'refused'} {v}" for (k, ok), v in sorted(counts.items())))

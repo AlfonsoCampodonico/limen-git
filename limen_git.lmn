@@ -1,6 +1,6 @@
-// git's reading commands, in Limen. Build it with the folder it may read:
-//   limen build limen_git.lmn --grant fs=.:ro --grant folder=disk=/:ro -o limen-git
-// Without the second it reads only the folder it is started in.
+// Some of git's commands, in Limen. dev/build.sh builds it with what it needs:
+// the folder it is started in, the rest of the disk for a repository that is
+// not all there, and the few variables that tell git who a person is.
 use changes
 use hex
 use index
@@ -9,18 +9,91 @@ use patch
 use places
 use renames
 use repo
+use stage
 
 fn main(root: Root) -> Result[(), Str] {
     let args = root.args()
-    let reach = places.reach(root.fs, root.folder("disk"))
+    let (here, disk) = (root.fs, root.folder("disk"))
+    // all but the commands that write have only this
+    let reach = places.reach(here.read_only(), disk.read_only())
     let mut r = repo.open(reach, reach.find(reach.path)?)?
+    let rest = args.skip(1)
+    let desk = || stage.desk(r, places.reach(here, disk), root.env, root.clock)
     match args.get(0) ?? "" {
-        "log" => show_log(root.stdout, mut r, args.skip(1)),
-        "status" => show_status(root.stdout, mut r, args.skip(1)),
-        "diff" => show_diff(root.stdout, mut r, args.skip(1)),
-        "worktree" => show_trees(root.stdout, mut r, args.skip(1)),
-        _ => Err("usage: limen-git log [-n N] [--oneline] [-p] [COMMIT...] | status | diff [--cached] [COMMIT [COMMIT]] | worktree list [--porcelain]; --no-renames with any of them"),
+        "log" => show_log(root.stdout, mut r, rest),
+        "status" => show_status(root.stdout, mut r, rest),
+        "diff" => show_diff(root.stdout, mut r, rest),
+        "worktree" => show_trees(root.stdout, mut r, rest),
+        "add" => add(desk()?, rest),
+        "restore" => restore(desk()?, rest),
+        "commit" => commit(root.stdout, desk()?, rest),
+        _ => Err(usage()),
     }
+}
+
+fn usage() -> Str {
+    [
+        "usage: limen-git log [-n N] [--oneline] [-p] [COMMIT...]",
+        "       limen-git status",
+        "       limen-git diff [--cached] [COMMIT [COMMIT]]",
+        "       limen-git add PATH... | -A | -u",
+        "       limen-git restore --staged PATH...",
+        "       limen-git commit -m MESSAGE [-a] [--amend] [--allow-empty] [--no-verify] [--no-gpg-sign]",
+        "       limen-git worktree list [--porcelain]",
+        "--no-renames goes with the first three",
+    ].join("\n")
+}
+
+fn add(d: stage.Desk, args: List[Str]) -> Result[(), Str] {
+    let mut paths: List[Str] = []
+    let mut known = false
+    let mut all = false
+    let mut plain = false
+    for a in args {
+        if plain || !a.starts_with("-") { paths.push(a) } else if a == "--" { plain = true } else if a == "-A" || a == "--all" { all = true } else if a == "-u" || a == "--update" { known = true } else { return Err("add does not know {a}") }
+    }
+    if paths.is_empty() && (all || known) { paths = [d.r.at.root] }
+    if paths.is_empty() { return Err("add takes the files to stage, or -A for all") }
+    d.add(paths, known)
+}
+
+fn restore(d: stage.Desk, args: List[Str]) -> Result[(), Str] {
+    let mut paths: List[Str] = []
+    let mut staged = false
+    let mut plain = false
+    for a in args {
+        if plain || !a.starts_with("-") { paths.push(a) } else if a == "--" { plain = true } else if a == "--staged" || a == "-S" { staged = true } else { return Err("restore does not know {a}") }
+    }
+    if !staged || paths.is_empty() { return Err("restore takes --staged and the files to unstage; it does not change files") }
+    d.unstage(paths)
+}
+
+fn commit(out: Stdout, d: stage.Desk, args: List[Str]) -> Result[(), Str] {
+    let mut wish = stage.Wish { message: "", all: false, amend: false, empty: false, no_hooks: false, no_sign: false }
+    let mut parts: List[Str] = []
+    let mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        i = i + 1
+        match a {
+            "-m" | "-am" | "--message" => {
+                let Some(text) = args.get(i) else { return Err("{a} takes a message") }
+                parts.push(text)
+                wish.all = wish.all || a == "-am"
+                i = i + 1
+            },
+            "-a" | "--all" => { wish.all = true },
+            "--amend" => { wish.amend = true },
+            "--no-edit" => {},
+            "--allow-empty" => { wish.empty = true },
+            "--no-verify" | "-n" => { wish.no_hooks = true },
+            "--no-gpg-sign" => { wish.no_sign = true },
+            _ => { return Err("commit does not know {a}") },
+        }
+    }
+    wish.message = parts.join("\n\n")
+    out.print(d.commit(wish)?)
+    Ok(())
 }
 
 fn show_log(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {

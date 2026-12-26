@@ -147,6 +147,9 @@ pub fn open(w: Where) -> Result[Stage, Str] {
     read
 }
 
+// Whether nothing is in it.
+pub fn is_empty(self: Stage) -> Bool { self.files.is_empty() }
+
 pub fn abandon(self: Stage) { unlock(self.w.git, "index") }
 
 pub fn save(self: Stage) -> Result[(), Str] {
@@ -258,7 +261,7 @@ pub fn is_path(path: Str) -> Bool {
 
 // Has these in the index and not those. What is put takes the place of a
 // conflict there, of files in a folder of its name, and of a file where it
-// needs a folder.
+// needs a folder. Conflicts in either of those stay, as git has it.
 pub fn change(mut self: Stage, puts: List[Put], drops: List[Str]) -> Result[(), Str] {
     let mut out: Map[Int, Bool] = map()
     let mut new: Map[Str, Put] = map()
@@ -272,12 +275,13 @@ pub fn change(mut self: Stage, puts: List[Put], drops: List[Str]) -> Result[(), 
         let under = "{p.path}/"
         let mut i = self.first(under)
         while i < self.files.len() && self.files[i].path.starts_with(under) {
-            self.leave(self.files[i].path, mut out)
+            if self.files[i].stage_of(self.w) == 0 { self.leave(self.files[i].path, mut out) }
             i = i + 1
         }
-        for (k, part) in ends(p.path) {
-            let _ = part
-            self.leave(p.path.slice(0, k), mut out)
+        for (k, _) in ends(p.path) {
+            let up = p.path.slice(0, k)
+            let at = self.first(up)
+            if at < self.files.len() && self.files[at].path == up && self.files[at].stage_of(self.w) == 0 { self.leave(self.files[at].path, mut out) }
         }
         new[p.path] = p
     }

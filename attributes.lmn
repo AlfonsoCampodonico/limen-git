@@ -1,0 +1,134 @@
+// What `.gitattributes` and the settings say git does to a file before it
+// keeps it. None of that is done here, so what matters is whether any would.
+use config
+use ignore
+use repo
+
+pub struct Attributes {
+    work: Fs,
+    // `$GIT_DIR/info/attributes`, which has the last word, and a person's own
+    first: List[Line],
+    last: List[Line],
+    // by folder, "" or ending in "/"
+    folders: Map[Str, List[Line]],
+    // `core.autocrlf` changes the ends of lines
+    auto: Bool,
+}
+
+struct Line {
+    rule: ignore.Rules,
+    says: List[Str],
+}
+
+pub fn open(r: repo.Repo, settings: List[config.Entry], own: Str) -> Attributes {
+    let auto = config.get(settings, "core", "", "autocrlf").to_lower()
+    Attributes { work: r.work, first: lines(own, ""), last: lines(r.at.shared.read("info/attributes") ?? "", ""), folders: map(), auto: auto == "input" || config.yes(auto) }
+}
+
+fn lines(text: Str, under: Str) -> List[Line] {
+    let mut out: List[Line] = []
+    for l in text.lines() {
+        let l = l.trim()
+        if l == "" || l.starts_with("#") || l.starts_with("[attr]") { continue }
+        let mut pattern = ""
+        let mut rest = ""
+        if l.starts_with("\"") {
+            let end = l.slice(1, l.len()).index_of("\"") ?? (l.len() - 1)
+            pattern = l.slice(1, end + 1)
+            rest = l.slice((end + 2).min(l.len()), l.len())
+        } else {
+            let words = l.replace("\t", " ")
+            let end = words.index_of(" ") ?? words.len()
+            pattern = l.slice(0, end)
+            rest = words.slice(end, words.len())
+        }
+        // here one that starts with these is no different from another
+        if pattern.starts_with("#") || pattern.starts_with("!") { pattern = "\\" + pattern }
+        out.push(Line { rule: ignore.none().with_file(under, pattern), says: rest.replace("\t", " ").split(" ").filter(|w| w != "") })
+    }
+    out
+}
+
+// The last word on each attribute of a file: `text`, `-text` or `text=auto`.
+fn of(mut self: Attributes, path: Str) -> Map[Str, Str] {
+    let mut all = self.first
+    let mut at = 0
+    while true {
+        let under = path.slice(0, at)
+        if !self.folders.contains(under) { self.folders[under] = lines(self.work.read("{under}.gitattributes") ?? "", under) }
+        all = all + (self.folders.get(under) ?? [])
+        let Some(k) = path.slice(at, path.len()).index_of("/") else { break }
+        at = at + k + 1
+    }
+    let mut out: Map[Str, Str] = map()
+    for l in all + self.last {
+        if !l.rule.ignores(path, false) { continue }
+        for word in l.says {
+            if word == "binary" {
+                out["text"] = "-text"
+                continue
+            }
+            let name = word.slice(if word.starts_with("-") || word.starts_with("!") { 1 } else { 0 }, word.index_of("=") ?? word.len())
+            if word.starts_with("!") { out.remove(name) } else { out[name] = word }
+        }
+    }
+    out
+}
+
+// Why git would not keep a file as it is on the disk, "" when it would.
+pub fn against(mut self: Attributes, path: Str, b: Bytes) -> Str {
+    let all = self.of(path)
+    let on = |name: Str| {
+        let word = all.get(name) ?? "-"
+        !word.starts_with("-")
+    }
+    if on("filter") { return "goes through the filter `{(all.get("filter") ?? "").replace("filter=", "")}`" }
+    if on("ident") { return "has `ident` set" }
+    if on("working-tree-encoding") { return "is kept in another encoding" }
+    let text = all.get("text") ?? (if on("eol") { "text" } else if on("crlf") { "text" } else if all.contains("crlf") { "-text" } else if self.auto { "text=auto" } else { "-text" })
+    if text == "-text" { return "" }
+    let (pairs, data) = look(b)
+    // with `auto`, what does not look like text is left as it is
+    if pairs && !(text == "text=auto" && data) { return "has Windows line ends, which this repository's settings have git change" }
+    ""
+}
+
+// Whether it has a carriage return before a line break, and whether git takes
+// it for something other than text.
+fn look(b: Bytes) -> (Bool, Bool) {
+    let mut pairs = false
+    let mut alone = false
+    let mut odd = 0
+    let mut plain = 0
+    for i in 0..<b.len() {
+        let c = b[i]
+        if c == 13 {
+            if i + 1 < b.len() && b[i + 1] == 10 { pairs = true } else { alone = true }
+        } else if c == 0 {
+            alone = true
+        } else if c == 10 {
+            continue
+        } else if c == 127 || c < 32 && c != 8 && c != 9 && c != 27 && c != 12 {
+            odd = odd + 1
+        } else {
+            plain = plain + 1
+        }
+    }
+    if !b.is_empty() && b[b.len() - 1] == 26 { odd = odd - 1 }
+    (pairs, alone || plain >> 7 < odd)
+}
+
+test "attributes" (fs: virtual Fs) {
+    let _ = fs.make_dir("a")
+    let _ = fs.write(".gitattributes", "*.bin filter=lfs diff=lfs -text\n* text=auto\n*.png binary\n\"with space\" ident\n")
+    let _ = fs.write("a/.gitattributes", "*.bin -filter\n/x eol=lf\n")
+    let mut a = Attributes { work: fs, first: [], last: [], folders: map(), auto: false }
+    let dos = "a\r\nb\r\n".to_bytes()
+    assert(a.against("x.bin", dos).contains("lfs"))
+    assert_eq(a.against("a/x.bin", dos), "")
+    assert(a.against("with space", dos).contains("ident"))
+    assert(a.against("a.txt", dos).contains("line ends"))
+    assert_eq(a.against("a.txt", "a\nb".to_bytes()), "")
+    assert_eq(a.against("a.txt", "a\r\nb\0".to_bytes()), "")
+    assert_eq(a.against("a.png", dos), "")
+}
