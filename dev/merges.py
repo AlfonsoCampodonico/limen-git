@@ -189,6 +189,9 @@ for n in range(rounds):
     here = rng.choice(names)
     # some files are never as git would have them, whoever wrote them
     both("switch", "-q", *(["-f"] if seed >= 100 else []), here)
+    # nor written in the moment the index was, which has git look at them again
+    for w in (mine, theirs) if seed >= 100 else ():
+        os.utime(os.path.join(w, ".git/index"), (2000000000, 2000000000))
     if rng.random() < 0.8:
         for _ in range(rng.choice([1, 1, 2, 3])):
             grow()
@@ -240,6 +243,7 @@ for n in range(rounds):
                 # git gave up where this did not
                 shutil.copy(os.path.join(theirs, ".git/logs/HEAD"), os.path.join(mine, ".git/logs/HEAD"))
                 both("reset", "-q", "--hard")
+                a = b
             held("merge --abort of\n" + was.decode(), a, b)
         else:
             for p in set(files()):
