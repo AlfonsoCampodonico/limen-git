@@ -6,9 +6,9 @@ can be. It reads and writes `.git` itself: packs, deltas, the index and zlib's
 compression are all done in Limen, with no C library, and it never starts
 `git`.
 
-It is as fast as git on many of these and up to three times faster where work
-can be shared out over the processor's cores. Where git asks the system about
-many files, git is still faster.
+It is as fast as git on many of these and up to 2.6 times as fast where work
+can be shared out over the processor's cores. Staging, a
+short `log` and patches of small commits still take git less time.
 
 ## How fast
 
