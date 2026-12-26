@@ -148,7 +148,8 @@ pub fn write(d: stage.Desk, path: Str, name: Str, lines: (Int, Int)) -> Result[B
         most = most.max((h.at + h.n).min(last))
     }
     let named = hunks.any(|h| h.path != path)
-    let digits = digits.max(r.store.digits()) + 1
+    // room for the `^` where one is shown, as in newer versions of git
+    let digits = digits.max(r.store.digits()) + if hunks.any(|h| h.first) { 1 } else { 0 }
     let wide = "{most}".len()
     let mut out = bytes([])
     let mut at = 0

@@ -242,6 +242,9 @@ for n in range(rounds):
             write(p, edit(read(p)))
         a, b = (run(mine, t, "blame", *of, "--", p) for t in (tool, "git"))
         a, b = (re.sub(rb"(Not Committed Yet) \S+ \S+", rb"\1", x.stdout) for x in (a, b))
+        # older ones leave room for the ^ of a first commit where none is shown
+        if a != b and not re.search(rb"(?m)^\^", a):
+            b = re.sub(rb"(?m)^([0-9a-f]{7,})[0-9a-f](?= )", rb"\1", b)
         if a != b:
             print(f"seed {seed}: blame {of} {p}")
             print("\n".join(difflib.unified_diff(b.decode("utf8", "replace").splitlines(), a.decode("utf8", "replace").splitlines(), n=0, lineterm="")))
