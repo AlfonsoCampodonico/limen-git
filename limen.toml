@@ -1,0 +1,8 @@
+[package]
+name = "limen-git"
+version = "0.1.0"
+description = "git's log, status and diff, written in Limen"
+
+# What `limen run` gives the program: the folder it is started in, to read.
+[grants]
+fs = ".:ro"

@@ -1,0 +1,194 @@
+// git's reading commands, in Limen. Build it with the folder it may read:
+//   limen build limen_git.lmn --grant fs=.:ro -o limen-git
+use changes
+use index
+use log
+use patch
+use repo
+
+fn main(root: Root) -> Result[(), Str] {
+    let args = root.args()
+    let mut r = repo.open(root.fs)?
+    match args.get(0) ?? "" {
+        "log" => show_log(root.stdout, mut r, args.skip(1)),
+        "status" => show_status(root.stdout, mut r),
+        "diff" => show_diff(root.stdout, mut r, args.skip(1)),
+        _ => Err("usage: limen-git log [-n N] [--oneline] [-p] [COMMIT...] | status | diff [--cached] [COMMIT [COMMIT]]"),
+    }
+}
+
+fn show_log(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+    let mut most = 0x7fff_ffff_ffff
+    let mut short = false
+    let mut patches = false
+    let mut from: List[Bytes] = []
+    let mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        i = i + 1
+        if a == "-n" {
+            most = (args.get(i) ?? "").parse_int() ?? 0
+            i = i + 1
+        } else if a.starts_with("-n") {
+            most = a.slice(2, a.len()).parse_int() ?? 0
+        } else if a == "-p" {
+            patches = true
+        } else if a == "--oneline" {
+            short = true
+        } else if a.starts_with("-") && a.slice(1, a.len()).parse_int().is_some() {
+            most = a.slice(1, a.len()).parse_int() ?? 0
+        } else if a.starts_with("-") {
+            return Err("log does not know {a}")
+        } else {
+            let id = r.resolve(a)?
+            from.push(r.peel(id, 1)?)
+        }
+    }
+    if from.is_empty() {
+        let Some(h) = r.head() else { return Err("there are no commits yet") }
+        from.push(h)
+    }
+    let ends = r.shallow()
+    if patches || short { r.store.warm() }
+    let mut w = r.walk(from)?
+    // commits are written by several tasks at once, a batch at a time: small
+    // ones first, for whoever reads only the start
+    let mut n = 0
+    let mut size = 64
+    let mut first = true
+    while n < most {
+        let mut batch: List[repo.Commit] = []
+        while batch.len() < size.min(most - n) {
+            let Some(c) = r.step(mut w, ends)? else { break }
+            batch.push(c)
+        }
+        if batch.is_empty() { break }
+        n = n + batch.len()
+        let shared = r
+        let start = first
+        let texts = group g {
+            for (k, piece) in batch.chunks(((batch.len() + 15) / 16).max(16)).with_index() {
+                g.go(|| write_commits(shared, piece, short, patches, start && k == 0))
+            }
+        }
+        for t in texts { out.write((t?).to_str()) }
+        first = false
+        size = (size * 8).min(if patches { 1024 } else { 8192 })
+    }
+    Ok(())
+}
+
+fn write_commits(shared: repo.Repo, commits: List[repo.Commit], short: Bool, patches: Bool, first: Bool) -> Result[Bytes, Str] {
+    let mut r = shared.fork()
+    let mut text = bytes([])
+    for (i, c) in commits.with_index() {
+        if short {
+            let name = r.store.brief(c.id)
+            log.write_line(mut text, c, name)
+        } else {
+            if i > 0 || !first { text.push(10) }
+            let mut brief: List[Str] = []
+            if c.parents.len() > 1 {
+                for p in c.parents { brief.push(r.store.brief(p)) }
+            }
+            log.write(mut text, c, brief)
+        }
+        if patches && c.parents.len() < 2 {
+            let before = if c.parents.is_empty() { bytes([]) } else { (r.commit(c.parents[0])?).tree }
+            let all = changes.trees(mut r, before, c.tree)?
+            if !all.is_empty() && !short { text.push(10) }
+            for x in all { patch.write(mut text, mut r, x, false)? }
+        }
+    }
+    Ok(text)
+}
+
+// As `git status --porcelain --no-renames`.
+fn show_status(out: Stdout, mut r: repo.Repo) -> Result[(), Str] {
+    let known = index.read(r.git, r.wide)?
+    let last = head_tree(mut r)?
+    let staged = changes.staged(mut r, last, known)?
+    let disk = changes.disk(r, known, true)
+    let mut text = ""
+    let mut i = 0
+    let mut j = 0
+    while i < staged.len() || j < disk.changed.len() {
+        let first = j >= disk.changed.len() || i < staged.len() && staged[i].path <= disk.changed[j].path
+        let path = if first { staged[i].path } else { disk.changed[j].path }
+        let mut x = " "
+        let mut y = " "
+        if first {
+            x = staged[i].how
+            i = i + 1
+        }
+        if j < disk.changed.len() && disk.changed[j].path == path {
+            y = disk.changed[j].how
+            if y.len() == 2 { x = "" }
+            j = j + 1
+        }
+        text = text + "{x}{y} {name(path)}\n"
+    }
+    for path in disk.untracked { text = text + "?? {name(path)}\n" }
+    out.write(text)
+    Ok(())
+}
+
+// `git status` puts a path with a space in it in quotes as well.
+fn name(path: Str) -> Str {
+    let q = patch.quoted("", path)
+    if path.contains(" ") && q == path { "\"{path}\"" } else { q }
+}
+
+fn head_tree(mut r: repo.Repo) -> Result[Bytes, Str] {
+    let Some(h) = r.head() else { return Ok(bytes([])) }
+    Ok((r.commit(h)?).tree)
+}
+
+// As `git diff --no-renames`: the files against the index, the index against
+// a commit, or a commit against another.
+fn show_diff(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+    let cached = args.contains("--cached") || args.contains("--staged")
+    let mut of: List[Bytes] = []
+    for a in args {
+        if a == "--cached" || a == "--staged" { continue }
+        if a.starts_with("-") { return Err("diff does not know {a}") }
+        for name in a.split("..") {
+            let id = r.resolve(name)?
+            of.push(r.peel(id, 2)?)
+        }
+    }
+    let mut all: List[changes.Change] = []
+    let mut disk = false
+    if of.len() == 2 && !cached {
+        all = changes.trees(mut r, of[0], of[1])?
+    } else if cached && of.len() < 2 {
+        let tree = if of.is_empty() { head_tree(mut r)? } else { of[0] }
+        let known = index.read(r.git, r.wide)?
+        all = changes.staged(mut r, tree, known)?
+    } else if of.is_empty() {
+        let known = index.read(r.git, r.wide)?
+        all = changes.disk(r, known, false).changed
+        disk = true
+    } else {
+        return Err("diff takes --cached with a commit or none, two commits, or nothing")
+    }
+    // a batch of files at a time, by several tasks at once
+    if !all.is_empty() { r.store.warm() }
+    for batch in all.chunks(1024) {
+        let shared = r
+        let texts = group g {
+            for piece in batch.chunks(((batch.len() + 15) / 16).max(4)) {
+                g.go(|| write_changes(shared, piece, disk))
+            }
+        }
+        for t in texts { out.write((t?).to_str()) }
+    }
+    Ok(())
+}
+
+fn write_changes(shared: repo.Repo, all: List[changes.Change], disk: Bool) -> Result[Bytes, Str] {
+    let mut r = shared.fork()
+    let mut text = bytes([])
+    for c in all { patch.write(mut text, mut r, c, disk)? }
+    Ok(text)
+}

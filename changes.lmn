@@ -1,0 +1,391 @@
+// Which files differ: between two commits, a commit and the index, and the
+// index and the files on the disk.
+use arena
+use ignore
+use index
+use repo
+use store
+
+// A file on both sides, in the order of paths.
+pub struct Change {
+    pub path: Str,
+    // `A`dded, `D`eleted, `M`odified, `T` for another kind of file, `U`nmerged
+    pub how: Str,
+    // the object each side has, none for nothing or for a file on the disk
+    pub old: Bytes,
+    pub new: Bytes,
+    pub old_mode: Int,
+    pub new_mode: Int,
+}
+
+// A file of a tree, or a folder that is as it was.
+struct Leaf {
+    path: Str,
+    id: Bytes,
+    mode: Int,
+}
+
+fn is_tree(mode: Int) -> Bool { mode == 16384 }
+
+pub fn is_link(mode: Int) -> Bool { mode == 40960 }
+
+pub fn is_module(mode: Int) -> Bool { mode == 57344 }
+
+fn change(path: Str, old: Bytes, old_mode: Int, new: Bytes, new_mode: Int) -> Change {
+    let how = if old_mode == 0 { "A" } else if new_mode == 0 { "D" } else if old_mode >> 12 != new_mode >> 12 { "T" } else { "M" }
+    Change { path: path, how: how, old: old, new: new, old_mode: old_mode, new_mode: new_mode }
+}
+
+// ---------- two trees ----------
+
+// A tree's entries, read one after another without a list of them.
+struct Cursor {
+    b: Bytes,
+    at: Int,
+    mode: Int,
+    // where its name starts and ends
+    from: Int,
+    to: Int,
+}
+
+fn cursor(mut r: repo.Repo, id: Bytes) -> Result[Cursor, Str] {
+    let b = if id.is_empty() { id } else { r.store.read_as(id, 2)? }
+    let mut c = Cursor { b: b, at: 0, mode: 0, from: 0, to: 0 }
+    c.next(r.wide)
+    Ok(c)
+}
+
+// Goes to the next entry; `mode` is 0 at the end.
+fn next(mut self: Cursor, wide: Int) {
+    let n = self.b.len()
+    let mut i = self.at
+    if i >= n {
+        self.mode = 0
+        return
+    }
+    let mut mode = 0
+    while i < n && self.b[i] != 32 {
+        mode = mode << 3 | self.b[i] & 7
+        i = i + 1
+    }
+    self.mode = mode
+    self.from = i + 1
+    i = i + 1
+    while i < n && self.b[i] != 0 { i = i + 1 }
+    self.to = i
+    self.at = i + 1 + wide
+    if self.at > n { self.mode = 0 }
+}
+
+fn name(self: Cursor) -> Str { self.b.slice(self.from, self.to).to_str() }
+
+fn id(self: Cursor) -> Bytes { self.b.slice(self.to + 1, self.at) }
+
+fn same_id(self: Cursor, o: Cursor, wide: Int) -> Bool {
+    let (p, q) = (self.to + 1, o.to + 1)
+    self.b.i64_le(p) == o.b.i64_le(q) && self.b.i64_le(p + 8) == o.b.i64_le(q + 8) && self.b.slice(p + 16, p + wide) == o.b.slice(q + 16, q + wide)
+}
+
+// The order of entries: a folder's name goes as if it ended in a slash.
+fn order(self: Cursor, o: Cursor) -> Int {
+    let mut i = 0
+    let (n, m) = (self.to - self.from, o.to - o.from)
+    while i < n && i < m && self.b[self.from + i] == o.b[o.from + i] { i = i + 1 }
+    let x = if i < n { self.b[self.from + i] } else if is_tree(self.mode) { 47 } else { 0 }
+    let y = if i < m { o.b[o.from + i] } else if is_tree(o.mode) { 47 } else { 0 }
+    x - y
+}
+
+// What changed from one tree to another, either of which may be none.
+pub fn trees(mut r: repo.Repo, old: Bytes, new: Bytes) -> Result[List[Change], Str] {
+    let mut out: List[Change] = []
+    between(mut r, old, new, "", mut out)?
+    Ok(out)
+}
+
+fn between(mut r: repo.Repo, old: Bytes, new: Bytes, under: Str, mut out: List[Change]) -> Result[(), Str] {
+    if old == new { return Ok(()) }
+    let wide = r.wide
+    let none = bytes([])
+    let mut a = cursor(mut r, old)?
+    let mut b = cursor(mut r, new)?
+    while a.mode != 0 || b.mode != 0 {
+        let by = if a.mode == 0 { 1 } else if b.mode == 0 { -1 } else { a.order(b) }
+        if by == 0 {
+            if !a.same_id(b, wide) || a.mode != b.mode {
+                let path = "{under}{a.name()}"
+                if is_tree(a.mode) {
+                    between(mut r, a.id(), b.id(), "{path}/", mut out)?
+                } else {
+                    out.push(change(path, a.id(), a.mode, b.id(), b.mode))
+                }
+            }
+            a.next(wide)
+            b.next(wide)
+        } else if by < 0 {
+            let path = "{under}{a.name()}"
+            if is_tree(a.mode) { between(mut r, a.id(), none, "{path}/", mut out)? } else { out.push(change(path, a.id(), a.mode, none, 0)) }
+            a.next(wide)
+        } else {
+            let path = "{under}{b.name()}"
+            if is_tree(b.mode) { between(mut r, none, b.id(), "{path}/", mut out)? } else { out.push(change(path, none, 0, b.id(), b.mode)) }
+            b.next(wide)
+        }
+    }
+    Ok(())
+}
+
+// ---------- a tree and the index ----------
+
+fn leaves(mut r: repo.Repo, id: Bytes, under: Str, trees: Map[Str, Bytes], mut out: List[Leaf]) -> Result[(), Str] {
+    if id.is_empty() { return Ok(()) }
+    if trees.get(under) == Some(id) {
+        out.push(Leaf { path: under, id: id, mode: 16384 })
+        return Ok(())
+    }
+    let mut c = cursor(mut r, id)?
+    while c.mode != 0 {
+        let path = "{under}{c.name()}"
+        if is_tree(c.mode) { leaves(mut r, c.id(), "{path}/", trees, mut out)? } else { out.push(Leaf { path: path, id: c.id(), mode: c.mode }) }
+        c.next(r.wide)
+    }
+    Ok(())
+}
+
+// What is staged: from a commit's tree to the index.
+pub fn staged(mut r: repo.Repo, root: Bytes, index: index.Index) -> Result[List[Change], Str] {
+    let mut out: List[Change] = []
+    let mut last: List[Leaf] = []
+    leaves(mut r, root, "", index.trees, mut last)?
+    let none = bytes([])
+    let files = index.files
+    let mut i = 0
+    let mut j = 0
+    while i < last.len() || j < files.len() {
+        if i < last.len() && is_tree(last[i].mode) {
+            // nothing changed in this folder
+            let under = last[i].path
+            while j < files.len() && files[j].path < under {
+                add(mut out, files[j], none, 0)
+                j = j + 1
+            }
+            while j < files.len() && files[j].path.starts_with(under) { j = j + 1 }
+            i = i + 1
+        } else if j >= files.len() || i < last.len() && last[i].path < files[j].path {
+            out.push(change(last[i].path, last[i].id, last[i].mode, none, 0))
+            i = i + 1
+        } else if i >= last.len() || files[j].path < last[i].path {
+            add(mut out, files[j], none, 0)
+            j = j + 1
+        } else {
+            let path = files[j].path
+            let mut torn = false
+            while j < files.len() && files[j].path == path {
+                torn = torn || files[j].stage > 0
+                if !torn && (files[j].id != last[i].id || files[j].mode != last[i].mode) { add(mut out, files[j], last[i].id, last[i].mode) }
+                j = j + 1
+            }
+            i = i + 1
+        }
+    }
+    Ok(out)
+}
+
+fn add(mut out: List[Change], f: index.Known, old: Bytes, old_mode: Int) {
+    if f.stage == 0 && !f.coming { out.push(change(f.path, old, old_mode, f.id, f.mode)) }
+}
+
+// ---------- the index and the disk ----------
+
+// One folder git has files in.
+struct Folder {
+    // "" or ending in a slash
+    path: Str,
+    // places in the index
+    files: List[Int],
+    folders: List[Str],
+}
+
+// What one task finds.
+struct Found {
+    changed: List[Change],
+    // by folder: what git does not know of there, before ignore rules
+    strange: List[(Str, List[Str])],
+}
+
+pub struct Disk {
+    pub changed: List[Change],
+    // files, and folders ending in a slash
+    pub untracked: List[Str],
+}
+
+pub fn disk(r: repo.Repo, known: index.Index, untracked: Bool) -> Disk {
+    // read by every task: counting who holds it would have them wait
+    let index = arena.forever(known)
+    let folders = arena.forever(folders_of(index.files))
+    // enough pieces for the slowest to matter little
+    let size = (folders.len() / 64).max(1)
+    let work = r.work
+    let wide = r.wide
+    let found = group g {
+        for piece in folders.chunks(size) {
+            g.go(|| look(work, wide, index, piece, untracked))
+        }
+    }
+    let mut changed: List[Change] = []
+    let mut strange: Map[Str, List[Str]] = map()
+    for f in found {
+        changed = changed + f.changed
+        for (under, names) in f.strange { strange[under] = names }
+    }
+    let mut fresh: List[Str] = []
+    if untracked {
+        let mut rules: Map[Str, ignore.Rules] = map()
+        rules[""] = with_own(ignore.none().with_file("", r.git.read("info/exclude") ?? ""), work, "")
+        for (under, names) in strange.entries() {
+            let own = rules_of(work, under, mut rules)
+            for name in names { judge(work, "{under}{name}", own, mut fresh) }
+        }
+    }
+    Disk { changed: changed.sort_by(|c| c.path), untracked: fresh.sort() }
+}
+
+fn with_own(rules: ignore.Rules, work: Fs, under: Str) -> ignore.Rules {
+    match work.read("{under}.gitignore") {
+        Ok(text) => rules.with_file(under, text),
+        Err(_) => rules,
+    }
+}
+
+fn rules_of(work: Fs, under: Str, mut rules: Map[Str, ignore.Rules]) -> ignore.Rules {
+    if let Some(known) = rules.get(under) { return known }
+    let up = under.slice(0, (under.slice(0, under.len() - 1).last_index_of("/") ?? -1) + 1)
+    let here = with_own(rules_of(work, up, mut rules), work, under)
+    rules[under] = here
+    here
+}
+
+// Adds what is there under a name git does not know, unless it is ignored.
+fn judge(work: Fs, path: Str, rules: ignore.Rules, mut out: List[Str]) {
+    let folder = is_folder(work, path)
+    if rules.ignores(path, folder) { return }
+    if !folder {
+        out.push(path)
+    } else if work.exists("{path}/.git") || holds(work, "{path}/", rules) {
+        out.push("{path}/")
+    }
+}
+
+// A link is a file, whatever it leads to.
+fn is_folder(work: Fs, path: Str) -> Bool { work.is_dir(path) && work.read_link(path).is_err() }
+
+// Whether a folder has a file that is not ignored.
+fn holds(work: Fs, under: Str, rules: ignore.Rules) -> Bool {
+    let names = work.list(under) ?? []
+    let rules = if names.contains(".gitignore") { with_own(rules, work, under) } else { rules }
+    for name in names {
+        let path = "{under}{name}"
+        let folder = is_folder(work, path)
+        if rules.ignores(path, folder) { continue }
+        if !folder || work.exists("{path}/.git") || holds(work, "{path}/", rules) { return true }
+    }
+    false
+}
+
+fn folders_of(files: List[index.Known]) -> List[Folder] {
+    let mut out = [Folder { path: "", files: [], folders: [] }]
+    let mut at: Map[Str, Int] = map([("", 0)])
+    let mut here = ""
+    let mut k = 0
+    for i in 0..<files.len() {
+        let path = files[i].path
+        let end = (path.last_index_of("/") ?? -1) + 1
+        if end != here.len() || !path.starts_with(here) {
+            here = path.slice(0, end)
+            k = folder(here, mut out, mut at)
+        }
+        out[k].files.push(i)
+    }
+    out
+}
+
+fn folder(path: Str, mut out: List[Folder], mut at: Map[Str, Int]) -> Int {
+    if let Some(k) = at.get(path) { return k }
+    let start = (path.slice(0, path.len() - 1).last_index_of("/") ?? -1) + 1
+    let up = folder(path.slice(0, start), mut out, mut at)
+    out[up].folders.push(path.slice(start, path.len() - 1))
+    let k = out.len()
+    out.push(Folder { path: path, files: [], folders: [] })
+    at[path] = k
+    k
+}
+
+fn look(work: Fs, wide: Int, index: index.Index, folders: List[Folder], untracked: Bool) -> Found {
+    let mut changed: List[Change] = []
+    let mut strange: List[(Str, List[Str])] = []
+    for f in folders {
+        let mut torn = ""
+        for i in f.files {
+            let k = index.files[i]
+            if k.stage > 0 {
+                if k.path != torn { changed.push(unmerged(index.files, i)) }
+                torn = k.path
+            } else if !k.away && !is_module(k.mode) {
+                if let Some(c) = touched(work, wide, k, index.written) { changed.push(c) }
+            }
+        }
+        if untracked {
+            let names = work.list(f.path) ?? []
+            let inner = f.folders.sort()
+            let skip = f.path.len()
+            let mut others: List[Str] = []
+            let mut i = 0
+            let mut j = 0
+            for name in names {
+                // both lists are in the order of the names
+                while i < f.files.len() && index.files[f.files[i]].path.slice(skip, 1 << 30) < name { i = i + 1 }
+                while j < inner.len() && inner[j] < name { j = j + 1 }
+                if i < f.files.len() && index.files[f.files[i]].path.slice(skip, 1 << 30) == name || j < inner.len() && inner[j] == name { continue }
+                if name != ".git" { others.push(name) }
+            }
+            if !others.is_empty() { strange.push((f.path, others)) }
+        }
+    }
+    Found { changed: changed, strange: strange }
+}
+
+fn unmerged(files: List[index.Known], from: Int) -> Change {
+    let f = files[from]
+    let mut sides = 0
+    let mut i = from
+    while i < files.len() && files[i].path == f.path {
+        sides = sides | 1 << (files[i].stage - 1)
+        i = i + 1
+    }
+    let how = ["", "DD", "AU", "UD", "UA", "DU", "AA", "UU"][sides]
+    Change { path: f.path, how: how, old: f.id, new: bytes([]), old_mode: f.mode, new_mode: f.mode }
+}
+
+// A known file that is not as git last saw it.
+fn touched(work: Fs, wide: Int, f: index.Known, written: Int) -> Option[Change] {
+    let none = bytes([])
+    let gone = Some(change(f.path, f.id, f.mode, none, 0))
+    if is_link(f.mode) {
+        return match work.read_link(f.path) {
+            Ok(to) if store.name_of(to.to_bytes(), wide) == f.id => None,
+            Ok(_) => Some(change(f.path, f.id, f.mode, none, f.mode)),
+            Err(_) => if work.info(f.path).map(|i| i.is_file) ?? false { Some(change(f.path, f.id, f.mode, none, 33188)) } else { gone },
+        }
+    }
+    let Ok(info) = work.info(f.path) else {
+        return if work.read_link(f.path).is_ok() { Some(change(f.path, f.id, f.mode, none, 40960)) } else { gone }
+    }
+    if !info.is_file { return gone }
+    if f.coming { return Some(change(f.path, none, 0, none, f.mode)) }
+    let when = info.modified_ms.value()
+    // one changed in the moment the index was written can look as it was
+    if when == f.modified && info.size & 0xffff_ffff == f.size && when < written { return None }
+    if work.read_link(f.path).is_ok() { return Some(change(f.path, f.id, f.mode, none, 40960)) }
+    if let Ok(text) = work.read(f.path) && store.name_of(text.to_bytes(), wide) == f.id { return None }
+    Some(change(f.path, f.id, f.mode, none, f.mode))
+}

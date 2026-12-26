@@ -1,0 +1,185 @@
+// Changes as `git diff` prints them.
+use changes
+use diff
+use hex
+use repo
+use store
+
+fn context() -> Int { 3 }
+
+// Adds a changed file to what is printed. `disk` says that its new side is
+// the file as it is there.
+pub fn write(mut out: Bytes, mut r: repo.Repo, c: changes.Change, disk: Bool) -> Result[(), Str] {
+    if c.how == "T" {
+        // another kind of file: the old one goes and the new one comes
+        let none = bytes([])
+        write(mut out, mut r, { c with how: "D", new: none, new_mode: 0 }, false)?
+        return write(mut out, mut r, { c with how: "A", old: none, old_mode: 0 }, disk)
+    }
+    if c.how.len() == 2 {
+        text(mut out, "* Unmerged path {c.path}\n")
+        return Ok(())
+    }
+    let none = bytes([])
+    let old = if c.old_mode == 0 { none } else { side(mut r, c.old, c.old_mode)? }
+    let mut new = none
+    let mut new_id = c.new
+    if c.new_mode != 0 {
+        if disk {
+            new = if changes.is_link(c.new_mode) {
+                (r.work.read_link(c.path).map_error(|e| e.message())?).to_bytes()
+            } else {
+                (r.work.read(c.path).map_error(|e| e.message())?).to_bytes()
+            }
+            new_id = store.name_of(new, r.wide)
+            if new_id == c.old && c.old_mode == c.new_mode { return Ok(()) }
+        } else {
+            new = side(mut r, c.new, c.new_mode)?
+        }
+    }
+    let (a, b) = (quoted("a/", c.path), quoted("b/", c.path))
+    text(mut out, "diff --git {a} {b}\n")
+    if c.old_mode == 0 { text(mut out, "new file mode {octal(c.new_mode)}\n") }
+    if c.new_mode == 0 { text(mut out, "deleted file mode {octal(c.old_mode)}\n") }
+    let modes = c.old_mode != 0 && c.new_mode != 0 && c.old_mode != c.new_mode
+    if modes { text(mut out, "old mode {octal(c.old_mode)}\nnew mode {octal(c.new_mode)}\n") }
+    if c.old == new_id { return Ok(()) }
+    let from = if c.old_mode == 0 { nothing(mut r) } else { r.store.brief(c.old) }
+    let to = if c.new_mode == 0 { nothing(mut r) } else { r.store.brief(new_id) }
+    text(mut out, "index {from}..{to}{if c.old_mode == c.new_mode { " {octal(c.old_mode)}" } else { "" }}\n")
+    if old == new { return Ok(()) }
+    let a = if c.old_mode == 0 { "/dev/null" } else { a }
+    let b = if c.new_mode == 0 { "/dev/null" } else { b }
+    if is_binary(old) || is_binary(new) {
+        text(mut out, "Binary files {a} and {b} differ\n")
+        return Ok(())
+    }
+    // a name with a space in it ends in a tab, for `patch` to read
+    let tab = if c.path.contains(" ") { "\t" } else { "" }
+    text(mut out, "--- {a}{if c.old_mode == 0 { "" } else { tab }}\n+++ {b}{if c.new_mode == 0 { "" } else { tab }}\n")
+    hunks(mut out, diff.compare(old, new))
+    Ok(())
+}
+
+fn text(mut out: Bytes, s: Str) { out.push_all(s.to_bytes()) }
+
+fn nothing(mut r: repo.Repo) -> Str {
+    // as many zeros as other names have digits
+    "00000000000000000000000000000000".slice(0, r.store.digits())
+}
+
+fn side(mut r: repo.Repo, id: Bytes, mode: Int) -> Result[Bytes, Str] {
+    if changes.is_module(mode) { return Ok("Subproject commit {hex.encode(id)}\n".to_bytes()) }
+    r.store.read_as(id, 3)
+}
+
+// As git has it: a zero byte near the start.
+pub fn is_binary(b: Bytes) -> Bool {
+    let n = b.len().min(8000)
+    let mut i = 0
+    while i + 8 <= n {
+        let w = b.i64_le(i)
+        if (w -% 0x0101010101010101) & ~w & (1 << 63 | 0x0080808080808080) != 0 { return true }
+        i = i + 8
+    }
+    while i < n {
+        if b[i] == 0 { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn octal(mode: Int) -> Str {
+    let mut s = ""
+    let mut n = mode
+    for _ in 0..<6 {
+        s = "{n & 7}{s}"
+        n = n >> 3
+    }
+    s
+}
+
+// A path in quotes when it has bytes in it that a line should not.
+pub fn quoted(before: Str, path: Str) -> Str {
+    let b = path.to_bytes()
+    let mut plain = true
+    for i in 0..<b.len() {
+        if b[i] < 32 || b[i] > 126 || b[i] == 34 || b[i] == 92 { plain = false }
+    }
+    if plain { return before + path }
+    let mut s = "\"{before}"
+    for i in 0..<b.len() {
+        let c = b[i]
+        s = s + if c == 34 { "\\\"" } else if c == 92 { "\\\\" } else if c == 9 { "\\t" } else if c == 10 { "\\n" } else if c == 13 { "\\r" } else if c < 32 || c > 126 { "\\{c >> 6}{c >> 3 & 7}{c & 7}" } else { path.slice(i, i + 1) }
+    }
+    s + "\""
+}
+
+fn hunks(mut out: Bytes, d: diff.Diff) {
+    let (old, new) = (d.old, d.new)
+    let mut k = 0
+    // the last line found to head a hunk, and how far up was looked
+    let mut title = bytes([])
+    let mut looked = 0
+    while k < d.runs.len() {
+        let mut last = k
+        while last + 1 < d.runs.len() && d.runs[last + 1].a - d.runs[last].a - d.runs[last].n <= context() * 2 { last = last + 1 }
+        let first = d.runs[k]
+        let end = d.runs[last]
+        let lead = context().min(first.a)
+        let trail = context().min(old.count() - end.a - end.n)
+        let (a, b) = (first.a - lead, first.b - lead)
+        let (n, m) = (end.a + end.n + trail - a, end.b + end.m + trail - b)
+        text(mut out, "@@ -{place(d.before + a, n)} +{place(d.before + b, m)} @@")
+        let stop = old.starts[a]
+        let found = heading(old.text, looked, stop)
+        if !found.is_empty() { title = found }
+        looked = stop
+        if !title.is_empty() {
+            out.push(32)
+            out.push_all(title)
+        }
+        out.push(10)
+        let mut at = a
+        for i in k..<last + 1 {
+            let r = d.runs[i]
+            lines(mut out, old, at, r.a, 32)
+            lines(mut out, old, r.a, r.a + r.n, 45)
+            lines(mut out, new, r.b, r.b + r.m, 43)
+            at = r.a + r.n
+        }
+        lines(mut out, old, at, at + trail, 32)
+        k = last + 1
+    }
+}
+
+fn place(at: Int, n: Int) -> Str {
+    if n == 1 { "{at + 1}" } else if n == 0 { "{at},0" } else { "{at + 1},{n}" }
+}
+
+fn lines(mut out: Bytes, s: diff.Side, from: Int, to: Int, sign: Int) {
+    for i in from..<to {
+        out.push(sign)
+        let end = s.starts[i + 1]
+        out.push_all(s.text.slice(s.starts[i], end))
+        if s.text[end - 1] != 10 { text(mut out, "\n\\ No newline at end of file\n") }
+    }
+}
+
+// The last line between two places that starts with a letter, `_` or `$`: most
+// often the function that a hunk is in.
+fn heading(b: Bytes, from: Int, to: Int) -> Bytes {
+    let mut end = to
+    while end > from {
+        let mut start = end - 1
+        while start > from && b[start - 1] != 10 { start = start - 1 }
+        let c = b[start]
+        if c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 || c == 36 {
+            let mut stop = end.min(start + 80)
+            while stop > start && (b[stop - 1] == 32 || b[stop - 1] >= 9 && b[stop - 1] <= 13) { stop = stop - 1 }
+            return b.slice(start, stop)
+        }
+        end = start
+    }
+    bytes([])
+}
