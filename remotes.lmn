@@ -26,6 +26,8 @@ pub struct Theirs {
     pub id: Bytes,
     // what a tag leads to, none for others
     pub peeled: Bytes,
+    // the ref that this one stands for, "" for none
+    pub same: Str,
 }
 
 pub struct Remote {
@@ -200,7 +202,7 @@ pub fn fetch(d: stage.Desk, exec: Exec, wish: Fetch) -> Result[(Str, Bool), Str]
             return Ok(out)
         }
         let exact = if s.from.len() == wide * 2 { store.unhex(s.from.to_bytes(), 0, wide) } else { bytes([]) }
-        let mut t = Theirs { name: s.from, id: exact, peeled: exact }
+        let mut t = Theirs { name: s.from, id: exact, peeled: exact, same: "" }
         if exact.is_empty() {
             let Some(one) = find(if s.from == "" { "HEAD" } else { s.from }) else { return Err("the remote has no {s.from}") }
             t = one
@@ -295,7 +297,29 @@ pub fn fetch(d: stage.Desk, exec: Exec, wish: Fetch) -> Result[(Str, Bool), Str]
         }
     }
     let good = move_all(d, mut r, moves, if prune { r.refs() } else { mine }, wish.said, mut told)?
+    if asked.is_empty() && from.name != "" && own.any(|s| s.to != "") {
+        // that it cannot be known is no harm
+        let _ = follow_head(d, r, from.name, there.refs)
+    }
     Ok((spoken(mut r, told, "From {shown(far.shown)}"), good))
+}
+
+// Keeps what branch the remote is on, as git does since 2.48: `origin` stands
+// for it then.
+fn follow_head(d: stage.Desk, r: repo.Repo, name: Str, theirs: List[Theirs]) -> Result[(), Str] {
+    let own = config.get(d.settings, "remote", name, "followremotehead")
+    let how = if own != "" { own } else { config.get(d.settings, "fetch", "", "followremotehead") }
+    if how == "never" || r.at.root == "" { return Ok(()) }
+    let Some(head) = theirs.find(|t| t.name == "HEAD") else { return Ok(()) }
+    // one that does not say has it be the only branch that is there too
+    let some = theirs.filter(|t| t.name.starts_with("refs/heads/") && (if head.same == "" { t.id == head.id } else { t.name == head.same }))
+    if some.len() != 1 { return Ok(()) }
+    let to = "refs/remotes/{name}/{short(some[0].name)}"
+    let full = "refs/remotes/{name}/HEAD"
+    let Some(id) = r.ref(to) else { return Ok(()) }
+    let was = r.at.shared.read(full) ?? ""
+    if was.trim() == "ref: {to}" || was != "" && how != "always" { return Ok(()) }
+    write.point_ref(d.w, full, to, r.ref(full), id, who(d), "fetch")
 }
 
 // What is said of one ref.
@@ -456,6 +480,7 @@ pub fn ask_refs(line: wire.Line, mut far: wire.Far, service: Str, starts: List[S
     if wide == 32 { wire.say(mut q, "object-format=sha256") }
     wire.apart(mut q)
     wire.say(mut q, "peel\n")
+    wire.say(mut q, "symrefs\n")
     // git asks for all when they are many
     if starts.len() < 500 {
         for s in starts { wire.say(mut q, "ref-prefix {s}\n") }
@@ -515,10 +540,15 @@ fn refs_in(b: Bytes, wide: Int) -> Result[Answer, Str] {
                 }
                 let parts = words.split(" ")
                 let mut peeled = bytes([])
+                let mut same = ""
                 for p in parts.skip(1) {
+                    if p.starts_with("symref-target:") { same = p.slice(14, p.len()) }
                     if p.starts_with("peeled:") { peeled = store.unhex(p.to_bytes(), 7, wide) }
                 }
-                out.push(Theirs { name: parts[0], id: id, peeled: peeled })
+                for p in can.split(" ") {
+                    if p.starts_with("symref={parts[0]}:") { same = p.slice(8 + parts[0].len(), p.len()) }
+                }
+                out.push(Theirs { name: parts[0], id: id, peeled: peeled, same: same })
             },
         }
     }

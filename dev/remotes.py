@@ -151,6 +151,12 @@ if rng.random() < 0.3:
     both("config", "fetch.unpackLimit", rng.choice(["1", "10"]))
 if rng.random() < 0.3:
     both("config", "protocol.version", "0")
+if tuple(map(int, re.findall(r"\d+", git(top, "version"))[:2])) < (2, 50):
+    # git has kept what branch a remote is on in this way since then
+    for name in ("origin", "other"):
+        both("config", f"remote.{name}.followRemoteHEAD", "never")
+elif rng.random() < 0.3:
+    both("config", "remote.other.followRemoteHEAD", rng.choice(["never", "always"]))
 
 counts = {}
 for n in range(rounds):
