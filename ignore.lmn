@@ -58,6 +58,9 @@ pub fn ignores(self: Rules, path: Str, folder: Bool) -> Bool {
     false
 }
 
+// Whether a path is one of those that signs stand for.
+pub fn matches(sign: Str, path: Str) -> Bool { fits(sign.to_bytes(), 0, path.to_bytes(), 0) }
+
 // `*` and `?` stay within a name, `**` does not.
 fn fits(sign: Bytes, at: Int, s: Bytes, from: Int) -> Bool {
     let mut i = at

@@ -1,9 +1,9 @@
 # limen-git
 
-Git's `log`, `status` and `diff`, written in
+Git's `log`, `status`, `diff`, `add`, `commit` and `worktree`, written in
 [Limen](https://github.com/AlfonsoCampodonico/limen-lang) to see how fast that
-can be. It reads `.git` itself: packs, deltas, the index and zlib's
-compression are all undone in Limen, with no C library, and it never starts
+can be. It reads and writes `.git` itself: packs, deltas, the index and zlib's
+compression are all done in Limen, with no C library, and it never starts
 `git`.
 
 It is as fast as git on many of these and up to three times faster where work
@@ -20,47 +20,59 @@ limen-lang's own repository: 9,447 files, 989 commits
 
 | | limen-git | on one thread | git | git / limen-git | processor time |
 |---|---|---|---|---|---|
-| `log` | 15.1 | 15.0 | 12.5 | 0.8x | 18 / 12 |
-| `log --oneline` | 14.5 | 13.8 | 11.2 | 0.8x | 16 / 11 |
-| `log -n 10` | 2.5 | - | 1.8 | 0.7x | 3 / 1 |
-| `log -p -n 500` | 710.5 | 1778.8 | 1833.8 | **2.6x** | 2356 / 1819 |
-| `diff HEAD~500 HEAD` | 295.1 | 544.8 | 474.4 | **1.6x** | 705 / 468 |
-| `status`, nothing changed | 21.1 | 45.3 | 26.2 | 1.2x | 61 / 36 |
-| `status`, 200 files changed | 22.2 | 47.3 | 27.3 | 1.2x | 65 / 38 |
-| `diff`, 200 files changed | 19.0 | 35.1 | 18.5 | 1.0x | 47 / 28 |
+| `log` | 19.4 | 18.7 | 13.9 | 0.7x | 21 / 13 |
+| `log --oneline` | 19.2 | 17.4 | 12.8 | 0.7x | 21 / 12 |
+| `log -n 10` | 3.3 | - | 1.9 | 0.6x | 3 / 2 |
+| `log -p -n 500` | 794.0 | 2023.3 | 2040.6 | **2.6x** | 2810 / 1967 |
+| `diff HEAD~500 HEAD` | 356.5 | 614.2 | 508.4 | **1.4x** | 846 / 490 |
+| `status`, nothing changed | 23.8 | 40.6 | 27.8 | 1.2x | 55 / 37 |
+| `status`, 200 files changed | 25.4 | 43.9 | 30.6 | 1.2x | 60 / 41 |
+| `diff`, 200 files changed | 19.0 | 34.1 | 19.6 | 1.0x | 51 / 29 |
 
 A made-up large one (`dev/big_repo.py`): 50,000 files, 40,000 commits
 
 | | limen-git | on one thread | git | git / limen-git | processor time |
 |---|---|---|---|---|---|
-| `log` | 177.8 | 336.6 | 267.2 | **1.5x** | 404 / 266 |
-| `log --oneline` | 157.8 | 325.5 | 234.7 | **1.5x** | 362 / 234 |
-| `log -n 10` | 2.6 | - | 1.8 | 0.7x | 3 / 1 |
-| `log -p -n 500` | 74.3 | 137.4 | 69.7 | 0.9x | 195 / 69 |
-| `diff HEAD~500 HEAD` | 58.7 | 90.0 | 57.5 | 1.0x | 116 / 57 |
-| `status`, nothing changed | 61.7 | 140.7 | 53.2 | 0.9x | 192 / 87 |
-| `status`, 200 files changed | 62.5 | 145.1 | 55.9 | 0.9x | 195 / 90 |
-| `diff`, 200 files changed | 56.6 | 126.1 | 34.9 | 0.6x | 169 / 68 |
+| `log` | 242.9 | 422.1 | 295.7 | 1.2x | 500 / 289 |
+| `log --oneline` | 230.4 | 378.8 | 267.6 | 1.2x | 469 / 256 |
+| `log -n 10` | 3.5 | - | 2.0 | 0.6x | 4 / 2 |
+| `log -p -n 500` | 90.8 | 191.2 | 76.6 | 0.8x | 243 / 75 |
+| `diff HEAD~500 HEAD` | 80.4 | 106.7 | 64.5 | 0.8x | 133 / 61 |
+| `status`, nothing changed | 38.7 | 95.9 | 60.7 | **1.6x** | 110 / 94 |
+| `status`, 200 files changed | 42.9 | 94.2 | 64.8 | **1.5x** | 124 / 103 |
+| `diff`, 200 files changed | 37.9 | 86.3 | 39.6 | 1.0x | 111 / 75 |
 
 What to make of it:
 
 - git's `log` and `diff` of commits use one core, and these use all of them.
   That is where the wins come from: on one thread `log` is a little slower than
   git, though patches of limen-lang's history are still a little faster.
-- `status` and `diff` of the files on the disk look at every file. git asks
-  the system once for each. In Limen 0.9.22 `Fs.info` opens the folder the
-  file is in, looks at the file twice and closes the folder again, so that no
-  link leads out: four calls or more. What takes one call is on its way
-  ([limen-lang #440](https://github.com/AlfonsoCampodonico/limen-lang/pull/440)).
+- `status` and `diff` of the files on the disk look at every file. git asks the
+  system once for each, and so does this, a whole folder at a time and with
+  several folders at once.
 - Files that moved are found by comparing each that went with each that came,
   which several cores share well: 900 files moved and edited in one commit
   take 410 ms here and 1,205 in git.
 - Times on such a machine move by a tenth or more from run to run, and
   `status` by more than that.
 
-To time it yourself: `python3 dev/bench.py build/limen-git REPO`.
+Writing, in the same two repositories:
+
+| | limen-git | git | limen-git | git |
+|---|---|---|---|---|
+| | 9,447 files | | 50,000 files | |
+| `add` of one file | 18 | 11 | 54 | 32 |
+| `add -A`, 1,000 files changed | 150 | 145 | 231 | 175 |
+| `commit` of 1,000 files | 74 | 88 | 134 | 186 |
+| `worktree add` | 253 | 294 | 1,572 | 1,265 |
+| `worktree remove` | 315 | 325 | 559 | 672 |
+
+To time it yourself: `python3 dev/bench.py build/limen-git REPO` and
+`python3 dev/bench_writes.py build/limen-git REPO`.
 
 ## Use it
+
+Building it takes Limen 0.9.23 or later.
 
 ```sh
 sh dev/build.sh            # makes build/limen-git
@@ -71,6 +83,12 @@ limen-git diff                       # files against the index
 limen-git diff --cached [COMMIT]     # the index against a commit
 limen-git diff COMMIT COMMIT
 limen-git worktree list [--porcelain]
+
+limen-git add PATH... | -A | -u
+limen-git restore --staged PATH...
+limen-git commit -m MESSAGE [-a] [--amend] [--allow-empty] [--no-verify] [--no-gpg-sign]
+limen-git worktree add [-b BRANCH | --detach] [--no-verify] PATH [COMMIT]
+limen-git worktree remove [--force] PATH
 ```
 
 Files that moved are shown as such, as git does; `--no-renames` leaves that
@@ -79,20 +97,43 @@ out in any of them.
 Start it anywhere in a repository: in a subfolder, a linked worktree, a
 submodule or a bare repository too.
 
-It can write nothing and reach no network, and the system's sandbox holds it to
-that. It is built with two grants, both to read: the folder it is started in
-(`fs=.:ro`) and the rest of the disk (`folder=disk=/:ro`). The second is there
-because a linked worktree keeps its branch, index and commits in the main
-repository's folder, outside its own, and only a file inside says where. It is
-used to find the repository above a subfolder and to read what such a file
-points to. To hold a run to the folder it is started in, take the second away:
+It can write files as git can, and it can neither reach the network nor start a
+program; the system's sandbox holds it to that. `log`, `status`, `diff` and
+`worktree list` give up the right to write before they begin. The others write
+only to the git data of the repository they are for, and to the worktree they
+make or remove. It may use the whole disk because a linked worktree keeps its
+branch, index and commits in the main repository's folder, and a new one is
+made beside it. The grants are in `dev/build.sh`. To hold a run to the folder it
+is started in, take the rest away:
 
 ```sh
 LIMEN_GRANTS=fs limen-git status
 ```
 
-Everything works as before then, except what lies outside that folder: in a
-linked worktree it says where the git data is and stops.
+What lies outside that folder is then refused: in a linked worktree it says
+where the git data is and stops.
+
+## Beside git
+
+Git and this can work in one repository at a time. Each file is written beside
+its place and moved there, the index and the branches are locked as git locks
+them, and a branch is moved only when it is still where it was. The lock is a
+folder where git makes a file, and either stops the other.
+
+Some of what git does at a commit is not done here. Rather than leave it out
+unsaid, it refuses and says so:
+
+- Hooks, unless `--no-verify`, and signing, unless `--no-gpg-sign`.
+- A merge, cherry-pick or revert that is not finished: git has to commit it.
+  Its conflicts can be staged.
+- Files that git would change on the way in or out: filters such as Git LFS,
+  `ident`, other encodings, and Windows line ends where the settings have git
+  change them.
+- Split and sparse indexes, sparse worktrees, and branches in a reftable.
+
+Who makes a commit is read as git reads it: the `GIT_AUTHOR_*` and
+`GIT_COMMITTER_*` variables, the repository's settings and your own, with
+`include` and `includeIf`.
 
 ## The same as git
 
@@ -111,16 +152,23 @@ does it. `dev/moved_repo.py` makes repositories where that is often a close
 call. git counts a last line with no line break at its end since version 2.44,
 and so does this, so an older git gives a few files another percentage.
 
+What is written is held against git too. `dev/writes.py` makes two equal
+repositories, changes files in both at random, and stages, unstages, commits
+and amends with git in one and limen-git in the other. After each command the
+index, the status, the commits with their names and the history of the branches
+have to be the same, and `git fsck --strict` has to find nothing.
+`dev/worktree_writes.py` does so with worktrees, and `dev/choices_repo.sh` with
+a person's settings, hooks and attributes.
+
 What it does not do:
 
-- See a change to a file's mode alone on the disk, since Limen does not tell
-  whether a file can be run.
-- Read your global gitignore and config, `.gitattributes`, mailmaps or filters
-  such as Git LFS and `core.autocrlf`.
+- Read mailmaps, or go by `.gitattributes` and `core.autocrlf` in `status` and
+  `diff`.
 - Show both sides of a conflict in `diff`.
 - Open reftables, split or sparse indexes, or repositories
   that borrow objects from others. It says so and stops.
-- Write anything, so it lists worktrees but does not make or remove them.
+- Have a new branch follow a remote one, or find a branch on a remote by its
+  name alone.
 
 ## The code
 
@@ -132,6 +180,9 @@ What it does not do:
 | `repo.lmn` | refs, commits and the walk through them |
 | `index.lmn`, `changes.lmn`, `ignore.lmn` | which files differ |
 | `renames.lmn` | which of them moved |
+| `write.lmn` | objects, the index, trees, commits, branches and worktrees written; it uses only Limen's library, for other programs to copy |
+| `stage.lmn`, `worktrees.lmn` | the commands that write |
+| `settings.lmn`, `attributes.lmn` | who you are, and what git would do to a file |
 | `diff.lmn`, `patch.lmn`, `log.lmn` | lines compared, and what is printed |
 
 `ignore.lmn` and the search in `diff.lmn` come from

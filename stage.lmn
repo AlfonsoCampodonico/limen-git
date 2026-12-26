@@ -1,0 +1,375 @@
+// `add`, `restore --staged` and `commit`: what they mean in one repository.
+// `write.lmn` does the writing.
+use attributes
+use changes
+use config
+use hex
+use index
+use patch
+use path
+use places
+use repo
+use settings
+use store
+use write
+
+// What the writing commands work with.
+pub struct Desk {
+    pub r: repo.Repo,
+    pub w: write.Where,
+    pub settings: List[config.Entry],
+    pub env: Env,
+    pub clock: Clock,
+    // when it began, in milliseconds
+    now: Int,
+}
+
+// `reach` may write; only the folders of the repository's git data are taken
+// from it.
+pub fn desk(r: repo.Repo, reach: places.Reach, env: Env, clock: Clock) -> Result[Desk, Str] {
+    let mut store = r.store.fork()
+    store.warm()
+    let has = |id: Bytes| {
+        let mut s = store.fork()
+        let (pack, _) = s.find(id)
+        pack >= 0
+    }
+    let all = settings.read(r, env)?
+    let keep = config.get(all, "core", "", "logallrefupdates")
+    let w = write.Where {
+        git: reach.folder(r.at.git_path),
+        shared: reach.folder(r.at.shared_path),
+        wide: r.wide,
+        has: has,
+        tag: "{clock.now_ns().value() % 1000000000}",
+        log: if keep == "" { r.at.root != "" } else { config.yes(keep) || keep.to_lower() == "always" },
+    }
+    Ok(Desk { r: r, w: w, settings: all, env: env, clock: clock, now: clock.now_ms().value() })
+}
+
+// A path given on the command line, as the repository has it: "" is all of
+// it, and one ending in "/" only what is in a folder.
+fn inside(self: Desk, given: Str, on_disk: Bool = false) -> Result[Str, Str] {
+    let root = self.r.at.root
+    if root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
+    let at = places.join(self.r.reach.path, given)
+    if at == root { return Ok("") }
+    let own = if root == "/" { "/" } else { "{root}/" }
+    if !at.starts_with(own) { return Err("{given} is outside the repository in {root}") }
+    let rel = at.slice(own.len(), at.len())
+    if on_disk && let Some(link) = link_above(self.r.work, rel) { return Err("{given} is beyond the link {link}") }
+    if write.is_path(rel) {
+        Ok(if ["", ".", ".."].contains(given.split("/").last() ?? "") { "{rel}/" } else { rel })
+    } else { Err("{given} is git's own") }
+}
+
+fn covers(target: Str, path: Str) -> Bool {
+    target == "" || path == target || path.starts_with(if target.ends_with("/") { target } else { "{target}/" })
+}
+
+// The first link on the way to a file.
+fn link_above(work: Fs, path: Str) -> Option[Str] {
+    for (k, c) in path.to_bytes().to_list().with_index() {
+        if c == 47 && work.read_link(path.slice(0, k)).is_ok() { return Some(path.slice(0, k)) }
+    }
+    None
+}
+
+// A folder without the slash after it.
+fn bare(target: Str) -> Str {
+    if target.ends_with("/") { target.slice(0, target.len() - 1) } else { target }
+}
+
+// ---------- add ----------
+
+// Stages the files as they are now: those given, or with `all` every one.
+// With `known_only` those that git does not know yet are left out.
+pub fn add(self: Desk, given: List[Str], known_only: Bool) -> Result[(), Str] {
+    let g = self.gather(given, known_only)?
+    self.save(g.puts, g.drops)?
+    // the others are staged all the same, as git does it
+    if g.ignored.is_empty() { Ok(()) } else { Err("left out, as the rules in .gitignore say to ignore it: {g.ignored.join(", ")}") }
+}
+
+fn save(self: Desk, puts: List[write.Put], drops: List[Str]) -> Result[(), Str] {
+    if puts.is_empty() && drops.is_empty() { return Ok(()) }
+    let mut s = write.open(self.w)?
+    if let Err(e) = s.change(puts, drops) {
+        s.abandon()
+        return Err(e)
+    }
+    s.save()
+}
+
+// What is to be staged.
+struct Gathered {
+    puts: List[write.Put],
+    drops: List[Str],
+    // of what was asked for, what is to be left alone
+    ignored: List[Str],
+}
+
+fn gather(self: Desk, given: List[Str], known_only: Bool) -> Result[Gathered, Str] {
+    let r = self.r
+    let known = index.read(r.git, r.wide)?
+    // for files that are there and named, the others need no look
+    if !known_only && let Some(g) = self.named(given, known)? { return Ok(g) }
+    let disk = changes.disk(r, known, !known_only)?
+    let mut take: Map[Str, changes.Change] = map()
+    let mut new: Map[Str, Bool] = map()
+    let mut drops: List[Str] = []
+    let mut ignored: List[Str] = []
+    for text in given {
+        let target = self.inside(text, on_disk: true)?
+        let mut met = target == ""
+        for c in disk.changed {
+            // a folder where there was a file: git tells only that the file is gone
+            let below = target.starts_with("{c.path}/")
+            if !covers(target, c.path) && !below { continue }
+            let folder = r.work.is_dir(c.path) && r.work.read_link(c.path).is_err() && link_above(r.work, c.path).is_none()
+            if (c.how == "D" || c.how.len() == 2) && !known_only && folder {
+                for path in changes.fresh(r, if below { bare(target) } else { c.path })? ?? [] {
+                    new[path] = true
+                    met = true
+                }
+            }
+            if below { continue }
+            met = true
+            // a submodule's own changes are for a commit in it
+            if changes.is_module(c.new_mode) && c.new == c.old && c.old_mode == c.new_mode { continue }
+            take[c.path] = c
+        }
+        for u in disk.untracked {
+            let folder = u.ends_with("/")
+            let inner = folder && target.starts_with(u) && target != u
+            if !inner && !covers(target, u) { continue }
+            for path in changes.fresh(r, if inner { bare(target) } else if folder { u.slice(0, u.len() - 1) } else { u })? ?? [] {
+                new[path] = true
+                met = true
+            }
+        }
+        if met || known.files().any(|f| covers(target, f.path)) { continue }
+        let target = bare(target)
+        if !r.work.exists(target) && r.work.read_link(target).is_err() { return Err("`{text}` matches no files") }
+        // it is there and nobody spoke of it: ignored, or a folder without files
+        if (changes.fresh(r, target)?).is_none() { ignored.push(text) }
+    }
+    let mut todo: List[(Str, Option[changes.Change])] = []
+    for c in take.values() {
+        // one that is gone, or whose folder is
+        let there = (r.work.read_link(c.path).is_ok() || r.work.exists(c.path) && !r.work.is_dir(c.path)) && link_above(r.work, c.path).is_none()
+        if c.how == "D" || c.how.len() == 2 && !there { drops.push(c.path) } else { todo.push((c.path, Some(c))) }
+    }
+    for path in new.keys() { todo.push((path, None)) }
+    Ok(Gathered { puts: self.keep_all(todo)?, drops: drops, ignored: ignored })
+}
+
+// The same when each of what is given is a file or a link on the disk, `None`
+// when one is not.
+fn named(self: Desk, given: List[Str], known: index.Index) -> Result[Option[Gathered], Str] {
+    let r = self.r
+    let mut paths: Map[Str, Bool] = map()
+    for text in given {
+        let path = self.inside(text, on_disk: true)?
+        if path == "" || path.ends_with("/") || r.work.read_link(path).is_err() && !(r.work.info(path).map(|i| i.is_file) ?? false) { return Ok(None) }
+        paths[path] = true
+    }
+    let mut todo: List[(Str, Option[changes.Change])] = []
+    for path in paths.keys() {
+        if let Some(f) = known.find(path) {
+            paths.remove(path)
+            todo.push((f.path, Some(changes.Change { path: f.path, how: "M", old: f.id, new: bytes([]), old_mode: f.mode, new_mode: write.file_mode(false), from: "", score: 0, dirty: false })))
+        }
+    }
+    let mut ignored: List[Str] = []
+    for path in paths.keys() {
+        match changes.fresh(r, path)? {
+            Some(_) => todo.push((path, None)),
+            None => ignored.push(path),
+        }
+    }
+    Ok(Some(Gathered { puts: self.keep_all(todo)?, drops: [], ignored: ignored }))
+}
+
+fn keep_all(self: Desk, todo: List[(Str, Option[changes.Change])]) -> Result[List[write.Put], Str] {
+    let r = self.r
+    let rules = attributes.open(r, self.settings, settings.attributes(r, self.env, self.settings))
+    let found = group g {
+        for (k, piece) in todo.chunks((todo.len() / 32).max(8)).with_index() {
+            let w = { self.w with tag: "{self.w.tag}-{k}" }
+            let now = self.now
+            g.go(|| keep(r, w, rules, piece, now))
+        }
+    }
+    let mut puts: List[write.Put] = []
+    for part in found { puts = puts + part? }
+    Ok(puts)
+}
+
+// Keeps what is in some files.
+fn keep(r: repo.Repo, w: write.Where, rules: attributes.Attributes, todo: List[(Str, Option[changes.Change])], now: Int) -> Result[List[write.Put], Str] {
+    let mut rules = rules
+    let mut out: List[write.Put] = []
+    for (at, before) in todo {
+        if let Some(c) = before && changes.is_module(c.new_mode) && !c.new.is_empty() {
+            out.push(write.Put { path: at, mode: write.module_mode(), id: c.new, seen: write.unseen() })
+            continue
+        }
+        let cut = (at.last_index_of("/") ?? -1) + 1
+        let items = path.items(r.work, at.slice(0, cut), only: Some([at.slice(cut, at.len())])).map_error(|e| "{at}: {e.message()}")?
+        let Some(item) = items.first() else { return Err("{at} went away meanwhile") }
+        if item.is_dir { return Err("{at} is a folder with a repository of its own, or was a file a moment ago") }
+        let mut mode = write.link_mode()
+        let mut data = bytes([])
+        if item.is_link {
+            data = (r.work.read_link(at).map_error(|e| "{at}: {e.message()}")?).to_bytes()
+        } else {
+            data = (r.work.read(at).map_error(|e| "{at}: {e.message()}")?).to_bytes()
+            let why = rules.against(at, data)
+            if why != "" { return Err("{at} {why}, which is not done here: use git for it") }
+            mode = write.file_mode(item.is_executable)
+            if !r.modes {
+                mode = if let Some(c) = before && c.old_mode >> 12 == 8 { c.old_mode } else { write.file_mode(false) }
+            }
+        }
+        let when = item.modified_ms.value()
+        let seen = write.Seen { size: item.size, modified_ms: when, fresh: when + 20 >= now }
+        out.push(write.Put { path: at, mode: mode, id: write.object(w, "blob", data)?, seen: seen })
+    }
+    Ok(out)
+}
+
+// ---------- restore --staged ----------
+
+// Has the index as the last commit is, for the paths given.
+pub fn unstage(self: Desk, given: List[Str]) -> Result[(), Str] {
+    let mut r = self.r
+    let known = index.read(r.git, r.wide)?
+    let root = match r.head() {
+        Some(h) => (r.commit(h)?).tree,
+        None => bytes([]),
+    }
+    let staged = changes.staged(mut r, root, known)?
+    let files = known.files()
+    let mut puts: Map[Str, write.Put] = map()
+    let mut drops: List[Str] = []
+    for text in given {
+        let target = self.inside(text)?
+        let mut met = target == ""
+        for c in staged {
+            if !covers(target, c.path) { continue }
+            met = true
+            if c.old_mode == 0 { drops.push(c.path) } else { puts[c.path] = write.Put { path: c.path, mode: c.old_mode, id: c.old, seen: write.unseen() } }
+        }
+        for f in files {
+            if !covers(target, f.path) { continue }
+            met = true
+            if f.stage == 0 && !f.coming { continue }
+            match changes.file_in(mut r, root, f.path)? {
+                Some((mode, id)) => { puts[f.path] = write.Put { path: f.path, mode: mode, id: id, seen: write.unseen() } },
+                None => drops.push(f.path),
+            }
+        }
+        if !met { return Err("`{text}` matches no files that git knows") }
+    }
+    self.save(puts.values(), drops)
+}
+
+// ---------- commit ----------
+
+pub struct Wish {
+    // "" to keep the one of the commit that is replaced
+    pub message: Str,
+    pub all: Bool,
+    pub amend: Bool,
+    pub empty: Bool,
+    pub no_hooks: Bool,
+    pub no_sign: Bool,
+}
+
+// Makes a commit of what is staged, and gives the line git prints of it.
+pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
+    let mut r = self.r
+    if r.at.root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
+    for s in write.stops(self.w, config.get(self.settings, "core", "", "hookspath"), config.yes(config.get(self.settings, "commit", "", "gpgsign"))) {
+        if s.kind == "hook" && !wish.no_hooks && s.what != "reference-transaction" { return Err("git would run the hook {s.what} now, and this does not: use git, or --no-verify to go without it") }
+        if s.kind == "sign" && !wish.no_sign { return Err("git would sign this commit, and this does not: use git, or --no-gpg-sign to go without") }
+        if s.kind == "unfinished" { return Err("a {s.what} is not finished, which is for git to do") }
+    }
+    let tidies = config.get(self.settings, "commit", "", "cleanup")
+    if tidies != "" && tidies != "default" && tidies != "whitespace" { return Err("commit.cleanup is `{tidies}`, which is not done here") }
+    let coding = config.get(self.settings, "i18n", "", "commitencoding").to_lower()
+    if coding != "" && coding != "utf-8" && coding != "utf8" { return Err("i18n.commitEncoding is `{coding}`, and only UTF-8 is written here") }
+    let committer = settings.person(self.settings, self.env, self.clock, "committer")?
+    let mut author = committer
+    let was = write.head(self.w)?
+    let mut parents: List[Bytes] = []
+    let mut message = wish.message
+    let mut last = bytes([])
+    if let Some(h) = was.id {
+        let c = r.commit(h)?
+        last = c.tree
+        parents = [h]
+        if wish.amend {
+            parents = c.parents
+            // it is held against the commit before it
+            last = if let Some(p) = parents.first() { (r.commit(p)?).tree } else { bytes([]) }
+            let (who, text) = parts_of(c)?
+            author = who
+            if message == "" { message = text }
+        }
+    } else if wish.amend {
+        return Err("there is no commit to amend yet")
+    }
+    if !wish.amend { author = settings.person(self.settings, self.env, self.clock, "author")? }
+    let message = write.tidy(message)
+    if message == "" { return Err("a commit needs a message: give one with -m") }
+
+    let g = if wish.all { self.gather([r.at.root], true)? } else { Gathered { puts: [], drops: [], ignored: [] } }
+    let mut s = write.open(self.w)?
+    let made = self.make(mut s, g.puts, g.drops, wish, last, parents, author, committer, message, was)
+    let Ok(id) = made else {
+        s.abandon()
+        return made.map(|_| "")
+    }
+    s.save().map_error(|e| "the commit {hex.encode(id)} was made, but the index was not written: {e}")?
+    for left in ["SQUASH_MSG", "MERGE_MSG"] {
+        if self.w.git.exists(left) {
+            let _ = self.w.git.remove(left)
+        }
+    }
+    let mut store = store.open(self.r.at.shared, self.r.wide)
+    let place = if was.branch == "" { "detached HEAD" } else { was.branch.slice(11, was.branch.len()) }
+    Ok("[{place}{if parents.is_empty() { " (root-commit)" } else { "" }} {store.brief(id)}] {message.lines().get(0) ?? ""}")
+}
+
+fn make(self: Desk, mut s: write.Stage, puts: List[write.Put], drops: List[Str], wish: Wish, last: Bytes, parents: List[Bytes], author: write.Person, committer: write.Person, message: Str, was: write.Head) -> Result[Bytes, Str] {
+    s.change(puts, drops)?
+    let tree = s.tree()?
+    let nothing = if last.is_empty() { s.is_empty() } else { tree == last && parents.len() < 2 }
+    if nothing && !wish.empty {
+        return Err(if wish.amend { "nothing would be left in this commit; use --allow-empty to have it so" } else { "nothing is staged to commit" })
+    }
+    write.commit(self.w, tree, parents, author, committer, message, was)
+}
+
+// Who wrote a commit, and its message.
+fn parts_of(c: repo.Commit) -> Result[(write.Person, Str), Str] {
+    let mut author: Option[write.Person] = None
+    let mut at = 0
+    while at < c.text.len() {
+        let end = repo.line_end(c.text, at)
+        let line = c.text.slice(at, end).to_str()
+        at = end + 1
+        if line == "" { break }
+        if line.starts_with("encoding ") || line.starts_with("mergetag ") { return Err("the last commit has `{line.slice(0, 8)}` in it, which is for git to amend") }
+        if line.starts_with("author ") {
+            let open = line.last_index_of(" <") ?? 6
+            let close = line.last_index_of(">") ?? (line.len() - 1)
+            let (when, zone) = settings.date(line.slice(close + 1, line.len()))?
+            author = Some(write.Person { name: line.slice(7, open.max(7)), mail: line.slice((open + 2).min(close), close), at: when, zone: zone })
+        }
+    }
+    let Some(who) = author else { return Err("the last commit does not say who made it") }
+    Ok((who, c.text.slice(at.min(c.text.len()), c.text.len()).to_str()))
+}

@@ -10,6 +10,8 @@ pub struct Reach {
     // where that folder is, "" when it cannot be told
     pub path: Str,
     disk: Fs,
+    // what a person ignores in every repository, as in a `.gitignore`
+    pub ignores: Str,
 }
 
 pub struct Places {
@@ -24,7 +26,9 @@ pub struct Places {
     pub config: List[config.Entry],
 }
 
-pub fn reach(here: Fs, disk: Fs) -> Reach { Reach { here: here, path: here.full_path("") ?? "", disk: disk } }
+pub fn reach(here: Fs, disk: Fs) -> Reach { Reach { here: here, path: here.full_path("") ?? "", disk: disk, ignores: "" } }
+
+pub fn ignoring(self: Reach, text: Str) -> Reach { { self with ignores: text } }
 
 // A folder by its whole path. What is not allowed is refused when it is read.
 pub fn folder(self: Reach, path: Str) -> Fs {

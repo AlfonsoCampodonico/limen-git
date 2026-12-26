@@ -1,0 +1,139 @@
+// A person's own settings together with the repository's, and who they are.
+use config
+use ignore
+use places
+use repo
+use time
+use write
+
+// The names of what is read from the environment, for the build to grant.
+//   HOME XDG_CONFIG_HOME GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM EMAIL
+//   GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE
+//   GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_DATE
+
+pub fn read(r: repo.Repo, env: Env) -> Result[List[config.Entry], Str] {
+    let home = env.get("HOME") ?? ""
+    let mut files: List[Str] = []
+    if env.get("GIT_CONFIG_NOSYSTEM").is_none() { files.push("/etc/gitconfig") }
+    match env.get("GIT_CONFIG_GLOBAL") {
+        Some(own) => files.push(own),
+        None => {
+            let folder = own_folder(env)
+            if folder != "" { files.push("{folder}/config") }
+            if home != "" { files.push("{home}/.gitconfig") }
+        },
+    }
+    let mut out: List[config.Entry] = []
+    for f in files {
+        if f.starts_with("/") { load(r, home, f, 0, mut out)? }
+    }
+    load(r, home, "{r.at.shared_path}/config", 0, mut out)?
+    if config.yes(config.get(r.at.config, "extensions", "", "worktreeconfig")) { load(r, home, "{r.at.git_path}/config.worktree", 0, mut out)? }
+    Ok(out)
+}
+
+// Where a person's own files for git are, "" when it cannot be told.
+fn own_folder(env: Env) -> Str {
+    let xdg = env.get("XDG_CONFIG_HOME") ?? ""
+    let home = env.get("HOME") ?? ""
+    if xdg != "" { "{xdg}/git" } else if home != "" { "{home}/.config/git" } else { "" }
+}
+
+// The attributes a person has for all repositories.
+pub fn attributes(r: repo.Repo, env: Env, all: List[config.Entry]) -> Str { own(r, env, config.get(all, "core", "", "attributesfile"), "attributes") }
+
+// What a person ignores in all repositories.
+pub fn ignores(r: repo.Repo, env: Env, all: List[config.Entry]) -> Str { own(r, env, config.get(all, "core", "", "excludesfile"), "ignore") }
+
+// The file that a setting names, or the one git looks for without it.
+fn own(r: repo.Repo, env: Env, said: Str, usual: Str) -> Str {
+    let path = if said != "" {
+        places.join(if r.at.root == "" { r.at.git_path } else { r.at.root }, at_home(said, env.get("HOME") ?? ""))
+    } else { "{own_folder(env)}/{usual}" }
+    if path.starts_with("/") && path != "/{usual}" { file(r, path) ?? "" } else { "" }
+}
+
+fn at_home(path: Str, home: Str) -> Str {
+    if path.starts_with("~/") { home + path.slice(1, path.len()) } else { path }
+}
+
+fn file(r: repo.Repo, path: Str) -> Result[Str, IoError] {
+    let at = path.last_index_of("/") ?? 0
+    r.reach.folder(places.parent(path)).read(path.slice(at + 1, path.len()))
+}
+
+// A file's entries, with those of the files it includes in their place.
+fn load(r: repo.Repo, home: Str, path: Str, deep: Int, mut out: List[config.Entry]) -> Result[(), Str] {
+    if deep > 10 { return Err("{path}: settings that include each other") }
+    let Ok(text) = file(r, path) else { return Ok(()) }
+    for e in config.parse(text) {
+        out.push(e)
+        if e.key != "path" { continue }
+        if e.section == "include" || e.section == "includeif" && holds(r, home, path, e.name)? {
+            load(r, home, places.join(places.parent(path), at_home(e.value, home)), deep + 1, mut out)?
+        }
+    }
+    Ok(())
+}
+
+// Whether what an `includeIf` asks for is so.
+fn holds(r: repo.Repo, home: Str, path: Str, when: Str) -> Result[Bool, Str] {
+    let at = when.index_of(":") ?? when.len()
+    let kind = when.slice(0, at)
+    let mut sign = when.slice((at + 1).min(when.len()), when.len())
+    if kind == "onbranch" {
+        let (branch, _) = r.head_of(r.git)
+        if !branch.starts_with("refs/heads/") { return Ok(false) }
+        return Ok(ignore.matches(if sign.ends_with("/") { "{sign}**" } else { sign }, branch.slice(11, branch.len())))
+    }
+    // who a person is may hang on it, so it is not passed over
+    if kind != "gitdir" && kind != "gitdir/i" { return Err("{path} asks for `{when}`, which is not known here") }
+    sign = at_home(sign, home)
+    if sign.starts_with("./") { sign = places.parent(path) + sign.slice(1, sign.len()) }
+    if !sign.starts_with("/") { sign = "**/{sign}" }
+    if sign.ends_with("/") { sign = "{sign}**" }
+    let there = r.at.git_path
+    Ok(if kind == "gitdir" { ignore.matches(sign, there) || ignore.matches(sign, "{there}/") } else { ignore.matches(sign.to_lower(), there.to_lower()) || ignore.matches(sign.to_lower(), "{there.to_lower()}/") })
+}
+
+// The `author` or the `committer` of what is made now.
+pub fn person(all: List[config.Entry], env: Env, clock: Clock, kind: Str) -> Result[write.Person, Str] {
+    let large = "GIT_{kind.to_upper()}"
+    let say = |part: Str, short: Str| {
+        let said = env.get("{large}_{part}") ?? ""
+        let own = if said == "" { config.get(all, kind, "", short) } else { said }
+        if own == "" { config.get(all, "user", "", short) } else { own }
+    }
+    let name = say("NAME", "name")
+    let mail = say("EMAIL", "email")
+    let mail = if mail == "" { env.get("EMAIL") ?? "" } else { mail }
+    if name == "" || mail == "" { return Err("git does not know who you are: set it with `git config --global user.name` and `user.email`") }
+    let (at, zone) = match env.get("{large}_DATE") {
+        Some(text) if text != "" => date(text)?,
+        _ => {
+            let now = clock.now_ms()
+            (now.value() / 1000, time.local_zone(clock).map(|z| time.offset_in(now, z).value()) ?? 0)
+        },
+    }
+    Ok(write.Person { name: name, mail: mail, at: at, zone: zone })
+}
+
+// `1700000000 +0100`, with an @ before it or not, or a date such as
+// 2026-01-31T12:00:00+01:00.
+pub fn date(text: Str) -> Result[(Int, Int), Str] {
+    let text = text.trim()
+    let words = if text.starts_with("@") { text.slice(1, text.len()) } else { text }.split(" ")
+    if words.len() == 2 && words[1].len() == 5 && let Some(at) = words[0].parse_int() && let Some(far) = words[1].slice(1, 5).parse_int() {
+        let minutes = far / 100 * 60 + far % 100
+        if words[1].starts_with("+") { return Ok((at, minutes)) }
+        if words[1].starts_with("-") { return Ok((at, -minutes)) }
+    }
+    let (at, zone) = time.parse_iso_at(text).map_error(|_| "`{text}` is not a date that is read here: use 1700000000 +0100 or 2026-01-31T12:00:00+01:00")?
+    Ok((at.value() / 1000, zone.value()))
+}
+
+test "dates" {
+    assert_eq(date("@1700000000 -0330"), Ok((1700000000, -210)))
+    assert_eq(date("2023-11-14T22:13:20+00:00"), Ok((1700000000, 0)))
+    assert(date("yesterday").is_err())
+}
