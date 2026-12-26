@@ -256,7 +256,7 @@ fn show_trees(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str]
             if t.gone != "" { text = text + "prunable {t.gone}\n" }
             text = text + "\n"
         } else {
-            text = text + t.path + blank(wide + 2 - t.path.chars().len())
+            text = text + t.path + blank(wide + 1 - t.path.chars().len())
             let name = if branch.starts_with("refs/heads/") { branch.slice(11, branch.len()) } else { branch }
             text = text + if t.bare { "(bare)" } else { "{briefs[i]}{blank(digits + 1 - briefs[i].len())}{if branch == "" { "(detached HEAD)" } else { "[{name}]" }}" }
             if t.locked { text = text + " locked" }
