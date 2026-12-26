@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Times what limen-git writes against git, by turns, in a copy of a repository:
+
+    GIT=/usr/bin/git python3 dev/bench_writes.py LIMEN_GIT REPO...
+
+Prints a table of medians in milliseconds, from starting the program to its
+end. The repository given is only copied, into a temporary folder.
+"""
+import os, shutil, statistics, subprocess, sys, tempfile, time
+
+tool = os.path.abspath(sys.argv[1])
+real = os.environ.get("GIT") or shutil.which("git")
+env = dict(os.environ, GIT_AUTHOR_NAME="A", GIT_AUTHOR_EMAIL="a@example.com", GIT_COMMITTER_NAME="A", GIT_COMMITTER_EMAIL="a@example.com")
+quiet = [real, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+
+
+def git(*a):
+    subprocess.run([*quiet, *a], cwd=repo, check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def time_of(cmd):
+    t = time.perf_counter()
+    subprocess.run(cmd, cwd=repo, check=True, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return (time.perf_counter() - t) * 1000
+
+
+def row(what, before, mine, theirs, n):
+    got = [], []
+    for _ in range(n):
+        for g, cmd in zip(got, ([tool, *mine], [*quiet, *theirs])):
+            before()
+            g.append(time_of(cmd))
+    a, b = (statistics.median(g) for g in got)
+    print(f"| {what} | {a:.0f} | {b:.0f} | {b / a:.1f}x |", flush=True)
+
+
+turn = 0
+
+
+def edit(k):
+    def f():
+        global turn
+        turn += 1
+        git("reset", "-q", "--hard")
+        for p in plain[:: max(1, len(plain) // k)][:k]:
+            with open(f"{repo}/{p}", "ab") as f:
+                f.write(b"line %d\n" % turn)
+    return f
+
+
+def staged(k):
+    def f():
+        edit(k)()
+        git("add", "-u")
+    return f
+
+
+def no_tree():
+    if os.path.isdir(side):
+        git("worktree", "remove", "--force", side)
+
+
+def tree():
+    no_tree()
+    git("worktree", "add", "-q", "--detach", side)
+    # as it is a while after: nothing for git to look at twice
+    subprocess.run([real, "status"], cwd=side, stdout=subprocess.DEVNULL, check=True)
+
+
+for source in sys.argv[2:]:
+    with tempfile.TemporaryDirectory() as top:
+        repo, side = os.path.join(top, "repo"), os.path.join(top, "side")
+        subprocess.run([real, "clone", "-q", "--no-hardlinks", source, repo], check=True)
+        paths = subprocess.run([real, "ls-files", "-z"], cwd=repo, capture_output=True, text=True, check=True).stdout.split("\0")[:-1]
+        plain = [p for p in paths if os.path.isfile(f"{repo}/{p}") and not os.path.islink(f"{repo}/{p}")]
+        print(f"\n{os.path.basename(os.path.abspath(source))}: {len(paths):,} files\n\n| | limen-git | git | git / limen-git |\n|---|---|---|---|")
+        row("`add` one file", edit(1), ["add", plain[0]], ["add", plain[0]], 7)
+        row("`add -A`, 1,000 files changed", edit(1000), ["add", "-A"], ["add", "-A"], 5)
+        row("`commit`, 1,000 files staged", staged(1000), ["commit", "--no-gpg-sign", "-m", "x"], ["commit", "-q", "-m", "x"], 5)
+        row("`worktree add`", no_tree, ["worktree", "add", "--detach", side], ["worktree", "add", "-q", "--detach", side], 3)
+        row("`worktree remove`", tree, ["worktree", "remove", side], ["worktree", "remove", side], 3)

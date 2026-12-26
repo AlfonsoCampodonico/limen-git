@@ -13,6 +13,8 @@ pub struct Attributes {
     folders: Map[Str, List[Line]],
     // `core.autocrlf` changes the ends of lines
     auto: Bool,
+    // files are to have Windows line ends on the disk
+    windows: Bool,
 }
 
 struct Line {
@@ -22,7 +24,17 @@ struct Line {
 
 pub fn open(r: repo.Repo, settings: List[config.Entry], own: Str) -> Attributes {
     let auto = config.get(settings, "core", "", "autocrlf").to_lower()
-    Attributes { work: r.work, first: lines(own, ""), last: lines(r.at.shared.read("info/attributes") ?? "", ""), folders: map(), auto: auto == "input" || config.yes(auto) }
+    let eol = config.get(settings, "core", "", "eol").to_lower()
+    Attributes { work: r.work, first: lines(own, ""), last: lines(r.at.shared.read("info/attributes") ?? "", ""), folders: map(), auto: auto == "input" || config.yes(auto), windows: config.yes(auto) || eol == "crlf" }
+}
+
+// The same where the files of a commit are to be, whose `.gitattributes` are
+// given by folder.
+pub fn of_tree(r: repo.Repo, settings: List[config.Entry], own: Str, texts: Map[Str, Str]) -> Attributes {
+    let a = open(r, settings, own)
+    let mut folders: Map[Str, List[Line]] = map()
+    for (under, text) in texts.entries() { folders[under] = lines(text, under) }
+    { a with work: a.work.under(".git/none"), folders: folders }
 }
 
 fn lines(text: Str, under: Str) -> List[Line] {
@@ -75,17 +87,37 @@ fn of(mut self: Attributes, path: Str) -> Map[Str, Str] {
     out
 }
 
+// What git would have a file go through, "" for nothing.
+fn treated(all: Map[Str, Str]) -> Str {
+    if on(all, "filter") { return "goes through the filter `{(all.get("filter") ?? "").replace("filter=", "")}`" }
+    if on(all, "ident") { return "has `ident` set" }
+    if on(all, "working-tree-encoding") { return "is kept in another encoding" }
+    ""
+}
+
+fn on(all: Map[Str, Str], name: Str) -> Bool { !(all.get(name) ?? "-").starts_with("-") }
+
+// `text`, `-text` or `text=auto`.
+fn text_of(self: Attributes, all: Map[Str, Str]) -> Str {
+    all.get("text") ?? (if on(all, "eol") || on(all, "crlf") { "text" } else if all.contains("crlf") { "-text" } else if self.auto { "text=auto" } else { "-text" })
+}
+
+// Why git would not write a file as it is kept, "" when it would.
+pub fn against_writing(mut self: Attributes, path: Str) -> Str {
+    let all = self.of(path)
+    let why = treated(all)
+    if why != "" { return why }
+    let eol = all.get("eol") ?? ""
+    if self.text_of(all) != "-text" && (eol == "eol=crlf" || eol == "" && self.windows) { return "is to have Windows line ends" }
+    ""
+}
+
 // Why git would not keep a file as it is on the disk, "" when it would.
 pub fn against(mut self: Attributes, path: Str, b: Bytes) -> Str {
     let all = self.of(path)
-    let on = |name: Str| {
-        let word = all.get(name) ?? "-"
-        !word.starts_with("-")
-    }
-    if on("filter") { return "goes through the filter `{(all.get("filter") ?? "").replace("filter=", "")}`" }
-    if on("ident") { return "has `ident` set" }
-    if on("working-tree-encoding") { return "is kept in another encoding" }
-    let text = all.get("text") ?? (if on("eol") { "text" } else if on("crlf") { "text" } else if all.contains("crlf") { "-text" } else if self.auto { "text=auto" } else { "-text" })
+    let why = treated(all)
+    if why != "" { return why }
+    let text = self.text_of(all)
     if text == "-text" { return "" }
     let (pairs, data) = look(b)
     // with `auto`, what does not look like text is left as it is
@@ -122,7 +154,7 @@ test "attributes" (fs: virtual Fs) {
     let _ = fs.make_dir("a")
     let _ = fs.write(".gitattributes", "*.bin filter=lfs diff=lfs -text\n* text=auto\n*.png binary\n\"with space\" ident\n")
     let _ = fs.write("a/.gitattributes", "*.bin -filter\n/x eol=lf\n")
-    let mut a = Attributes { work: fs, first: [], last: [], folders: map(), auto: false }
+    let mut a = Attributes { work: fs, first: [], last: [], folders: map(), auto: false, windows: false }
     let dos = "a\r\nb\r\n".to_bytes()
     assert(a.against("x.bin", dos).contains("lfs"))
     assert_eq(a.against("a/x.bin", dos), "")

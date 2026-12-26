@@ -52,7 +52,7 @@ fn is_own(name: Str) -> Bool {
 }
 
 // What a ref names, `None` when there is no such ref.
-fn ref(self: Repo, name: Str) -> Option[Bytes] { self.ref_in(self.git, name) }
+pub fn ref(self: Repo, name: Str) -> Option[Bytes] { self.ref_in(self.git, name) }
 
 // The same as the worktree with this folder of git data sees it.
 fn ref_in(self: Repo, git: Fs, name: Str) -> Option[Bytes] {

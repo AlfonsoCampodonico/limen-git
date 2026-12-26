@@ -10,6 +10,7 @@ use places
 use renames
 use repo
 use stage
+use worktrees
 
 fn main(root: Root) -> Result[(), Str] {
     let args = root.args()
@@ -23,7 +24,11 @@ fn main(root: Root) -> Result[(), Str] {
         "log" => show_log(root.stdout, mut r, rest),
         "status" => show_status(root.stdout, mut r, rest),
         "diff" => show_diff(root.stdout, mut r, rest),
-        "worktree" => show_trees(root.stdout, mut r, rest),
+        "worktree" => match rest.get(0) ?? "" {
+            "add" => make_tree(root.stdout, desk()?, places.reach(here, disk), rest.skip(1)),
+            "remove" => remove_tree(desk()?, places.reach(here, disk), rest.skip(1)),
+            _ => show_trees(root.stdout, mut r, rest),
+        },
         "add" => add(desk()?, rest),
         "restore" => restore(desk()?, rest),
         "commit" => commit(root.stdout, desk()?, rest),
@@ -40,6 +45,8 @@ fn usage() -> Str {
         "       limen-git restore --staged PATH...",
         "       limen-git commit -m MESSAGE [-a] [--amend] [--allow-empty] [--no-verify] [--no-gpg-sign]",
         "       limen-git worktree list [--porcelain]",
+        "       limen-git worktree add [-b BRANCH | --detach] [--no-verify] PATH [COMMIT]",
+        "       limen-git worktree remove [--force] PATH",
         "--no-renames goes with the first three",
     ].join("\n")
 }
@@ -300,10 +307,45 @@ fn no_files() -> Str { "this repository has no files beside it, only their histo
 
 fn blank(n: Int) -> Str { (0..<n).map(|_| " ").join("") }
 
+fn make_tree(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Result[(), Str] {
+    let mut wish = worktrees.Wish { path: "", fresh: "", loose: false, from: "", no_hooks: false }
+    let mut rest: List[Str] = []
+    let mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        i = i + 1
+        if a == "-b" {
+            wish.fresh = args.get(i) ?? ""
+            i = i + 1
+            if wish.fresh == "" { return Err("-b takes the name of the new branch") }
+        } else if a == "--detach" || a == "-d" {
+            wish.loose = true
+        } else if a == "--no-verify" {
+            wish.no_hooks = true
+        } else if a.starts_with("-") {
+            return Err("worktree add does not know {a}")
+        } else {
+            rest.push(a)
+        }
+    }
+    if rest.is_empty() || rest.len() > 2 || wish.loose && wish.fresh != "" { return Err("worktree add takes a folder, and a branch or commit after it") }
+    wish.path = rest[0]
+    wish.from = rest.get(1) ?? ""
+    out.print(worktrees.add(d, reach, wish)?)
+    Ok(())
+}
+
+fn remove_tree(d: stage.Desk, reach: places.Reach, args: List[Str]) -> Result[(), Str] {
+    let force = args.filter(|a| a == "--force" || a == "-f").len()
+    let rest = args.filter(|a| a != "--force" && a != "-f")
+    if rest.len() != 1 || rest[0].starts_with("-") { return Err("worktree remove takes one folder, and --force") }
+    worktrees.remove(d, reach, rest[0], force)
+}
+
 // As `git worktree list`.
 fn show_trees(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
     let long = args.get(1) == Some("--porcelain")
-    if args.get(0) != Some("list") || args.len() > (if long { 2 } else { 1 }) { return Err("worktree takes list, and --porcelain after it") }
+    if args.get(0) != Some("list") || args.len() > (if long { 2 } else { 1 }) { return Err("worktree takes list [--porcelain], add or remove") }
     let all = r.at.trees(r.reach)
     let mut heads: List[(Str, Bytes)] = []
     let mut briefs: List[Str] = []

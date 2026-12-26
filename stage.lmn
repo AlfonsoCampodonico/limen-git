@@ -18,8 +18,8 @@ pub struct Desk {
     pub r: repo.Repo,
     pub w: write.Where,
     pub settings: List[config.Entry],
-    env: Env,
-    clock: Clock,
+    pub env: Env,
+    pub clock: Clock,
     // when it began, in milliseconds
     now: Int,
 }
@@ -57,9 +57,7 @@ fn inside(self: Desk, given: Str, on_disk: Bool = false) -> Result[Str, Str] {
     let own = if root == "/" { "/" } else { "{root}/" }
     if !at.starts_with(own) { return Err("{given} is outside the repository in {root}") }
     let rel = at.slice(own.len(), at.len())
-    for (k, c) in rel.to_bytes().to_list().with_index() {
-        if on_disk && c == 47 && self.r.work.read_link(rel.slice(0, k)).is_ok() { return Err("{given} is beyond the link {rel.slice(0, k)}") }
-    }
+    if on_disk && let Some(link) = link_above(self.r.work, rel) { return Err("{given} is beyond the link {link}") }
     if write.is_path(rel) {
         Ok(if ["", ".", ".."].contains(given.split("/").last() ?? "") { "{rel}/" } else { rel })
     } else { Err("{given} is git's own") }
@@ -67,6 +65,14 @@ fn inside(self: Desk, given: Str, on_disk: Bool = false) -> Result[Str, Str] {
 
 fn covers(target: Str, path: Str) -> Bool {
     target == "" || path == target || path.starts_with(if target.ends_with("/") { target } else { "{target}/" })
+}
+
+// The first link on the way to a file.
+fn link_above(work: Fs, path: Str) -> Option[Str] {
+    for (k, c) in path.to_bytes().to_list().with_index() {
+        if c == 47 && work.read_link(path.slice(0, k)).is_ok() { return Some(path.slice(0, k)) }
+    }
+    None
 }
 
 // A folder without the slash after it.
@@ -106,6 +112,8 @@ struct Gathered {
 fn gather(self: Desk, given: List[Str], known_only: Bool) -> Result[Gathered, Str] {
     let r = self.r
     let known = index.read(r.git, r.wide)?
+    // for files that are there and named, the others need no look
+    if !known_only && let Some(g) = self.named(given, known)? { return Ok(g) }
     let disk = changes.disk(r, known, !known_only)?
     let mut take: Map[Str, changes.Change] = map()
     let mut new: Map[Str, Bool] = map()
@@ -118,7 +126,7 @@ fn gather(self: Desk, given: List[Str], known_only: Bool) -> Result[Gathered, St
             // a folder where there was a file: git tells only that the file is gone
             let below = target.starts_with("{c.path}/")
             if !covers(target, c.path) && !below { continue }
-            let folder = r.work.is_dir(c.path) && r.work.read_link(c.path).is_err()
+            let folder = r.work.is_dir(c.path) && r.work.read_link(c.path).is_err() && link_above(r.work, c.path).is_none()
             if (c.how == "D" || c.how.len() == 2) && !known_only && folder {
                 for path in changes.fresh(r, if below { bare(target) } else { c.path })? ?? [] {
                     new[path] = true
@@ -149,10 +157,42 @@ fn gather(self: Desk, given: List[Str], known_only: Bool) -> Result[Gathered, St
     let mut todo: List[(Str, Option[changes.Change])] = []
     for c in take.values() {
         // one that is gone, or whose folder is
-        let there = r.work.read_link(c.path).is_ok() || r.work.exists(c.path) && !r.work.is_dir(c.path)
+        let there = (r.work.read_link(c.path).is_ok() || r.work.exists(c.path) && !r.work.is_dir(c.path)) && link_above(r.work, c.path).is_none()
         if c.how == "D" || c.how.len() == 2 && !there { drops.push(c.path) } else { todo.push((c.path, Some(c))) }
     }
     for path in new.keys() { todo.push((path, None)) }
+    Ok(Gathered { puts: self.keep_all(todo)?, drops: drops, ignored: ignored })
+}
+
+// The same when each of what is given is a file or a link on the disk, `None`
+// when one is not.
+fn named(self: Desk, given: List[Str], known: index.Index) -> Result[Option[Gathered], Str] {
+    let r = self.r
+    let mut paths: Map[Str, Bool] = map()
+    for text in given {
+        let path = self.inside(text, on_disk: true)?
+        if path == "" || path.ends_with("/") || r.work.read_link(path).is_err() && !(r.work.info(path).map(|i| i.is_file) ?? false) { return Ok(None) }
+        paths[path] = true
+    }
+    let mut todo: List[(Str, Option[changes.Change])] = []
+    for f in known.files() {
+        if paths.contains(f.path) {
+            paths.remove(f.path)
+            todo.push((f.path, Some(changes.Change { path: f.path, how: "M", old: f.id, new: bytes([]), old_mode: f.mode, new_mode: write.file_mode(false), from: "", score: 0, dirty: false })))
+        }
+    }
+    let mut ignored: List[Str] = []
+    for path in paths.keys() {
+        match changes.fresh(r, path)? {
+            Some(_) => todo.push((path, None)),
+            None => ignored.push(path),
+        }
+    }
+    Ok(Some(Gathered { puts: self.keep_all(todo)?, drops: [], ignored: ignored }))
+}
+
+fn keep_all(self: Desk, todo: List[(Str, Option[changes.Change])]) -> Result[List[write.Put], Str] {
+    let r = self.r
     let rules = attributes.open(r, self.settings, settings.attributes(r, self.env, self.settings))
     let found = group g {
         for (k, piece) in todo.chunks((todo.len() / 32).max(8)).with_index() {
@@ -163,7 +203,7 @@ fn gather(self: Desk, given: List[Str], known_only: Bool) -> Result[Gathered, St
     }
     let mut puts: List[write.Put] = []
     for part in found { puts = puts + part? }
-    Ok(Gathered { puts: puts, drops: drops, ignored: ignored })
+    Ok(puts)
 }
 
 // Keeps what is in some files.
