@@ -350,17 +350,26 @@ fn fits(some: Str, url: Str) -> Bool {
 // The commands that a login can be had from.
 fn helpers(self: Line, url: Str) -> List[Str] {
     let mut all = self.settings
-    if !all.any(|e| e.section == "credential" && e.key == "helper") {
-        // what the git of a Mac brings along says to ask the keychain
+    if !config.yes(self.env.get("GIT_CONFIG_NOSYSTEM") ?? "") {
+        // what the git of a Mac brings along says to ask the keychain, before
+        // what a person has set
         for path in ["/opt/homebrew/etc/gitconfig", "/usr/local/etc/gitconfig", "/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig", "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig"] {
-            all = config.parse((self.read)(path))
-            if all.any(|e| e.section == "credential" && e.key == "helper") { break }
+            let own = config.parse((self.read)(path))
+            if own.any(|e| e.section == "credential" && e.key == "helper") {
+                all = own + all
+                break
+            }
         }
     }
     let mut out: List[Str] = []
     for e in all {
         if e.section != "credential" || e.key != "helper" || e.name != "" && !fits(e.name, url) { continue }
-        if e.value == "" { out = [] } else if e.value.starts_with("!") { out.push(e.value.slice(1, e.value.len())) } else if e.value.starts_with("/") { out.push(e.value) } else { out.push("git-credential-{e.value}") }
+        if e.value == "" { out = [] } else if e.value.starts_with("!") { out.push(e.value.slice(1, e.value.len())) } else if e.value.starts_with("/") { out.push(e.value) } else {
+            // the one for the Mac's keychain opens itself by the name it was
+            // called by, so that has to be all of its path
+            let k = e.value.index_of(" ") ?? e.value.len()
+            out.push("\"$(command -v git-credential-{e.value.slice(0, k)})\"{e.value.slice(k, e.value.len())}")
+        }
     }
     out
 }

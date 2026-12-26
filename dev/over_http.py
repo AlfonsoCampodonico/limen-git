@@ -102,6 +102,19 @@ check("the pack is sent once", sum(1 for a in asked if a[0] == "POST") == 1)
 check("the helper is told where", f"host=127.0.0.1:{server.server_port}" in open(helper + ".asked").read())
 check("the secret is not left behind", run(work, "grep", "-rlF", secret, ".git", ok=False).returncode == 1)
 
+# one that is called by a name alone, with one for another place beside it
+os.mkdir(os.path.join(top, "bin"))
+shutil.copy(helper, os.path.join(top, "bin/git-credential-made-up"))
+with open(os.path.join(top, "bin/git-credential-made-up")) as f:
+    text = f.read().replace('[ "$1" = get ]', '[ "$1,$2" = "--as=a b,get" ]')
+with open(os.path.join(top, "bin/git-credential-made-up"), "w") as f:
+    f.write(text)
+env["PATH"] = os.path.join(top, "bin") + ":" + env["PATH"]
+run(work, "git", "config", "credential.helper", "made-up --as='a b'")
+run(work, "git", "config", "credential.https://example.com.helper", "/bin/false")
+r = run(work, tool, "push", "origin", "main:refs/heads/by-name")
+check("a helper by its name", head(up, "by-name") == head(work, "main"), r.stderr)
+
 for way, name in (("shut", "with a login"), ("open", "without one"), ("old", "sent on")):
     d = os.path.join(top, way)
     run(top, "git", "init", "-q", d)
