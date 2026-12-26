@@ -193,7 +193,7 @@ for n in range(rounds):
     if not all(os.path.isdir(os.path.join(w, sub)) for w in (mine, theirs)):
         sub = ""
     a, b = run(mine, tool, *c, sub=sub), run(theirs, "git", *c, sub=sub)
-    if c[0] == "restore" and (b"could not resolve HEAD" in b.stderr or b"is unmerged" in b.stderr):
+    if c[0] == "restore" and (b"could not resolve HEAD" in b.stderr.replace(b"'", b"") or b"is unmerged" in b.stderr):
         # this unstages before the first commit too, and what is in conflict
         b = run(theirs, "git", "reset", "-q", "--", *c[2:], sub=sub)
         if b"matches no files" in a.stderr:
