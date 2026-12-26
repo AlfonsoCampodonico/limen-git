@@ -163,6 +163,26 @@ def grow():
     both("commit", "-qm", f"change {rng.randint(0, 99)}", "--allow-empty")
 
 
+def blamed(n):
+    """Who changed the lines of a few files, the same in both."""
+    for p in rng.sample(files(), min(n, len(files()))):
+        if not os.path.isfile(os.path.join(mine, p)) or os.path.islink(os.path.join(mine, p)):
+            continue
+        of = rng.choice([[], ["HEAD"], ["HEAD~1"], ["-L2,4"]])
+        if rng.random() < 0.3:
+            write(p, edit(read(p)))
+        a, b = (run(mine, t, "blame", *of, "--", p) for t in (tool, "git"))
+        a, b = (re.sub(rb"(Not Committed Yet) \S+ \S+", rb"\1", x.stdout) for x in (a, b))
+        # older ones leave room for the ^ of a first commit where none is shown
+        if a != b and not re.search(rb"(?m)^\^", a):
+            b = re.sub(rb"(?m)^([0-9a-f]{7,})[0-9a-f](?= )", rb"\1", b)
+        if a != b:
+            print(f"seed {seed}: blame {of} {p}")
+            print("\n".join(difflib.unified_diff(b.decode("utf8", "replace").splitlines(), a.decode("utf8", "replace").splitlines(), n=0, lineterm="")))
+            sys.exit(f"left in {top}")
+        counts["blames"] = counts.get("blames", 0) + 1
+
+
 def held(what, a, b, sure=True):
     x, y = state(mine), state(theirs)
     wrong = [k for k in y if x[k] != y[k]]
@@ -249,6 +269,8 @@ for n in range(rounds):
             for p in set(files()):
                 if os.path.isfile(os.path.join(theirs, p)) and "<<<<<<<" in read(p):
                     write(p, re.sub(r"(?m)^(<<<<<<<|=======|>>>>>>>|\|\|\|\|\|\|\|).*\n", "", read(p)))
+            # while it is not finished yet
+            blamed(2)
             if seed >= 100:
                 touch()
             both("add", "-A")
@@ -256,22 +278,7 @@ for n in range(rounds):
             held("commit of a merge", a, b)
     both("reset", "-q", "--hard")
     both("clean", "-fdq")
-    for p in rng.sample(files(), 3):
-        if not os.path.isfile(os.path.join(mine, p)) or os.path.islink(os.path.join(mine, p)):
-            continue
-        of = rng.choice([[], ["HEAD"], ["HEAD~1"], ["-L2,4"]])
-        if rng.random() < 0.3:
-            write(p, edit(read(p)))
-        a, b = (run(mine, t, "blame", *of, "--", p) for t in (tool, "git"))
-        a, b = (re.sub(rb"(Not Committed Yet) \S+ \S+", rb"\1", x.stdout) for x in (a, b))
-        # older ones leave room for the ^ of a first commit where none is shown
-        if a != b and not re.search(rb"(?m)^\^", a):
-            b = re.sub(rb"(?m)^([0-9a-f]{7,})[0-9a-f](?= )", rb"\1", b)
-        if a != b:
-            print(f"seed {seed}: blame {of} {p}")
-            print("\n".join(difflib.unified_diff(b.decode("utf8", "replace").splitlines(), a.decode("utf8", "replace").splitlines(), n=0, lineterm="")))
-            sys.exit(f"left in {top}")
-        counts["blames"] = counts.get("blames", 0) + 1
+    blamed(3)
     both("reset", "-q", "--hard")
 shutil.rmtree(top)
 print(f"seed {seed}: {rounds} merges the same:", ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))

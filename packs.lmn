@@ -1,0 +1,549 @@
+// Packs as they go from one repository to another: one that came is looked
+// through before it is kept, and gets its index; one to be sent is put
+// together.
+use compress
+use hash
+use hex
+use inflate
+use store
+use write
+
+// ---------- one that came ----------
+
+// What is in a pack, by the order it has there.
+pub struct Taken {
+    pub ids: List[Bytes],
+    // where each starts, and the checksum of what is there
+    starts: List[Int],
+    sums: List[Int],
+    // the objects themselves, for a pack with few of them
+    pub few: List[Whole],
+    // what they name that is not among them, for the repository to have
+    pub needs: List[Bytes],
+    pack: Bytes,
+    wide: Int,
+}
+
+pub struct Whole {
+    pub id: Bytes,
+    pub kind: Int,
+    pub data: Bytes,
+}
+
+// An object of the pack as it is there.
+struct Entry {
+    at: Int,
+    // where what is compressed starts and ends
+    from: Int,
+    end: Int,
+    kind: Int,
+    size: Int,
+    // of a change: the number of the object it is to, or the name of it
+    base: Int,
+    named: Bytes,
+    // undone, while there is room for it
+    data: Bytes,
+}
+
+struct Part {
+    which: List[Int],
+    ids: List[Bytes],
+    few: List[Whole],
+    needs: Map[Bytes, Bool],
+}
+
+fn damaged() -> Str { "the pack that came is damaged" }
+
+fn sum(b: Bytes, wide: Int) -> Bytes {
+    if wide == 32 { hash.sha256(b) } else { hash.sha1(b) }
+}
+
+// Looks through all of a pack: that every object in it is whole, and gets the
+// name it is made of. `small` is up to how many objects it gives them whole.
+// A commit in `ends` may lack those before it.
+pub fn take(pack: Bytes, wide: Int, small: Int, ends: Map[Bytes, Bool]) -> Result[Taken, Str] {
+    let n = pack.len()
+    if n < 12 + wide || pack.slice(0, 4).to_str() != "PACK" || pack.u32_be(4).to_int() != 2 { return Err(damaged()) }
+    let count = pack.u32_be(8).to_int()
+    if count > n / 3 { return Err(damaged()) }
+    let mut read: Result[List[Entry], Str] = Err("")
+    let whole: Chan[Bool] = channel(1)
+    group g {
+        g.go(|| whole.send(sum(pack.slice(0, n - wide), wide) == pack.slice(n - wide, n)))
+        read = entries(pack, count, wide)
+    }
+    let all = read?
+    if whole.recv() != Some(true) { return Err(damaged()) }
+
+    // which are changes to which: the first of each, and the next one
+    let mut first = (0..<count).map(|_| -1)
+    let mut next = (0..<count).map(|_| -1)
+    let mut roots: List[Int] = []
+    let mut late: List[Int] = []
+    for k in 0..<count {
+        let i = count - 1 - k
+        if all[i].kind < 5 { roots.push(i) } else if all[i].kind == 7 { late.push(i) } else {
+            next[i] = first[all[i].base]
+            first[all[i].base] = i
+        }
+    }
+    let mut ids = (0..<count).map(|_| bytes([]))
+    let mut few: List[Whole] = []
+    let mut needs: Map[Bytes, Bool] = map()
+    let keep = count <= small
+    let mut from = roots.map(|i| (i, bytes([]), 0))
+    let mut known: Map[Bytes, Int] = map()
+    while !from.is_empty() {
+        let here = from
+        let parts = group g {
+            for piece in here.chunks(((here.len() + 31) / 32).max(64)) {
+                g.go(|| undo(pack, all, first, next, piece, wide, keep, ends))
+            }
+        }
+        for p in parts {
+            let part = p?
+            for (k, i) in part.which.with_index() {
+                ids[i] = part.ids[k]
+                if !late.is_empty() { known[part.ids[k]] = i }
+            }
+            few = few + part.few
+            for id in part.needs.keys() { needs[id] = true }
+        }
+        // those that name what they are a change to can do so in any order
+        from = []
+        let mut rest: List[Int] = []
+        for i in late {
+            if let Some(b) = known.get(all[i].named) {
+                let (data, kind) = whole_of(pack, all, known, b)?
+                from.push((i, store.patched(data, content(pack, all[i])?)?, kind))
+            } else { rest.push(i) }
+        }
+        late = rest
+    }
+    if ids.any(|id| id.is_empty()) { return Err("the pack that came has changes to objects that are not in it") }
+    let inside = map(ids.map(|id| (id, true)))
+    let sums = checksums(pack, all, n - wide)
+    Ok(Taken { ids: ids, starts: all.map(|e| e.at), sums: sums, few: few, needs: needs.keys().filter(|id| !inside.contains(id)), pack: pack, wide: wide })
+}
+
+fn checksums(pack: Bytes, all: List[Entry], end: Int) -> List[Int] {
+    let parts = group g {
+        for from in (0..<(all.len() + 4095) / 4096).map(|k| k * 4096) {
+            g.go(|| (from..<(from + 4096).min(all.len())).map(|i| compress.crc32(pack.slice(all[i].at, if i + 1 < all.len() { all[i + 1].at } else { end }))))
+        }
+    }
+    parts.flat_map(|p| p)
+}
+
+fn entries(pack: Bytes, count: Int, wide: Int) -> Result[List[Entry], Str] {
+    let end = pack.len() - wide
+    let mut z = inflate.new()
+    let mut out: List[Entry] = []
+    let mut by_place: Map[Int, Int] = map()
+    let mut room = 512 << 20
+    let mut i = 12
+    for k in 0..<count {
+        let at = i
+        if i + 2 > end { return Err(damaged()) }
+        let mut c = pack[i]
+        i = i + 1
+        let kind = c >> 4 & 7
+        let mut size = c & 15
+        let mut shift = 4
+        while c >= 128 && shift < 60 && i < end {
+            c = pack[i]
+            i = i + 1
+            size = size | (c & 127) << shift
+            shift = shift + 7
+        }
+        if size < 0 || size > store.most() { return Err("the pack that came has an object that is too large") }
+        let mut base = -1
+        let mut named = bytes([])
+        if kind == 6 {
+            c = pack[i]
+            i = i + 1
+            let mut back = c & 127
+            while c >= 128 && back < 1 << 50 && i < end {
+                c = pack[i]
+                i = i + 1
+                back = (back + 1) << 7 | c & 127
+            }
+            base = by_place.get(at - back) ?? -1
+            if base < 0 { return Err(damaged()) }
+        } else if kind == 7 {
+            named = pack.slice(i, (i + wide).min(end))
+            i = i + wide
+        } else if kind == 0 || kind == 5 { return Err(damaged()) }
+        let from = i
+        // a size that no data so small can have does not get its room
+        if size > (end - i) * 1100 + 1100 { return Err(damaged()) }
+        let data = z.inflate(pack, i, size).map_error(|_| damaged())?
+        i = z.end
+        if i > end { return Err(damaged()) }
+        by_place[at] = k
+        let fits = data.len() <= room
+        if fits { room = room - data.len() }
+        out.push(Entry { at: at, from: from, end: i, kind: kind, size: size, base: base, named: named, data: if fits { data } else { bytes([]) } })
+    }
+    if i != end { return Err(damaged()) }
+    Ok(out)
+}
+
+fn content(pack: Bytes, e: Entry) -> Result[Bytes, Str] {
+    if e.data.len() == e.size { return Ok(e.data) }
+    let mut z = inflate.new()
+    z.inflate(pack, e.from, e.size)
+}
+
+// One object with what it is a change to, down to the first.
+fn whole_of(pack: Bytes, all: List[Entry], known: Map[Bytes, Int], i: Int) -> Result[(Bytes, Int), Str] {
+    let mut changes: List[Bytes] = []
+    let mut at = i
+    while all[at].kind > 4 {
+        changes.push(content(pack, all[at])?)
+        at = if all[at].kind == 6 { all[at].base } else { known.get(all[at].named) ?? -1 }
+        if at < 0 || changes.len() > all.len() { return Err(damaged()) }
+    }
+    let mut data = content(pack, all[at])?
+    while let Some(c) = changes.pop() { data = store.patched(data, c)? }
+    Ok((data, all[at].kind))
+}
+
+// The names of some objects and of all that are changes to them.
+fn undo(pack: Bytes, all: List[Entry], first: List[Int], next: List[Int], from: List[(Int, Bytes, Int)], wide: Int, keep: Bool, ends: Map[Bytes, Bool]) -> Result[Part, Str] {
+    let mut out = Part { which: [], ids: [], few: [], needs: map() }
+    for (root, given, as_kind) in from {
+        let mut todo = [(root, if as_kind == 0 { content(pack, all[root])? } else { given })]
+        let kind = if as_kind == 0 { all[root].kind } else { as_kind }
+        while let Some((i, data)) = todo.pop() {
+            let id = named(kind, data, wide)
+            names(kind, id, data, wide, ends, mut out.needs)?
+            out.which.push(i)
+            out.ids.push(id)
+            if keep { out.few.push(Whole { id: id, kind: kind, data: data }) }
+            let mut c = first[i]
+            while c >= 0 {
+                todo.push((c, store.patched(data, content(pack, all[c])?)?))
+                c = next[c]
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn kind_name(kind: Int) -> Str {
+    match kind {
+        1 => "commit",
+        2 => "tree",
+        3 => "blob",
+        _ => "tag",
+    }
+}
+
+fn named(kind: Int, data: Bytes, wide: Int) -> Bytes {
+    let head = "{kind_name(kind)} {data.len()}\0".to_bytes()
+    if wide == 32 { hash.sha256_new().update(head).update(data).finish() } else { hash.sha1_new().update(head).update(data).finish() }
+}
+
+// What an object cannot do without.
+pub fn names(kind: Int, id: Bytes, b: Bytes, wide: Int, ends: Map[Bytes, Bool], mut out: Map[Bytes, Bool]) -> Result[(), Str] {
+    let bad = "{kind_name(kind)} {hex.encode(id)} is damaged"
+    if kind == 2 {
+        let mut i = 0
+        while i < b.len() {
+            let module = b[i] == 49 && b.len() > i + 1 && b[i + 1] == 54
+            while i < b.len() && b[i] != 0 { i = i + 1 }
+            if i + 1 + wide > b.len() { return Err(bad) }
+            if !module { out[b.slice(i + 1, i + 1 + wide)] = true }
+            i = i + 1 + wide
+        }
+        return Ok(())
+    }
+    if kind == 3 { return Ok(()) }
+    let mut i = 0
+    let first = if kind == 1 { "tree " } else { "object " }
+    if b.len() < first.len() || b.slice(0, first.len()).to_str() != first { return Err(bad) }
+    let to = store.unhex(b, first.len(), wide)
+    if to.is_empty() { return Err(bad) }
+    out[to] = true
+    if kind == 4 || ends.contains(id) { return Ok(()) }
+    i = 6 + wide * 2
+    while i + 8 + wide * 2 <= b.len() && b.slice(i, i + 7).to_str() == "parent " {
+        let p = store.unhex(b, i + 7, wide)
+        if p.is_empty() { return Err(bad) }
+        out[p] = true
+        i = i + 8 + wide * 2
+    }
+    Ok(())
+}
+
+// Keeps a pack that was looked through: few objects each in a file of its own,
+// as git does, and more with an index beside them.
+pub fn keep(t: Taken, w: write.Where) -> Result[(), Str] {
+    if t.few.len() == t.ids.len() {
+        // what is named by others goes first
+        for kind in [3, 2, 1, 4] {
+            for o in t.few {
+                if o.kind == kind {
+                    let _ = write.object(w, kind_name(kind), o.data)?
+                }
+            }
+        }
+        return Ok(())
+    }
+    let name = "objects/pack/pack-{hex.encode(t.pack.slice(t.pack.len() - t.wide, t.pack.len()))}"
+    // the pack first: git looks for the index
+    write.beside(w, "{name}.pack", t.pack)?
+    write.beside(w, "{name}.idx", t.index())
+}
+
+fn index(self: Taken) -> Bytes {
+    let order = (0..<self.ids.len()).map(|i| (self.ids[i], i)).sort_by(|x| x.0).map(|x| x.1)
+    let mut out = bytes([0xff, 0x74, 0x4f, 0x63, 0, 0, 0, 2])
+    let mut counts = (0..<256).map(|_| 0)
+    for id in self.ids { counts[id[0]] = counts[id[0]] + 1 }
+    let mut n = 0
+    for c in counts {
+        n = n + c
+        four(mut out, n)
+    }
+    for i in order { out.push_all(self.ids[i]) }
+    for i in order { four(mut out, self.sums[i]) }
+    let mut far: List[Int] = []
+    for i in order {
+        if self.starts[i] < 0x8000_0000 { four(mut out, self.starts[i]) } else {
+            four(mut out, 0x8000_0000 + far.len())
+            far.push(self.starts[i])
+        }
+    }
+    for at in far {
+        four(mut out, at >> 32)
+        four(mut out, at & 0xffff_ffff)
+    }
+    out.push_all(self.pack.slice(self.pack.len() - self.wide, self.pack.len()))
+    out.push_all(sum(out, self.wide))
+    out
+}
+
+fn four(mut out: Bytes, n: Int) {
+    for shift in [24, 16, 8, 0] { out.push(n >> shift & 255) }
+}
+
+// ---------- one to be sent ----------
+
+// An object to go, and one like it that the other side has, or gets before it.
+pub struct Going {
+    pub id: Bytes,
+    pub like: Bytes,
+}
+
+// A pack of these objects. What is a change to another one in a pack here goes
+// as that, when both go.
+pub fn make(from: store.Store, all: List[Going]) -> Result[Bytes, Str] {
+    let wide = from.wide
+    let mut s = from.fork()
+    let goes = map(all.map(|g| (g.id, true)))
+    let mut layouts: Map[Int, store.Layout] = map()
+    // to know where all is in a pack takes longer than to pack a few again
+    if all.len() >= 200 {
+        let mut asked: Map[Int, Int] = map()
+        for g in all {
+            let (pack, _) = s.find(g.id)
+            if pack >= 0 { asked[pack] = (asked.get(pack) ?? 0) + 1 }
+        }
+        for (pack, n) in asked.entries() {
+            if n >= 100 { layouts[pack] = s.layout(pack)? }
+        }
+    }
+    // how many changes it takes to get to each
+    let mut deep: Map[Bytes, Int] = map()
+    let mut plan: List[Going] = []
+    for g in all {
+        let far = if g.like.is_empty() { 0 } else { (deep.get(g.like) ?? 0) + 1 }
+        let use_it = far > 0 && far < 50
+        deep[g.id] = if use_it { far } else { 0 }
+        plan.push(if use_it { g } else { { g with like: bytes([]) } })
+    }
+    let shared = s
+    let parts = group g {
+        for piece in plan.chunks(((plan.len() + 31) / 32).max(8)) {
+            g.go(|| {
+                let mut mine = shared.fork()
+                let mut out = bytes([])
+                for one in piece { put(mut mine, layouts, goes, one, mut out)? }
+                Ok(out)
+            })
+        }
+    }
+    let mut out = "PACK".to_bytes()
+    four(mut out, 2)
+    four(mut out, all.len())
+    for p in parts { out.push_all(p?) }
+    out.push_all(sum(out, wide))
+    Ok(out)
+}
+
+fn put(mut s: store.Store, layouts: Map[Int, store.Layout], goes: Map[Bytes, Bool], g: Going, mut out: Bytes) -> Result[(), Str] {
+    let (pack, place) = s.find(g.id)
+    if pack >= 0 && let Some(l) = layouts.get(pack) {
+        let raw = s.raw(l, pack, place)?
+        // another pack may have the other one as a change to this
+        if raw.kind != 7 || goes.contains(raw.base) && s.find(raw.base).0 == pack {
+            begin(mut out, raw.kind, raw.size)
+            out.push_all(raw.base)
+            out.push_all(raw.data)
+            return Ok(())
+        }
+    }
+    let o = s.read(g.id)?
+    if pack < 0 && !g.like.is_empty() && o.data.len() > 50 && o.data.len() < 64 << 20 {
+        let base = s.read(g.like)?
+        if base.kind == o.kind && base.data.len() < 64 << 20 {
+            let change = change_from(base.data, o.data)
+            if change.len() < o.data.len() / 2 {
+                begin(mut out, 7, change.len())
+                out.push_all(g.like)
+                out.push_all(compress.zlib(change, 6))
+                return Ok(())
+            }
+        }
+    }
+    begin(mut out, o.kind, o.data.len())
+    out.push_all(compress.zlib(o.data, 6))
+    Ok(())
+}
+
+fn begin(mut out: Bytes, kind: Int, size: Int) {
+    let mut n = size >> 4
+    let mut c = kind << 4 | size & 15
+    while n > 0 {
+        out.push(c | 128)
+        c = n & 127
+        n = n >> 7
+    }
+    out.push(c)
+}
+
+fn length(mut out: Bytes, size: Int) {
+    let mut n = size
+    while n > 127 {
+        out.push(n & 127 | 128)
+        n = n >> 7
+    }
+    out.push(n)
+}
+
+// What makes `b` out of `a`: pieces to copy from it, and what is new.
+pub fn change_from(a: Bytes, b: Bytes) -> Bytes {
+    let mut out = bytes([])
+    length(mut out, a.len())
+    length(mut out, b.len())
+    let most = a.len().min(b.len())
+    let mut head = 0
+    while head + 8 <= most && a.i64_le(head) == b.i64_le(head) { head = head + 8 }
+    while head < most && a[head] == b[head] { head = head + 1 }
+    let mut tail = 0
+    while tail < most - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail = tail + 1 }
+    let end = b.len() - tail
+    copy(mut out, 0, head)
+    // every eighth place of what is left, by the eight bytes there
+    let mut known: Map[Int, Int] = map()
+    let mut i = head
+    if end - head >= 16 {
+        while i + 8 <= a.len() - tail {
+            if !known.contains(a.i64_le(i)) { known[a.i64_le(i)] = i }
+            i = i + 8
+        }
+    }
+    let mut new = head
+    i = head
+    while i + 16 <= end && !known.is_empty() {
+        let Some(at) = known.get(b.i64_le(i)) else {
+            i = i + 1
+            continue
+        }
+        let mut n = 8
+        while i + n < end && at + n < a.len() && a[at + n] == b[i + n] { n = n + 1 }
+        let mut back = 0
+        while i - back > new && at - back > 0 && a[at - back - 1] == b[i - back - 1] { back = back + 1 }
+        if n + back < 16 {
+            i = i + 1
+            continue
+        }
+        fresh(mut out, b, new, i - back)
+        copy(mut out, at - back, n + back)
+        i = i + n
+        new = i
+    }
+    fresh(mut out, b, new, end)
+    copy(mut out, a.len() - tail, tail)
+    out
+}
+
+fn fresh(mut out: Bytes, b: Bytes, from: Int, to: Int) {
+    let mut i = from
+    while i < to {
+        let n = (to - i).min(127)
+        out.push(n)
+        out.push_all(b.slice(i, i + n))
+        i = i + n
+    }
+}
+
+fn copy(mut out: Bytes, from: Int, size: Int) {
+    let mut at = from
+    let mut left = size
+    while left > 0 {
+        let n = left.min(65536)
+        let mut c = 128
+        let mut more = bytes([])
+        for k in 0..<4 {
+            let x = at >> (k * 8) & 255
+            if x != 0 {
+                c = c | 1 << k
+                more.push(x)
+            }
+        }
+        if n != 65536 {
+            for k in 0..<2 {
+                let x = n >> (k * 8) & 255
+                if x != 0 {
+                    c = c | 16 << k
+                    more.push(x)
+                }
+            }
+        }
+        out.push(c)
+        out.push_all(more)
+        at = at + n
+        left = left - n
+    }
+}
+
+test "a change that makes one of the other" {
+    let line = |i: Int| "line {i * 7919 % 1000} of it\n"
+    let a = (0..<9000).map(line).join("").to_bytes()
+    let b = ((5..<4000).map(line).join("") + "something new\n" + (6000..<9000).map(line).join("") + (100..<200).map(line).join("")).to_bytes()
+    let none = bytes([])
+    for (x, y) in [(a, b), (b, a), (a, a), (none, a), (a, none), ("abc".to_bytes(), "abd".to_bytes())] {
+        assert_eq(store.patched(x, change_from(x, y)), Ok(y))
+    }
+    assert(change_from(a, b).len() < 200)
+}
+
+test "a pack made and taken" (fs: virtual Fs) {
+    let _ = fs.make_dir("objects")
+    let w = write.Where { git: fs, shared: fs, wide: 20, has: |_| false, tag: "t", log: false }
+    let text = (0..<500).map(|i| "line {i}\n").join("")
+    let one = write.object(w, "blob", text.to_bytes()) ?? panic("one")
+    let two = write.object(w, "blob", "{text}more\n".to_bytes()) ?? panic("two")
+    let none = bytes([])
+    let all = [Going { id: one, like: none }, Going { id: two, like: one }]
+    let pack = make(store.open(fs, 20), all) ?? panic("make")
+    let t = take(pack, 20, 10, map()) ?? panic("take")
+    assert_eq(t.ids, [one, two])
+    assert_eq(t.few[1].data.len(), text.len() + 5)
+    let mut torn = pack
+    torn[20] = torn[20] ^ 1
+    assert(take(torn, 20, 10, map()).is_err())
+}

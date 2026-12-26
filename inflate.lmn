@@ -19,6 +19,8 @@ pub struct Inflater {
     dist_width: Int,
     // the tables hold the codes every fixed block has
     fixed: Bool,
+    // where the last stream that was read whole ended
+    pub end: Int,
 }
 
 struct Rest {
@@ -34,7 +36,7 @@ fn widest(size: Int) -> Int {
 
 pub fn new() -> Inflater {
     let rest = Rest { count: zeros(16), symbols: zeros(320) }
-    Inflater { lit: zeros(1 << 11), dist: zeros(1 << 9), lit_rest: rest, dist_rest: rest, lens: zeros(320), lit_width: 0, dist_width: 0, fixed: false }
+    Inflater { lit: zeros(1 << 11), dist: zeros(1 << 9), lit_rest: rest, dist_rest: rest, lens: zeros(320), lit_width: 0, dist_width: 0, fixed: false, end: 0 }
 }
 
 fn zeros(n: Int) -> List[Int] { (0..<n).map(|_| 0) }
@@ -313,6 +315,7 @@ pub fn inflate(mut self: Inflater, src: Bytes, start: Int, size: Int, part: Bool
     if pos + 4 > n { return Err(cut()) }
     out.truncate(size)
     if adler(out) != src.u32_be(pos).to_int() { return Err(bad()) }
+    self.end = pos + 4
     Ok(out)
 }
 

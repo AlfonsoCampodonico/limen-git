@@ -48,7 +48,7 @@ fn window() -> Int { 16384 }
 fn overlap() -> Int { 4096 }
 
 // The most one object may hold.
-fn most() -> Int { 1 << 30 }
+pub fn most() -> Int { 1 << 30 }
 
 pub fn open(git: Fs, wide: Int) -> Store {
     let mut s = Store { git: git, wide: wide, packs: [], z: inflate.new(), kept: map(), weight: 0, short: 0, folders: [] }
@@ -353,7 +353,7 @@ fn keep(mut self: Store, at: Int, o: Object) {
 }
 
 // A delta: pieces to copy from the base, and pieces of its own.
-fn patched(base: Bytes, change: Bytes) -> Result[Bytes, Str] {
+pub fn patched(base: Bytes, change: Bytes) -> Result[Bytes, Str] {
     let bad = "a pack holds a change that does not fit"
     let (from, after) = number(change, 0)
     let (to, start) = number(change, after)
@@ -421,6 +421,83 @@ fn number(b: Bytes, at: Int) -> (Int, Int) {
         if c < 128 { break }
     }
     (n, i)
+}
+
+// An object as a pack has it, to go into another one as it is.
+pub struct Raw {
+    // 1 to 4, or 7 for a change to `base`
+    pub kind: Int,
+    pub size: Int,
+    pub base: Bytes,
+    // compressed
+    pub data: Bytes,
+}
+
+// Where the objects of a pack are: by where each starts, where the next one
+// does and what it is called.
+pub struct Layout {
+    at: Map[Int, (Int, Bytes)],
+}
+
+pub fn layout(self: Store, pack: Int) -> Result[Layout, Str] {
+    let p = self.packs[pack]
+    let wide = self.wide
+    let b = (self.git.read("{p.path}.idx").map_error(|e| e.message())?).to_bytes()
+    let places = 1032 + p.count * (wide + 4)
+    if b.len() < places + p.count * 4 { return Err("{p.path}.idx is damaged") }
+    let mut all: List[(Int, Int)] = []
+    for i in 0..<p.count {
+        let mut at = b.u32_be(places + i * 4).to_int()
+        if at >= 0x8000_0000 {
+            let far = places + p.count * 4 + (at - 0x8000_0000) * 8
+            if far + 8 > b.len() { return Err("{p.path}.idx is damaged") }
+            at = b.i64_be(far)
+        }
+        all.push((at, i))
+    }
+    all = all.sort()
+    let mut out: Map[Int, (Int, Bytes)] = map()
+    for (k, (at, i)) in all.with_index() {
+        out[at] = (if k + 1 < all.len() { all[k + 1].0 } else { p.size - wide }, b.slice(1032 + i * wide, 1032 + i * wide + wide))
+    }
+    Ok(Layout { at: out })
+}
+
+pub fn raw(self: Store, l: Layout, pack: Int, place: Int) -> Result[Raw, Str] {
+    let p = self.packs[pack]
+    let bad = "{p.path} is damaged"
+    let Some((end, _)) = l.at.get(place) else { return Err(bad) }
+    let b = self.git.read_at("{p.path}.pack", place, end - place).map_error(|e| e.message())?
+    if b.len() < end - place || b.is_empty() { return Err(bad) }
+    let mut i = 1
+    let mut c = b[0]
+    let kind = c >> 4 & 7
+    let mut size = c & 15
+    let mut shift = 4
+    while c >= 128 && shift < 60 && i < b.len() {
+        c = b[i]
+        size = size | (c & 127) << shift
+        shift = shift + 7
+        i = i + 1
+    }
+    let mut base = bytes([])
+    if kind == 6 && i < b.len() {
+        c = b[i]
+        i = i + 1
+        let mut back = c & 127
+        while c >= 128 && back < 1 << 50 && i < b.len() {
+            c = b[i]
+            i = i + 1
+            back = (back + 1) << 7 | c & 127
+        }
+        let Some((_, id)) = l.at.get(place - back) else { return Err(bad) }
+        base = id
+    } else if kind == 7 {
+        base = b.slice(i, (i + self.wide).min(b.len()))
+        i = i + self.wide
+    }
+    if i > b.len() { return Err(bad) }
+    Ok(Raw { kind: if kind == 6 { 7 } else { kind }, size: size, base: base, data: b.slice(i, b.len()) })
 }
 
 // ---------- names ----------

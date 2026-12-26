@@ -1,0 +1,401 @@
+// Talks to the repository at the other end of a remote, as git does: over
+// https with curl, and over ssh, or with a folder on this machine, with the
+// two programs git has for the far side. Whatever is said is written here;
+// they only carry it. Each question is a call of its own, with the answer in
+// a file, as a pack can be large.
+//
+// How it is said: gitprotocol-common(5), gitprotocol-http(5) and
+// gitprotocol-v2(5).
+use config
+
+pub struct Far {
+    // how it is written in the settings, and without a password, to be shown
+    pub url: Str,
+    pub shown: Str,
+    way: Way,
+    // http and https: what others are to be asked for a login with
+    scheme: Str,
+    // with its port
+    host: Str,
+    user: Str,
+    path: Str,
+    // which of the helpers knows the login, once one was asked for
+    login: Int,
+}
+
+enum Way {
+    Http,
+    Ssh,
+    Here,
+}
+
+// What it takes to ask.
+pub struct Line {
+    pub exec: Exec,
+    // where the questions and answers are put, and its whole path
+    pub at: Fs,
+    pub path: Str,
+    pub tag: Str,
+    pub settings: List[config.Entry],
+    pub env: Env,
+    // a file of the disk by its whole path, "" for none
+    pub read: fn(Str) -> Str,
+}
+
+// Where a remote is, from how it is written.
+pub fn far(url: Str) -> Result[Far, Str] {
+    let of = |way: Way, scheme: Str, host: Str, user: Str, path: Str, shown: Str| Far { url: url, shown: shown, way: way, scheme: scheme, host: host, user: user, path: path, login: -1 }
+    if url.to_bytes().to_list().any(|c| c < 32 || c == 127) { return Err("the address of the remote has characters in it that none can have") }
+    for scheme in ["https", "http", "ssh", "git+ssh", "ssh+git"] {
+        if !url.starts_with("{scheme}://") { continue }
+        let rest = url.slice(scheme.len() + 3, url.len())
+        let k = rest.index_of("/") ?? rest.len()
+        let (whole, path) = (rest.slice(0, k), rest.slice(k, rest.len()))
+        let a = whole.last_index_of("@") ?? -1
+        let host = whole.slice(a + 1, whole.len())
+        let user = whole.slice(0, a.max(0))
+        if host == "" || host.starts_with("-") || user.starts_with("-") || path.len() < 2 { return Err("{hidden(url)} is not the address of a repository") }
+        // the other side could take it for an option
+        if path.starts_with("/-") && !scheme.starts_with("http") { return Err("{hidden(url)} is not the address of a repository") }
+        if scheme.starts_with("http") { return Ok(of(Http, scheme, host, user, path, "{scheme}://{host}{path}")) }
+        return Ok(of(Ssh, "ssh", host, user, if path.starts_with("/~") { path.slice(1, path.len()) } else { path }, "{scheme}://{host}{path}"))
+    }
+    if url.starts_with("file://") { return Ok(of(Here, "", "", "", url.slice(7, url.len()), url)) }
+    if url.contains("://") || url.contains("::") { return Err("{hidden(url)}: only https, ssh and folders are known here: use git for it") }
+    // host:path, unless a slash comes first
+    let colon = url.index_of(":") ?? -1
+    if colon > 0 && !url.slice(0, colon).contains("/") {
+        let who = url.slice(0, colon)
+        let a = who.last_index_of("@") ?? -1
+        let (host, user) = (who.slice(a + 1, who.len()), who.slice(0, a.max(0)))
+        if host == "" || host.starts_with("-") || user.starts_with("-") || colon + 1 == url.len() || url.slice(colon + 1, colon + 2) == "-" { return Err("{url} is not the address of a repository") }
+        return Ok(of(Ssh, "", host, user, url.slice(colon + 1, url.len()), url.slice(a + 1, url.len())))
+    }
+    if url == "" { return Err("the remote has no address") }
+    Ok(of(Here, "", "", "", url, url))
+}
+
+fn hidden(url: Str) -> Str {
+    let from = (url.index_of("://") ?? -3) + 3
+    let end = from + (url.slice(from, url.len()).index_of("/") ?? (url.len() - from))
+    let a = url.slice(0, end).last_index_of("@") ?? -1
+    if a < from { url } else { url.slice(0, from) + url.slice(a + 1, url.len()) }
+}
+
+// Whether a folder of this machine is asked, which can be written from another.
+pub fn is_here(self: Far) -> Bool { self.way == Here }
+
+// Whether an answer is to the question alone, with no refs before it.
+pub fn is_web(self: Far) -> Bool { self.way == Http }
+
+pub fn path_of(self: Far) -> Str { self.path }
+
+pub fn at_path(self: Far, path: Str) -> Far { { self with path: path } }
+
+// ---------- lines ----------
+
+// A line as both sides write them: how long it is, and then it.
+pub fn say(mut out: Bytes, text: Str) {
+    let n = text.len() + 4
+    let digits = "0123456789abcdef"
+    for shift in [12, 8, 4, 0] { out.push_all(digits.slice(n >> shift & 15, (n >> shift & 15) + 1).to_bytes()) }
+    out.push_all(text.to_bytes())
+}
+
+pub fn flush(mut out: Bytes) { out.push_all("0000".to_bytes()) }
+
+pub fn apart(mut out: Bytes) { out.push_all("0001".to_bytes()) }
+
+pub struct Lines {
+    b: Bytes,
+    pub at: Int,
+}
+
+pub enum Said {
+    Text(Bytes),
+    // the end of a part, 0, 1 or 2
+    End(Int),
+    // there is no more
+    Over,
+}
+
+pub fn lines(b: Bytes) -> Lines { Lines { b: b, at: 0 } }
+
+pub fn next(mut self: Lines) -> Result[Said, Str] {
+    let at = self.at
+    if at >= self.b.len() { return Ok(Over) }
+    if at + 4 > self.b.len() { return Err(cut()) }
+    let mut n = 0
+    for i in at..<at + 4 {
+        let c = self.b[i]
+        let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return Err("the remote does not answer as git does") }
+        n = n << 4 | d
+    }
+    if n < 4 {
+        self.at = at + 4
+        return Ok(End(n))
+    }
+    if at + n > self.b.len() { return Err(cut()) }
+    self.at = at + n
+    Ok(Text(self.b.slice(at + 4, at + n)))
+}
+
+fn cut() -> Str { "the remote stopped in the middle of its answer" }
+
+// The text of a line, without the end of it.
+pub fn text(b: Bytes) -> Str {
+    let t = b.to_str()
+    if t.ends_with("\n") { t.slice(0, t.len() - 1) } else { t }
+}
+
+// What the remote has to say to a person, without what a terminal would take
+// for commands.
+pub fn plain(b: Bytes) -> Str {
+    let mut out = bytes([])
+    for c in b.to_list() {
+        if c >= 32 && c != 127 || c == 10 || c == 9 { out.push(c) } else if c == 13 { out.push(10) }
+    }
+    out.to_str()
+}
+
+// ---------- asking ----------
+
+// What git's own programs beside it are called by, where git has them.
+pub fn finds() -> Str {
+    let more = [
+        "/usr/lib/git-core",
+        "/usr/libexec/git-core",
+        "/opt/homebrew/opt/git/libexec/git-core",
+        "/usr/local/opt/git/libexec/git-core",
+        "/usr/local/libexec/git-core",
+        "/Library/Developer/CommandLineTools/usr/libexec/git-core",
+        "/Applications/Xcode.app/Contents/Developer/usr/libexec/git-core",
+    ]
+    "PATH=\"$PATH:{more.join(":")}\"; export PATH\n"
+}
+
+// Asks `git-upload-pack` or `git-receive-pack` at the other end, and gives all
+// it answers. With `first`, for what it says before it is asked anything;
+// `new` is for version 2.
+pub fn ask(self: Line, mut to: Far, service: Str, question: Bytes, first: Bool, new: Bool) -> Result[Bytes, Str] {
+    let (put, got, more) = ("limen_ask_{self.tag}", "limen_got_{self.tag}", "limen_say_{self.tag}")
+    defer {
+        for name in [put, got, more] {
+            if self.at.exists(name) {
+                let _ = self.at.remove(name)
+            }
+        }
+    }
+    self.at.write(put, question.to_str()).map_error(|e| "{put}: {e.message()}")?
+    self.at.write(got, "").map_error(|e| "{got}: {e.message()}")?
+    match to.way {
+        Http => self.over_http(mut to, service, question.len(), first, new, put, got, more)?,
+        _ => self.over_pipe(to, service, new, put, got)?,
+    }
+    Ok((self.at.read(got).map_error(|e| "{got}: {e.message()}")?).to_bytes())
+}
+
+fn over_pipe(self: Line, to: Far, service: Str, new: Bool, put: Str, got: Str) -> Result[(), Str] {
+    let mut script = finds() + "in=$1; out=$2; shift 2\n"
+    if new { script = script + "GIT_PROTOCOL=version=2; export GIT_PROTOCOL\n" }
+    let mut args = ["{self.path}/{put}", "{self.path}/{got}"]
+    if to.way == Here {
+        script = script + "exec \"$@\" < \"$in\" > \"$out\""
+        args = args + ["git-{service}", to.path]
+    } else {
+        let mut own = self.env.get("GIT_SSH_COMMAND") ?? ""
+        if own == "" { own = config.get(self.settings, "core", "", "sshcommand") }
+        let one = self.env.get("GIT_SSH") ?? ""
+        script = script + if own != "" { "{own} \"$@\"" } else if one != "" { "exec \"$GIT_SSH\" \"$@\"" } else { "exec ssh \"$@\"" } + " < \"$in\" > \"$out\""
+        if new { args = args + ["-o", "SendEnv=GIT_PROTOCOL"] }
+        let mut host = to.host
+        // only an address with ssh:// before it can have a port
+        if to.scheme != "" && let Some(k) = host.last_index_of(":") && !host.ends_with("]") {
+            args = args + ["-p", host.slice(k + 1, host.len())]
+            host = host.slice(0, k)
+        }
+        if host.starts_with("[") && host.ends_with("]") { host = host.slice(1, host.len() - 1) }
+        args.push(if to.user != "" { "{to.user}@{host}" } else { host })
+        args.push("git-{service} '{to.path.replace("'", "'\\''")}'")
+    }
+    let done = self.run(script, args)?
+    // one that spoke the older way and could not read the question has said
+    // what is wanted all the same
+    if done.code != 0 && self.at.info(got).map(|i| i.size == 0) ?? true {
+        let why = plain(done.stderr.to_bytes()).trim()
+        return Err(if why == "" { "{to.shown} cannot be reached" } else { "{to.shown}: {why}" })
+    }
+    Ok(())
+}
+
+pub fn run(self: Line, script: Str, args: List[Str]) -> Result[ProcessOutput, Str] {
+    self.exec.run("sh", ["-c", script, "sh"] + args).map_error(|e| "sh: {e.message()}")
+}
+
+fn over_http(self: Line, mut to: Far, service: Str, size: Int, first: Bool, new: Bool, put: Str, got: Str, more: Str) -> Result[(), Str] {
+    let base = "{to.scheme}://{to.host}{trimmed(to.path)}"
+    let mut say = ["silent", "show-error", "netrc-optional", "connect-timeout = 60", "user-agent = \"git/2.50.0 (limen-git)\"", "output = {quoted("{self.path}/{got}")}", "write-out = \"%\{http_code} %\{url_effective}\"", "proto = \"=http,https\"", "header = \"Accept-Encoding: identity\""]
+    if new { say.push("header = \"Git-Protocol: version=2\"") }
+    if first {
+        say = say + ["location", "url = {quoted("{base}/info/refs?service=git-{service}")}"]
+    } else {
+        say = say + ["url = {quoted("{base}/git-{service}")}", "data-binary = {quoted("@{self.path}/{put}")}", "header = \"Content-Type: application/x-git-{service}-request\"", "header = \"Accept: application/x-git-{service}-result\"", "header = \"Expect:\""]
+    }
+    if !config.yes(self.set("http", base, "sslverify") ?? "true") { return Err("http.sslVerify is off for {to.shown}, which is not done here: use git for it") }
+    for (key, name) in [("sslcainfo", "cacert"), ("sslcert", "cert"), ("sslkey", "key"), ("proxy", "proxy")] {
+        if let Some(v) = self.set("http", base, key) && v != "" { say.push("{name} = {quoted(v)}") }
+    }
+    let mut own: List[Str] = []
+    for e in self.settings {
+        if e.section == "http" && e.key == "extraheader" && (e.name == "" || fits(e.name, base)) {
+            if e.value == "" { own = [] } else { own.push("header = {quoted(e.value)}") }
+        }
+    }
+    let pass = to.user.index_of(":")
+    if let Some(_) = pass { own.push("user = {quoted(unescaped(to.user))}") }
+    // what is secret in there is from settings that are no more secret
+    self.at.write(more, (say + own).join("\n") + "\n").map_error(|e| "{more}: {e.message()}")?
+
+    let mut done = ProcessOutput { code: 0, stdout: "401 ", stderr: "" }
+    // where a login was asked for before, all is not sent once for nothing
+    if to.login < 0 { done = self.run("{finds()}exec curl -q -K \"$1\"", ["{self.path}/{more}"])? }
+    if done.code == 0 && done.stdout.starts_with("401 ") && pass.is_none() {
+        // what a helper says goes from it to curl alone
+        for (k, helper) in self.helpers(base).with_index() {
+            if k < to.login { continue }
+            let script = finds() + "printf '%s\\n' \"$2\" '' | \{ {helper} get; } | sed 's/[\"\\\\]/\\\\&/g' | \{ u=; p=; while IFS= read -r l; do case \"$l\" in username=*) u=\"$\{l#*=}\";; password=*) p=\"$\{l#*=}\";; esac; done; if [ -n \"$p\" ]; then printf 'user = \"%s:%s\"\\n' \"$u\" \"$p\"; fi; } | curl -q -K \"$1\" -K -"
+            let mut about = "protocol={to.scheme}\nhost={to.host}"
+            if config.yes(self.set("credential", base, "usehttppath") ?? "") { about = "{about}\npath={to.path.slice(1, to.path.len())}" }
+            let user = if to.user != "" { unescaped(to.user) } else { self.set("credential", base, "username") ?? "" }
+            if user != "" && !user.contains("\n") { about = "{about}\nusername={user}" }
+            done = self.run(script, ["{self.path}/{more}", about])?
+            if done.code != 0 || !done.stdout.starts_with("401 ") {
+                to.login = k
+                break
+            }
+        }
+    }
+    if done.code != 0 { return Err("{to.shown}: {plain(done.stderr.to_bytes()).trim()}") }
+    let code = done.stdout.slice(0, 3)
+    if code != "200" {
+        return Err(match code {
+            "401" => "{to.shown} wants a login, and there is none that it takes: `gh auth login` or git itself can save one",
+            "403" => "{to.shown} does not let this login in (403)",
+            "404" => "{to.shown} is not there, or not for this login to see (404)",
+            _ => "{to.shown} answers with {code}",
+        })
+    }
+    // where it was sent on to is where the rest is asked
+    if first && let Some(k) = done.stdout.index_of("/info/refs?service=") {
+        let there = done.stdout.slice(4, k)
+        if there != base {
+            let next = far(there)?
+            if to.scheme == "https" && next.scheme != "https" { return Err("{to.shown} sends on to {next.shown}, which is not safe") }
+            to = { next with url: to.url, user: if next.host == to.host { to.user } else { "" }, login: if next.host == to.host { to.login } else { -1 } }
+        }
+    }
+    Ok(())
+}
+
+fn trimmed(path: Str) -> Str {
+    if path.ends_with("/") { trimmed(path.slice(0, path.len() - 1)) } else { path }
+}
+
+// As a file of curl's settings has a value.
+fn quoted(text: Str) -> Str { "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ") + "\"" }
+
+// `%40` and the like in a name.
+fn unescaped(text: Str) -> Str {
+    let b = text.to_bytes()
+    let mut out = bytes([])
+    let mut i = 0
+    while i < b.len() {
+        if b[i] == 37 && i + 2 < b.len() && let Some(n) = hex_of(b[i + 1], b[i + 2]) {
+            out.push(n)
+            i = i + 3
+        } else {
+            out.push(b[i])
+            i = i + 1
+        }
+    }
+    out.to_str()
+}
+
+fn hex_of(a: Int, b: Int) -> Option[Int] {
+    let one = |c: Int| if c >= 48 && c <= 57 { c - 48 } else if c | 32 >= 97 && c | 32 <= 102 { (c | 32) - 87 } else { 16 }
+    if one(a) > 15 || one(b) > 15 { None } else { Some(one(a) * 16 + one(b)) }
+}
+
+// The last word on a setting that can be for some addresses alone.
+fn set(self: Line, section: Str, url: Str, key: Str) -> Option[Str] {
+    let mut found: Option[Str] = None
+    let mut long = -1
+    for e in self.settings {
+        if e.section != section || e.key != key { continue }
+        let n = if e.name == "" { 0 } else if fits(e.name, url) { e.name.len() } else { continue }
+        if n >= long {
+            found = Some(e.value)
+            long = n
+        }
+    }
+    found
+}
+
+// Whether a setting for an address is for this one.
+fn fits(some: Str, url: Str) -> Bool {
+    let some = trimmed(hidden(some))
+    url == some || url.starts_with("{some}/")
+}
+
+// The commands that a login can be had from.
+fn helpers(self: Line, url: Str) -> List[Str] {
+    let mut all = self.settings
+    if !config.yes(self.env.get("GIT_CONFIG_NOSYSTEM") ?? "") {
+        // what the git of a Mac brings along says to ask the keychain, before
+        // what a person has set
+        for path in ["/opt/homebrew/etc/gitconfig", "/usr/local/etc/gitconfig", "/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig", "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig"] {
+            let own = config.parse((self.read)(path))
+            if own.any(|e| e.section == "credential" && e.key == "helper") {
+                all = own + all
+                break
+            }
+        }
+    }
+    let mut out: List[Str] = []
+    for e in all {
+        if e.section != "credential" || e.key != "helper" || e.name != "" && !fits(e.name, url) { continue }
+        if e.value == "" { out = [] } else if e.value.starts_with("!") { out.push(e.value.slice(1, e.value.len())) } else if e.value.starts_with("/") { out.push(e.value) } else {
+            // the one for the Mac's keychain opens itself by the name it was
+            // called by, so that has to be all of its path
+            let k = e.value.index_of(" ") ?? e.value.len()
+            out.push("\"$(command -v git-credential-{e.value.slice(0, k)})\"{e.value.slice(k, e.value.len())}")
+        }
+    }
+    out
+}
+
+test "addresses" {
+    let a = far("https://me:pw@example.com:8443/a/b.git") ?? panic("")
+    assert_eq((a.host, a.user, a.path, a.shown), ("example.com:8443", "me:pw", "/a/b.git", "https://example.com:8443/a/b.git"))
+    let b = far("git@github.com:a/b.git") ?? panic("")
+    assert_eq((b.host, b.user, b.path, b.shown), ("github.com", "git", "a/b.git", "github.com:a/b.git"))
+    assert_eq((far("ssh://git@h:22/~me/x") ?? panic("")).path, "~me/x")
+    assert_eq((far("./a:b") ?? panic("")).path, "./a:b")
+    for bad in ["h:-x", "ssh://-oProxyCommand=x/a", "-oProxyCommand=x:a", "git://h/a", "ext::sh -c x", "https://h", ""] { assert(far(bad).is_err()) }
+    assert(fits("https://github.com", "https://github.com/a"))
+    assert(!fits("https://github.com", "https://github.com.evil.org/a"))
+    assert_eq(unescaped("a%40b%"), "a@b%")
+}
+
+test "lines" {
+    let mut b = bytes([])
+    say(mut b, "hello\n")
+    flush(mut b)
+    assert_eq(b.to_str(), "000ahello\n0000")
+    let mut l = lines(b)
+    assert_eq(l.next(), Ok(Text("hello\n".to_bytes())))
+    assert_eq(l.next(), Ok(End(0)))
+    assert_eq(l.next(), Ok(Over))
+    let mut short = lines("00".to_bytes())
+    assert(short.next().is_err())
+}
