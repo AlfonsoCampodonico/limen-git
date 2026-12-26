@@ -27,7 +27,7 @@ top = os.path.realpath(tempfile.mkdtemp(prefix="writes"))
 home = os.path.join(top, "home")
 os.mkdir(home)
 with open(os.path.join(home, ".gitconfig"), "w") as f:
-    f.write('[user]\n\tname = "Ann O. Nymous, "\n[include]\n\tpath = more\n[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n')
+    f.write('[user]\n\tname = "Ann O. Nymous, "\n[include]\n\tpath = more\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n')
 with open(os.path.join(home, "more"), "w") as f:
     f.write("[user]\n\temail = ann@example.com\n")
 base = {"PATH": os.environ["PATH"], "HOME": home, "GIT_CONFIG_NOSYSTEM": "1", "TZ": "UTC", "LC_ALL": "C"}

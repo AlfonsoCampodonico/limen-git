@@ -25,7 +25,7 @@ top = os.path.realpath(tempfile.mkdtemp(prefix="merges"))
 home = os.path.join(top, "home")
 os.mkdir(home)
 with open(os.path.join(home, ".gitconfig"), "w") as f:
-    f.write("[user]\n\tname = Ann\n\temail = ann@example.com\n[advice]\n\tdetachedHead = false\n")
+    f.write("[user]\n\tname = Ann\n\temail = ann@example.com\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[advice]\n\tdetachedHead = false\n")
     if seed % 4 == 1:
         f.write("[merge]\n\tconflictStyle = diff3\n")
     if seed % 5 == 1:
@@ -36,6 +36,7 @@ with open(os.path.join(home, ".gitconfig"), "w") as f:
             f.write('[filter "lfs"]\n\tprocess = git-lfs filter-process\n\trequired = true\n')
 base = {"PATH": os.environ["PATH"], "HOME": home, "GIT_CONFIG_NOSYSTEM": "1", "TZ": "UTC", "LC_ALL": "C", "GIT_EDITOR": "true"}
 clock = 1700000000
+touched = 1600000000
 mine, theirs = os.path.join(top, "mine"), os.path.join(top, "theirs")
 counts = {}
 why = []
@@ -108,6 +109,17 @@ def edit(text):
     return "".join(lines)
 
 
+def touch():
+    """Has all files look changed. Whether git takes one for as it was hangs on
+    the moment it was written at, and so whether it gets other line ends."""
+    global touched
+    touched += 1
+    for w in mine, theirs:
+        for p in files():
+            if os.path.lexists(os.path.join(w, p)):
+                os.utime(os.path.join(w, p), (touched, touched), follow_symlinks=False)
+
+
 def grow():
     """Some changes and a commit, the same in both."""
     if seed >= 100 and rng.random() < 0.2:
@@ -145,6 +157,8 @@ def grow():
             if seed >= 100 and rng.random() < 0.3:
                 text = rng.choice([text.replace("\r\n", "\n"), text.replace("\r\n", "\n").replace("\n", "\r\n"), text + "$Id$\n"])
             write(p, text)
+    if seed >= 100:
+        touch()
     both("add", "-A")
     both("commit", "-qm", f"change {rng.randint(0, 99)}", "--allow-empty")
 
@@ -223,12 +237,16 @@ for n in range(rounds):
             was = b.stdout
             a, b = run(mine, tool, "merge", "--abort"), run(theirs, "git", "merge", "--abort")
             if seed >= 100 and b"not uptodate" in b.stderr:
+                # git gave up where this did not
+                shutil.copy(os.path.join(theirs, ".git/logs/HEAD"), os.path.join(mine, ".git/logs/HEAD"))
                 both("reset", "-q", "--hard")
             held("merge --abort of\n" + was.decode(), a, b)
         else:
             for p in set(files()):
                 if os.path.isfile(os.path.join(theirs, p)) and "<<<<<<<" in read(p):
                     write(p, re.sub(r"(?m)^(<<<<<<<|=======|>>>>>>>|\|\|\|\|\|\|\|).*\n", "", read(p)))
+            if seed >= 100:
+                touch()
             both("add", "-A")
             a, b = run(mine, tool, "commit"), run(theirs, "git", "commit")
             held("commit of a merge", a, b)
