@@ -284,7 +284,7 @@ pub fn disk(r: repo.Repo, index: index.Index, untracked: Bool) -> Result[Disk, S
     let mut fresh: List[Str] = []
     if untracked {
         let mut rules: Map[Str, ignore.Rules] = map()
-        rules[""] = with_own(ignore.none().with_file("", r.at.shared.read("info/exclude") ?? ""), work, "")
+        rules[""] = with_own(ignore.none().with_file("", r.reach.ignores).with_file("", r.at.shared.read("info/exclude") ?? ""), work, "")
         for (under, names) in strange.entries() {
             if names.is_empty() { continue }
             let own = rules_of(work, under, mut rules)
@@ -376,7 +376,7 @@ fn is_folder(work: Fs, path: Str) -> Bool { work.is_dir(path) && work.read_link(
 // The files at or under a path that git does not know, without those to be
 // ignored: `None` when the path itself is. Another repository is an error.
 pub fn fresh(r: repo.Repo, path: Str) -> Result[Option[List[Str]], Str] {
-    let mut rules = with_own(ignore.none().with_file("", r.at.shared.read("info/exclude") ?? ""), r.work, "")
+    let mut rules = with_own(ignore.none().with_file("", r.reach.ignores).with_file("", r.at.shared.read("info/exclude") ?? ""), r.work, "")
     let mut at = 0
     while let Some(k) = path.slice(at, path.len()).index_of("/") {
         let up = path.slice(0, at + k)

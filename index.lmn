@@ -165,6 +165,27 @@ pub fn says(self: Index, at: Int, mode: Int, size: Int, when: Int) -> Bool {
     self.data.u16_be(at + 40 + self.wide).to_int() < 0x1000 && self.mode(at) == mode && self.data.u32_be(at + 36).to_int() == size & 0xffff_ffff && self.modified(at) == when
 }
 
+// The file with a path: the first of its sides in a conflict.
+pub fn find(self: Index, path: Str) -> Option[Known] {
+    let k = self.pieces.partition_point(|p| self.path_of(p.at) <= path) - 1
+    if k < 0 { return None }
+    let mut at = self.pieces[k].at
+    for _ in 0..<self.pieces[k].count {
+        let (from, end, next) = self.path(at)
+        if end - from == path.len() && self.path_of(at) == path {
+            let (known, _) = self.entry(at)
+            return Some(known)
+        }
+        at = next
+    }
+    None
+}
+
+fn path_of(self: Index, at: Int) -> Str {
+    let (from, end, _) = self.path(at)
+    self.data.slice(from, end).to_str()
+}
+
 // Every file, in the order of paths.
 pub fn files(self: Index) -> List[Known] {
     let parts = group g {

@@ -175,9 +175,9 @@ fn named(self: Desk, given: List[Str], known: index.Index) -> Result[Option[Gath
         paths[path] = true
     }
     let mut todo: List[(Str, Option[changes.Change])] = []
-    for f in known.files() {
-        if paths.contains(f.path) {
-            paths.remove(f.path)
+    for path in paths.keys() {
+        if let Some(f) = known.find(path) {
+            paths.remove(path)
             todo.push((f.path, Some(changes.Change { path: f.path, how: "M", old: f.id, new: bytes([]), old_mode: f.mode, new_mode: write.file_mode(false), from: "", score: 0, dirty: false })))
         }
     }

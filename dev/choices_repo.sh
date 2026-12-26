@@ -69,6 +69,15 @@ refuses 'its own data' "is git's own" add .git/config
 git init -q nested; (cd nested; echo n > n; git add n; git commit -qm n); refuses 'a repository in it' 'repository of its own' add nested
 git config --unset core.autocrlf; rm -rf nested
 
+# what a person ignores everywhere
+rm x.big; printf '.DS_Store\n*.swp\n' > "$HOME/.config/git/ignore"; echo x > .DS_Store; echo x > a.swp; echo '!a.swp' > .gitignore
+"$tool" status > ../mine; git status --porcelain > ../git; cmp ../mine ../git && say 'ignored everywhere, in status'
+refuses 'ignored everywhere, by name' 'left out' add .DS_Store
+"$tool" add -A; [ "$(git diff --cached --name-only | tr '\n' ' ')" = '.gitignore a.swp dos ' ] && say 'and in add' || fail "$(git diff --cached --name-only)"
+printf 'a.swp\n' > "$HOME/mine"; rm .gitignore; git config core.excludesFile '~/mine'; git reset -q
+"$tool" status > ../mine; git status --porcelain > ../git; cmp ../mine ../git && say 'by core.excludesFile'
+git config --unset core.excludesFile; rm .DS_Store a.swp; echo x > x.big
+
 # worktrees
 git add -f x.big 2> /dev/null; git commit -qm big; refuses 'a filter in a worktree' 'filter `lfs`' worktree add ../b
 [ ! -e ../b ] && [ -z "$(git worktree list | sed 1d)" ] && [ -z "$(git branch --list b)" ] && say 'nothing left of it' || fail 'something was left'

@@ -152,7 +152,7 @@ fn look(b: Bytes) -> (Bool, Bool) {
 
 test "attributes" (fs: virtual Fs) {
     let _ = fs.make_dir("a")
-    let _ = fs.write(".gitattributes", "*.bin filter=lfs diff=lfs -text\n* text=auto\n*.png binary\n\"with space\" ident\n")
+    let _ = fs.write(".gitattributes", "* text=auto\n*.bin filter=lfs diff=lfs -text\n*.png binary\n\"with space\" ident\n")
     let _ = fs.write("a/.gitattributes", "*.bin -filter\n/x eol=lf\n")
     let mut a = Attributes { work: fs, first: [], last: [], folders: map(), auto: false, windows: false }
     let dos = "a\r\nb\r\n".to_bytes()

@@ -40,10 +40,17 @@ fn own_folder(env: Env) -> Str {
 }
 
 // The attributes a person has for all repositories.
-pub fn attributes(r: repo.Repo, env: Env, all: List[config.Entry]) -> Str {
-    let said = config.get(all, "core", "", "attributesfile")
-    let path = if said != "" { places.join(r.at.root, at_home(said, env.get("HOME") ?? "")) } else { "{own_folder(env)}/attributes" }
-    if path.starts_with("/") { file(r, path) ?? "" } else { "" }
+pub fn attributes(r: repo.Repo, env: Env, all: List[config.Entry]) -> Str { own(r, env, config.get(all, "core", "", "attributesfile"), "attributes") }
+
+// What a person ignores in all repositories.
+pub fn ignores(r: repo.Repo, env: Env, all: List[config.Entry]) -> Str { own(r, env, config.get(all, "core", "", "excludesfile"), "ignore") }
+
+// The file that a setting names, or the one git looks for without it.
+fn own(r: repo.Repo, env: Env, said: Str, usual: Str) -> Str {
+    let path = if said != "" {
+        places.join(if r.at.root == "" { r.at.git_path } else { r.at.root }, at_home(said, env.get("HOME") ?? ""))
+    } else { "{own_folder(env)}/{usual}" }
+    if path.starts_with("/") && path != "/{usual}" { file(r, path) ?? "" } else { "" }
 }
 
 fn at_home(path: Str, home: Str) -> Str {
