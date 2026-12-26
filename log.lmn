@@ -1,0 +1,166 @@
+// Commits as `git log` prints them.
+use hex
+use repo
+
+// Adds a commit to what is printed.
+pub fn write(mut out: Bytes, c: repo.Commit, brief: List[Str]) {
+    let b = c.text
+    out.push_all("commit {hex.encode(c.id)}\n".to_bytes())
+    if brief.len() > 1 { out.push_all("Merge: {brief.join(" ")}\n".to_bytes()) }
+    let end = head_end(b)
+    let mut i = 0
+    while i < end {
+        let stop = repo.line_end(b, i)
+        if b.slice(i, i + 7).to_str() == "author " {
+            let mut at = stop
+            while at > i && b[at - 1] != 62 { at = at - 1 }
+            out.push_all("Author: ".to_bytes())
+            out.push_all(b.slice(i + 7, at))
+            out.push_all("\nDate:   {date(repo.digits_at(b, at + 1), b.slice(at + 1, stop).to_str())}\n".to_bytes())
+            break
+        }
+        i = stop + 1
+    }
+    message(mut out, b, end + 1)
+}
+
+pub fn write_line(mut out: Bytes, c: repo.Commit, short: Str) {
+    out.push_all(short.to_bytes())
+    out.push(32)
+    // the first paragraph, as one line
+    let b = c.text
+    let mut i = head_end(b) + 1
+    let mut first = true
+    while i < b.len() {
+        let stop = repo.line_end(b, i)
+        let end = trimmed(b, i, stop)
+        if end == i {
+            if !first { break }
+        } else {
+            if !first { out.push(32) }
+            out.push_all(b.slice(i, end))
+            first = false
+        }
+        i = stop + 1
+    }
+    out.push(10)
+}
+
+// Where the empty line between a commit's head and its message is.
+fn head_end(b: Bytes) -> Int {
+    let mut i = 0
+    while i < b.len() {
+        if b[i] == 10 { return i }
+        i = repo.line_end(b, i) + 1
+    }
+    b.len()
+}
+
+fn trimmed(b: Bytes, from: Int, to: Int) -> Int {
+    let mut end = to
+    while end > from && is_space(b[end - 1]) { end = end - 1 }
+    end
+}
+
+fn is_space(c: Int) -> Bool { c == 32 || c >= 9 && c <= 10 || c == 13 }
+
+fn message(mut out: Bytes, b: Bytes, from: Int) {
+    let mut i = from
+    let mut empty = 0
+    let mut any = false
+    while i < b.len() {
+        let stop = repo.line_end(b, i)
+        let end = trimmed(b, i, stop)
+        if end == i {
+            // not at the start or the end
+            empty = empty + 1
+        } else {
+            if !any {
+                out.push(10)
+                empty = 0
+            }
+            any = true
+            while empty > 0 {
+                out.push_all("    \n".to_bytes())
+                empty = empty - 1
+            }
+            out.push_all("    ".to_bytes())
+            line(mut out, b, i, end)
+            out.push(10)
+        }
+        i = stop + 1
+    }
+}
+
+// A line with its tabs as spaces up to the next eighth column.
+fn line(mut out: Bytes, b: Bytes, from: Int, to: Int) {
+    let mut start = from
+    while let Some(at) = tab(b, start, to) {
+        let mut column = 0
+        for i in start..<at {
+            // the bytes that go on with a character are not another one
+            if b[i] < 128 || b[i] >= 192 { column = column + 1 }
+        }
+        out.push_all(b.slice(start, at))
+        for _ in 0..<8 - column % 8 { out.push(32) }
+        start = at + 1
+    }
+    out.push_all(b.slice(start, to))
+}
+
+fn tab(b: Bytes, from: Int, to: Int) -> Option[Int] {
+    let mut i = from
+    while i + 8 <= to {
+        let x = b.i64_le(i) ^ 0x0909090909090909
+        if (x -% 0x0101010101010101) & ~x & (1 << 63 | 0x0080808080808080) != 0 { break }
+        i = i + 8
+    }
+    while i < to {
+        if b[i] == 9 { return Some(i) }
+        i = i + 1
+    }
+    None
+}
+
+// `Thu Jan 1 01:00:00 1970 +0100`, from seconds and text that ends in a zone.
+fn date(time: Int, text: Str) -> Str {
+    let zone = text.slice(text.len() - 5, text.len())
+    let z = zone.slice(1, 5).parse_int() ?? 0
+    let off = (z / 100 * 60 + z % 100) * if zone.starts_with("-") { -60 } else { 60 }
+    let t = time + off
+    let mut days = t / 86400
+    let mut s = t % 86400
+    if s < 0 {
+        s = s + 86400
+        days = days - 1
+    }
+    let (y, m, d) = civil(days)
+    let day = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days % 7 + 7) % 7]
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m - 1]
+    "{day} {month} {d} {two(s / 3600)}:{two(s / 60 % 60)}:{two(s % 60)} {y} {zone}"
+}
+
+fn two(n: Int) -> Str {
+    if n < 10 { "0{n}" } else { "{n}" }
+}
+
+// The year, month and day of a day since 1970.
+fn civil(days: Int) -> (Int, Int, Int) {
+    // years that start in March, so that a leap day comes last
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+test "dates" for (time, zone, want) in [
+    (0, "0 +0000", "Thu Jan 1 00:00:00 1970 +0000"),
+    (951782400, "951782400 +0130", "Tue Feb 29 01:30:00 2000 +0130"),
+    (1735689599, "1735689599 -0800", "Tue Dec 31 15:59:59 2024 -0800"),
+] {
+    assert_eq(date(time, zone), want)
+}

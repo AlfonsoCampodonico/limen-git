@@ -1,0 +1,304 @@
+// A repository: where its branches are, its commits, and the walk from one to
+// those before it.
+use hex
+use store
+
+pub struct Repo {
+    // the folder of the files, and `.git` in it
+    pub work: Fs,
+    pub git: Fs,
+    pub store: store.Store,
+    pub wide: Int,
+    ahead: Ahead,
+}
+
+// Commits read before they are asked for, by several tasks at once. Git packs
+// commits together, the newest first, which is about how a walk meets them.
+struct Ahead {
+    // how many were asked for, and how many of them were there
+    asked: Int,
+    hits: Int,
+    pack: Int,
+    order: List[Int],
+    // by place in the pack
+    got: Map[Int, Commit],
+    // how many the next batch reads, 0 when it has turned out not to help
+    size: Int,
+}
+
+pub fn open(work: Fs) -> Result[Repo, Str] {
+    if !work.exists(".git") { return Err("not a git repository: start it in the folder that holds `.git`") }
+    if !work.is_dir(".git") { return Err("this folder's git data is elsewhere (a linked worktree or a submodule), which is not read yet") }
+    let git = work.under(".git")
+    let config = (git.read("config") ?? "").to_lower().replace(" ", "")
+    if config.contains("refstorage=reftable") { return Err("this repository keeps its branches in a reftable, which is not read yet") }
+    if git.exists("objects/info/alternates") { return Err("this repository borrows objects from another one, which is not read yet") }
+    let wide = if config.contains("objectformat=sha256") { 32 } else { 20 }
+    Ok(Repo { work: work, git: git, store: store.open(git, wide), wide: wide, ahead: Ahead { asked: 0, hits: 0, pack: -1, order: [], got: map(), size: 2048 } })
+}
+
+// The same repository for another task.
+pub fn fork(self: Repo) -> Repo {
+    { self with store: self.store.fork(), ahead: { self.ahead with size: 0, got: map() } }
+}
+
+// ---------- names of commits ----------
+
+// What a ref names, `None` when there is no such ref.
+fn ref(self: Repo, name: Str) -> Option[Bytes] {
+    let mut name = name
+    for _ in 0..<6 {
+        let Ok(text) = self.git.read(name) else { return self.packed(name) }
+        if !text.starts_with("ref: ") {
+            let id = store.unhex(text.to_bytes(), 0, self.wide)
+            return if id.is_empty() { None } else { Some(id) }
+        }
+        name = text.slice(5, text.len()).trim()
+    }
+    None
+}
+
+fn packed(self: Repo, name: Str) -> Option[Bytes] {
+    let all = "\n{self.git.read("packed-refs") ?? ""}"
+    let Some(at) = all.index_of(" {name}\n") else { return None }
+    let id = store.unhex(all.to_bytes(), at - self.wide * 2, self.wide)
+    if id.is_empty() { None } else { Some(id) }
+}
+
+// The commit at HEAD, `None` before the first one.
+pub fn head(self: Repo) -> Option[Bytes] { self.ref("HEAD") }
+
+// The object that `HEAD~2`, a branch, a tag or a shortened name says.
+pub fn resolve(mut self: Repo, text: Str) -> Result[Bytes, Str] {
+    let b = text.to_bytes()
+    let mut end = 0
+    while end < b.len() && b[end] != 126 && b[end] != 94 { end = end + 1 }
+    let name = if end == 0 || text.slice(0, end) == "@" { "HEAD" } else { text.slice(0, end) }
+    let mut found: Option[Bytes] = None
+    for under in ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
+        if under == "" && !name.ends_with("HEAD") && !name.starts_with("refs/") { continue }
+        if found.is_none() { found = self.ref("{under}{name}") }
+    }
+    if found.is_none() { found = self.ref("refs/remotes/{name}/HEAD") }
+    if found.is_none() { found = self.store.full(name) }
+    let Some(first) = found else { return Err("`{text}` names nothing in this repository") }
+    let mut id = first
+    let mut i = end
+    while i < b.len() {
+        let up = b[i] == 126
+        i = i + 1
+        let from = i
+        while i < b.len() && b[i] >= 48 && b[i] <= 57 { i = i + 1 }
+        let n = if i == from { 1 } else { text.slice(from, i).parse_int() ?? 1 }
+        for _ in 0..<(if up { n } else { 1 }) {
+            id = self.peel(id, 1)?
+            if !up && n == 0 { break }
+            let c = self.commit(id)?
+            let Some(p) = c.parents.get(if up { 0 } else { n - 1 }) else { return Err("`{text}` goes back past the first commit") }
+            id = p
+        }
+        if i < b.len() && b[i] != 126 && b[i] != 94 { return Err("`{text}` names nothing in this repository") }
+    }
+    Ok(id)
+}
+
+// The commit (1) or tree (2) that a name leads to, through tags.
+pub fn peel(mut self: Repo, from: Bytes, kind: Int) -> Result[Bytes, Str] {
+    let mut id = from
+    for _ in 0..<20 {
+        let o = self.store.read(id)?
+        if o.kind == kind { return Ok(id) }
+        if o.kind == 4 {
+            // `object ` and its name come first
+            id = store.unhex(o.data, 7, self.wide)
+        } else if o.kind == 1 && kind == 2 {
+            id = store.unhex(o.data, 5, self.wide)
+        } else {
+            break
+        }
+    }
+    Err("{hex.encode(from)} leads to no {if kind == 1 { "commit" } else { "tree" }}")
+}
+
+// ---------- commits ----------
+
+pub struct Commit {
+    pub id: Bytes,
+    pub tree: Bytes,
+    pub parents: List[Bytes],
+    // when it was committed, in seconds since 1970
+    pub time: Int,
+    // all of it, as git keeps it
+    pub text: Bytes,
+}
+
+pub fn commit(mut self: Repo, id: Bytes) -> Result[Commit, Str] {
+    self.ahead.asked = self.ahead.asked + 1
+    if self.ahead.size == 0 || self.ahead.asked < 300 { return parse(self.store.read_as(id, 1)?, id, self.wide) }
+    let (pack, at) = self.store.find(id)
+    if pack >= 0 {
+        if pack == self.ahead.pack && let Some(c) = self.ahead.got.get(at) {
+            self.ahead.hits = self.ahead.hits + 1
+            return Ok({ c with id: id })
+        }
+        self.read_ahead(pack, at)
+    }
+    parse(self.store.read_as(id, 1)?, id, self.wide)
+}
+
+fn read_ahead(mut self: Repo, pack: Int, at: Int) {
+    let had = self.ahead.got.len()
+    if had > 0 && self.ahead.hits < had / 2 {
+        // a few from elsewhere are no reason to go there
+        self.ahead.asked = 200
+        self.ahead.hits = self.ahead.hits + had / 16 + 1
+        return
+    }
+    if pack != self.ahead.pack {
+        self.ahead.order = self.store.order(pack)
+        self.ahead.pack = pack
+    }
+    let order = self.ahead.order
+    let from = order.partition_point(|s| s < at)
+    let to = order.len().min(from + self.ahead.size)
+    if self.store.commits_from(pack, order.slice_of(from, to.min(from + 64))) < 64 {
+        // they are not together in this pack
+        self.ahead.size = 0
+        return
+    }
+    let wide = self.wide
+    let store = self.store
+    let found = group g {
+        for piece in order.slice_of(from, to).chunks(256) {
+            g.go(|| read_piece(store, pack, piece, wide))
+        }
+    }
+    let mut got: Map[Int, Commit] = map()
+    for part in found {
+        for (place, c) in part { got[place] = c }
+    }
+    self.ahead.hits = 0
+    self.ahead.size = if got.len() < 256 { 0 } else { (self.ahead.size * 2).min(16384) }
+    self.ahead.got = got
+}
+
+fn slice_of(self: List[Int], from: Int, to: Int) -> List[Int] { (from..<to).map(|i| self[i]) }
+
+// The commits at the start of these places; anything else ends them.
+fn read_piece(shared: store.Store, pack: Int, places: List[Int], wide: Int) -> List[(Int, Commit)] {
+    let mut s = shared.fork()
+    let mut out: List[(Int, Commit)] = []
+    for at in places {
+        let Ok(o) = s.unpack(pack, at) else { break }
+        if o.kind != 1 { break }
+        let Ok(c) = parse(o.data, bytes([]), wide) else { break }
+        out.push((at, c))
+    }
+    out
+}
+
+fn parse(b: Bytes, id: Bytes, wide: Int) -> Result[Commit, Str] {
+    let digits = wide * 2
+    let tree = store.unhex(b, 5, wide)
+    if tree.is_empty() { return Err("commit {hex.encode(id)} is damaged") }
+    let mut parents: List[Bytes] = []
+    let mut i = 6 + digits
+    while i + 8 + digits <= b.len() && b.u32_be(i).to_int() == 0x70617265 {
+        parents.push(store.unhex(b, i + 7, wide))
+        i = i + 8 + digits
+    }
+    // `author` and its line, then `committer`, whose time is after its last >
+    i = line_end(b, i) + 1
+    let end = line_end(b, i)
+    let mut at = end
+    while at > i && b[at - 1] != 62 { at = at - 1 }
+    Ok(Commit { id: id, tree: tree, parents: parents, time: digits_at(b, at + 1), text: b })
+}
+
+// Where the line that a place is in ends.
+pub fn line_end(b: Bytes, from: Int) -> Int {
+    let mut i = from
+    let n = b.len()
+    // eight bytes at a time while none of them is a line break
+    while i + 8 <= n {
+        let x = b.i64_le(i) ^ 0x0a0a0a0a0a0a0a0a
+        if (x -% 0x0101010101010101) & ~x & (1 << 63 | 0x0080808080808080) != 0 { break }
+        i = i + 8
+    }
+    while i < n && b[i] != 10 { i = i + 1 }
+    i
+}
+
+pub fn digits_at(b: Bytes, from: Int) -> Int {
+    let mut n = 0
+    let mut i = from
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 && n < 1 << 50 {
+        n = n * 10 + b[i] - 48
+        i = i + 1
+    }
+    n
+}
+
+// The commits before one, the newest first. Of two made in the same second,
+// the one met first.
+pub struct Walk {
+    // a heap: when, how early it was met, and which
+    next: List[(Int, Int)],
+    met: List[Commit],
+    seen: Map[Bytes, Bool],
+}
+
+pub fn walk(mut self: Repo, from: List[Bytes]) -> Result[Walk, Str] {
+    let mut w = Walk { next: [], met: [], seen: map() }
+    for id in from { self.meet(mut w, id)? }
+    Ok(w)
+}
+
+fn meet(mut self: Repo, mut w: Walk, id: Bytes) -> Result[(), Str] {
+    if w.seen.contains(id) { return Ok(()) }
+    w.seen[id] = true
+    let c = self.commit(id)?
+    let key = (c.time, -w.met.len())
+    w.met.push(c)
+    let mut i = w.next.len()
+    w.next.push(key)
+    while i > 0 {
+        let up = (i - 1) / 2
+        if w.next[up] > key { break }
+        w.next[i] = w.next[up]
+        i = up
+    }
+    w.next[i] = key
+    Ok(())
+}
+
+pub fn step(mut self: Repo, mut w: Walk, shallow: Map[Bytes, Bool]) -> Result[Option[Commit], Str] {
+    let Some(last) = w.next.pop() else { return Ok(None) }
+    let mut top = last
+    let n = w.next.len()
+    if n > 0 {
+        top = w.next[0]
+        let mut i = 0
+        while true {
+            let mut k = i * 2 + 1
+            if k >= n { break }
+            if k + 1 < n && w.next[k + 1] > w.next[k] { k = k + 1 }
+            if last > w.next[k] { break }
+            w.next[i] = w.next[k]
+            i = k
+        }
+        w.next[i] = last
+    }
+    let nothing = Commit { id: bytes([]), tree: bytes([]), parents: [], time: 0, text: bytes([]) }
+    let mut c = w.met[-top.1]
+    // what has been walked is let go of
+    w.met[-top.1] = nothing
+    if !shallow.is_empty() && shallow.contains(c.id) { c.parents = [] }
+    for p in c.parents { self.meet(mut w, p)? }
+    Ok(Some(c))
+}
+
+// Where a shallow clone ends.
+pub fn shallow(self: Repo) -> Map[Bytes, Bool] {
+    map((self.git.read("shallow") ?? "").lines().map(|l| (store.unhex(l.to_bytes(), 0, self.wide), true)))
+}

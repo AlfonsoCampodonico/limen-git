@@ -1,0 +1,476 @@
+// Undoes the compression of git's objects: zlib streams (RFC 1950 and 1951)
+// whose size once undone is known, as git writes it before each one. That and
+// tables kept from one object to the next make it faster than the standard
+// `compress` for the many small objects a repository is made of.
+use compress
+
+pub struct Inflater {
+    // what the next bits of the stream mean: how long the code is (4 bits),
+    // its kind (4 bits), how many bits come after it (8), and its value
+    lit: List[Int],
+    dist: List[Int],
+    // the codes too long for those tables, in order
+    lit_rest: Rest,
+    dist_rest: Rest,
+    lens: List[Int],
+    // how many bits of the stream each table goes by
+    lit_width: Int,
+    dist_width: Int,
+    // the tables hold the codes every fixed block has
+    fixed: Bool,
+}
+
+struct Rest {
+    count: List[Int],
+    symbols: List[Int],
+}
+
+// The widest table worth making for so many bytes: a wide one reads faster, a
+// narrow one is made faster.
+fn widest(size: Int) -> Int {
+    if size < 4096 { 9 } else { 11 }
+}
+
+pub fn new() -> Inflater {
+    let rest = Rest { count: zeros(16), symbols: zeros(320) }
+    Inflater { lit: zeros(1 << 11), dist: zeros(1 << 9), lit_rest: rest, dist_rest: rest, lens: zeros(320), lit_width: 0, dist_width: 0, fixed: false }
+}
+
+fn zeros(n: Int) -> List[Int] { (0..<n).map(|_| 0) }
+
+fn cut() -> Str { "compressed data that is cut short" }
+
+fn bad() -> Str { "compressed data that is damaged" }
+
+// The kinds of a table's entry.
+//   0 no code here   1 a byte   2 a length or a distance   3 the end
+//   4 a longer code: look in `Rest`
+fn entry(sym: Int, len: Int, dist: Bool) -> Int {
+    if dist {
+        if sym > 29 { return 0 }
+        let extra = if sym < 4 { 0 } else { sym / 2 - 1 }
+        let base = if sym < 4 { sym + 1 } else { ((2 + (sym & 1)) << extra) + 1 }
+        return len | 2 << 4 | extra << 8 | base << 16
+    }
+    if sym < 256 { return len | 1 << 4 | sym << 16 }
+    if sym == 256 { return len | 3 << 4 }
+    let s = sym - 257
+    if s > 28 { return 0 }
+    if s == 28 { return len | 2 << 4 | 258 << 16 }
+    let extra = if s < 8 { 0 } else { s / 4 - 1 }
+    let base = if s < 8 { s + 3 } else { ((4 + (s & 3)) << extra) + 3 }
+    len | 2 << 4 | extra << 8 | base << 16
+}
+
+// Makes a table from how long the codes of symbols `from` to `from + n` are,
+// going by `most` bits or as few as there are codes for. Gives how many, 0 for
+// lengths that make no code.
+fn table(mut fast: List[Int], mut rest: Rest, lens: List[Int], from: Int, n: Int, most: Int, dist: Bool) -> Int {
+    let mut count: Array[Int, 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut offs = count
+    for i in from..<from + n {
+        let l = lens[i] & 15
+        count[l] = count[l] + 1
+    }
+    count[0] = 0
+    let mut left = 1
+    let mut longest = 0
+    for l in 1..<16 {
+        let c = count[l]
+        left = left * 2 - c
+        if left < 0 { return 0 }
+        if c > 0 { longest = l }
+        if l < 15 { offs[l + 1] = offs[l] + c }
+    }
+    if left > 0 && longest > 1 { return 0 }
+    for i in 0..<n {
+        let l = lens[from + i] & 15
+        if l != 0 {
+            rest.symbols[offs[l]] = i
+            offs[l] = offs[l] + 1
+        }
+    }
+    // The table for codes of up to `l` bits is the one for `l - 1` bits twice,
+    // with the codes of `l` bits in the places still free. Those start as
+    // what they are when no short code comes: the start of a longer one
+    let width = longest.min(most).max(1)
+    let free = if longest > width { 4 << 4 } else { 0 }
+    fast[0] = free
+    let mut size = 1
+    let mut code = 0
+    let mut k = 0
+    for l in 1..<width + 1 {
+        if size < 8 {
+            for i in 0..<size { fast[size + i] = fast[i] }
+        } else {
+            let mut i = 0
+            while i < size {
+                let v: Simd[Int, 8] = simd(fast, i)
+                fast.put_simd(size + i, v)
+                i = i + 8
+            }
+        }
+        size = size * 2
+        code = code << 1
+        for _ in 0..<count[l] {
+            fast[reverse(code, l)] = entry(rest.symbols[k], l, dist)
+            code = code + 1
+            k = k + 1
+        }
+    }
+    if longest > width {
+        for l in 0..<16 { rest.count[l] = count[l] }
+    }
+    width
+}
+
+fn reverse(code: Int, n: Int) -> Int {
+    let mut c = code
+    c = (c & 0x5555) << 1 | c >> 1 & 0x5555
+    c = (c & 0x3333) << 2 | c >> 2 & 0x3333
+    c = (c & 0x0f0f) << 4 | c >> 4 & 0x0f0f
+    c = (c & 0x00ff) << 8 | c >> 8 & 0x00ff
+    c >> (16 - n)
+}
+
+// The entry of a code longer than the table is wide, 0 when there is none.
+fn long(rest: Rest, bits: Int, dist: Bool) -> Int {
+    let mut code = 0
+    let mut first = 0
+    let mut index = 0
+    for l in 1..<16 {
+        code = code | bits >> (l - 1) & 1
+        let c = rest.count[l]
+        if code - c < first { return entry(rest.symbols[index + code - first], l, dist) }
+        index = index + c
+        first = (first + c) << 1
+        code = code << 1
+    }
+    0
+}
+
+// The `size` bytes compressed from `start` on, whatever comes after them.
+// With `part`, the first `size` bytes of more, or all when there are fewer.
+pub fn inflate(mut self: Inflater, src: Bytes, start: Int, size: Int, part: Bool = false) -> Result[Bytes, Str] {
+    // room at the end lets most reads and writes take 8 bytes at a time
+    let n = src.len()
+    if start + 6 > n { return Err(cut()) }
+    let head = src[start] << 8 | src[start + 1]
+    if src[start] & 15 != 8 || head % 31 != 0 || src[start + 1] & 32 != 0 { return Err(bad()) }
+    let mut out = bytes_of(0, size + 16)
+    let mut at = 0
+    let mut pos = start + 2
+    let mut bits = 0
+    let mut have = 0
+    let mut last = false
+    while !last {
+        while have <= 48 && pos < n {
+            bits = bits | src[pos] << have
+            pos = pos + 1
+            have = have + 8
+        }
+        if have < 3 { return Err(cut()) }
+        last = bits & 1 == 1
+        let kind = bits >> 1 & 3
+        bits = bits.shift_right_unsigned(3)
+        have = have - 3
+        if kind == 0 {
+            // as it is, from the next whole byte
+            pos = pos - have / 8
+            bits = 0
+            have = 0
+            if pos + 4 > n { return Err(cut()) }
+            let mut len = src.u16_le(pos).to_int()
+            if len ^ src.u16_le(pos + 2).to_int() != 65535 { return Err(bad()) }
+            pos = pos + 4
+            if pos + len > n { return Err(cut()) }
+            if at + len > size {
+                if !part { return Err(bad()) }
+                len = size - at
+            }
+            let mut i = 0
+            while i + 8 <= len {
+                out.put_i64_le(at + i, src.i64_le(pos + i))
+                i = i + 8
+            }
+            while i < len {
+                out[at + i] = src[pos + i]
+                i = i + 1
+            }
+            at = at + len
+            pos = pos + len
+            if part && at == size { break }
+            continue
+        }
+        if kind == 3 { return Err(bad()) }
+        if kind == 1 {
+            if !self.fixed {
+                for i in 0..<288 {
+                    self.lens[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }
+                }
+                for i in 288..<320 { self.lens[i] = 5 }
+                self.lit_width = table(mut self.lit, mut self.lit_rest, self.lens, 0, 288, 9, false)
+                self.dist_width = table(mut self.dist, mut self.dist_rest, self.lens, 288, 32, 9, true)
+                self.fixed = true
+            }
+        } else {
+            (pos, bits, have) = self.dynamic(src, pos, bits, have, widest(size))?
+        }
+        let lit_mask = (1 << self.lit_width) - 1
+        let dist_mask = (1 << self.dist_width) - 1
+        // the block's codes, until the one for its end
+        while true {
+            if pos + 8 <= n {
+                bits = bits | src.i64_le(pos) << have
+                let more = (63 - have) >> 3
+                pos = pos + more
+                have = have + more * 8
+                // above `have` are bits of the next bytes, which come again
+            } else {
+                bits = if have == 0 { 0 } else { bits & ((1 << have) - 1) }
+                while have <= 48 && pos < n {
+                    bits = bits | src[pos] << have
+                    pos = pos + 1
+                    have = have + 8
+                }
+            }
+            let mut e = self.lit[bits & lit_mask]
+            // up to two bytes and one more code fit in what was read
+            if e & 0xf0 == 16 {
+                if at >= size {
+                    return if part { Ok(out.slice(0, size)) } else { Err(bad()) }
+                }
+                out[at] = e >> 16
+                at = at + 1
+                bits = bits.shift_right_unsigned(e & 15)
+                have = have - (e & 15)
+                e = self.lit[bits & lit_mask]
+                if e & 0xf0 == 16 && at < size {
+                    out[at] = e >> 16
+                    at = at + 1
+                    bits = bits.shift_right_unsigned(e & 15)
+                    have = have - (e & 15)
+                    if have < 0 { return Err(cut()) }
+                    continue
+                }
+                if have < 48 {
+                    if have < 0 { return Err(cut()) }
+                    continue
+                }
+            }
+            if e & 0xf0 == 64 { e = long(self.lit_rest, bits, false) }
+            bits = bits.shift_right_unsigned(e & 15)
+            have = have - (e & 15)
+            if have < 0 { return Err(cut()) }
+            let what = e >> 4 & 15
+            if what == 1 {
+                if at >= size {
+                    return if part { Ok(out.slice(0, size)) } else { Err(bad()) }
+                }
+                out[at] = e >> 16
+                at = at + 1
+                continue
+            }
+            if what == 3 { break }
+            if what != 2 { return Err(bad()) }
+            let extra = e >> 8 & 255
+            let mut len = (e >> 16) + (bits & ((1 << extra) - 1))
+            bits = bits.shift_right_unsigned(extra)
+            have = have - extra
+            let mut d = self.dist[bits & dist_mask]
+            if d & 0xf0 == 64 { d = long(self.dist_rest, bits, true) }
+            if d & 0xf0 != 32 { return Err(bad()) }
+            bits = bits.shift_right_unsigned(d & 15)
+            let more = d >> 8 & 255
+            let back = (d >> 16) + (bits & ((1 << more) - 1))
+            bits = bits.shift_right_unsigned(more)
+            have = have - (d & 15) - more
+            if have < 0 { return Err(cut()) }
+            if back > at { return Err(bad()) }
+            if at + len > size {
+                if !part { return Err(bad()) }
+                len = size - at
+            }
+            if back >= 8 {
+                // writes up to 7 bytes too many, which the next ones cover
+                let mut i = 0
+                while i < len {
+                    out.put_i64_le(at + i, out.i64_le(at + i - back))
+                    i = i + 8
+                }
+            } else {
+                for i in at..<at + len { out[i] = out[i - back] }
+            }
+            at = at + len
+        }
+    }
+    if part { return Ok(out.slice(0, at)) }
+    if at != size { return Err(bad()) }
+    pos = pos - have / 8
+    if pos + 4 > n { return Err(cut()) }
+    out.truncate(size)
+    if adler(out) != src.u32_be(pos).to_int() { return Err(bad()) }
+    Ok(out)
+}
+
+// The codes a block brings itself.
+fn dynamic(mut self: Inflater, src: Bytes, from: Int, bits0: Int, have0: Int, widest: Int) -> Result[(Int, Int, Int), Str] {
+    let n = src.len()
+    let mut pos = from
+    let mut bits = if have0 == 0 { 0 } else { bits0 & ((1 << have0) - 1) }
+    let mut have = have0
+    self.fixed = false
+    while have <= 48 && pos < n {
+        bits = bits | src[pos] << have
+        pos = pos + 1
+        have = have + 8
+    }
+    if have < 14 { return Err(cut()) }
+    let nlit = (bits & 31) + 257
+    let ndist = (bits >> 5 & 31) + 1
+    let ncode = (bits >> 10 & 15) + 4
+    bits = bits >> 14
+    have = have - 14
+    if nlit > 286 || ndist > 30 { return Err(bad()) }
+    let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    for i in 0..<19 { self.lens[i] = 0 }
+    for i in 0..<ncode {
+        if have < 3 {
+            while have <= 48 && pos < n {
+                bits = bits | src[pos] << have
+                pos = pos + 1
+                have = have + 8
+            }
+        }
+        if have < 3 { return Err(cut()) }
+        self.lens[order[i]] = bits & 7
+        bits = bits >> 3
+        have = have - 3
+    }
+    // these codes are 7 bits at most, so the distance table has room
+    let short = table(mut self.dist, mut self.dist_rest, self.lens, 0, 19, 7, false)
+    if short == 0 { return Err(bad()) }
+    let mask = (1 << short) - 1
+    let all = nlit + ndist
+    let mut i = 0
+    while i < all {
+        while have <= 48 && pos < n {
+            bits = bits | src[pos] << have
+            pos = pos + 1
+            have = have + 8
+        }
+        let e = self.dist[bits & mask]
+        if e == 0 { return Err(bad()) }
+        bits = bits >> (e & 15)
+        have = have - (e & 15)
+        let sym = e >> 16
+        if sym < 16 {
+            self.lens[i] = sym
+            i = i + 1
+        } else {
+            let mut v = 0
+            let mut times = 0
+            if sym == 16 {
+                if i == 0 { return Err(bad()) }
+                v = self.lens[i - 1]
+                times = 3 + (bits & 3)
+                bits = bits >> 2
+                have = have - 2
+            } else if sym == 17 {
+                times = 3 + (bits & 7)
+                bits = bits >> 3
+                have = have - 3
+            } else {
+                times = 11 + (bits & 127)
+                bits = bits >> 7
+                have = have - 7
+            }
+            if i + times > all { return Err(bad()) }
+            for _ in 0..<times {
+                self.lens[i] = v
+                i = i + 1
+            }
+        }
+        if have < 0 { return Err(cut()) }
+    }
+    if self.lens[256] == 0 { return Err(bad()) }
+    self.lit_width = table(mut self.lit, mut self.lit_rest, self.lens, 0, nlit, widest, false)
+    self.dist_width = table(mut self.dist, mut self.dist_rest, self.lens, nlit, ndist, widest.min(9), true)
+    if self.lit_width == 0 || self.dist_width == 0 { return Err(bad()) }
+    Ok((pos, bits, have))
+}
+
+// The checksum at the end of a stream.
+fn adler(b: Bytes) -> Int {
+    let mut x = 1
+    let mut y = 0
+    let n = b.len()
+    let mut i = 0
+    while i < n {
+        let end = (i + 5552).min(n)
+        // eight bytes at a time: y gets x eight times, and each byte as often
+        // as there are bytes from it on
+        while i + 8 <= end {
+            let w = b.i64_le(i)
+            let even = w & 0x00ff00ff00ff00ff
+            let odd = w >> 8 & 0x00ff00ff00ff00ff
+            y = y + x * 8 + (even *% 0x0008000600040002).shift_right_unsigned(48) + (odd *% 0x0007000500030001).shift_right_unsigned(48)
+            x = x + ((even + odd) *% 0x0001000100010001).shift_right_unsigned(48)
+            i = i + 8
+        }
+        while i < end {
+            x = x + b[i]
+            y = y + x
+            i = i + 1
+        }
+        x = x % 65521
+        y = y % 65521
+    }
+    y << 16 | x
+}
+
+test "what the standard library compresses" {
+    let words = (0..<6000).map(|i| "line {i * i % 977} of {i % 13}\n").join("").to_bytes()
+    let mut noise = bytes([])
+    let mut x = 1
+    for _ in 0..<70000 {
+        x = (x * 1103515245 + 12345) & 0x7fffffff
+        noise.push(x >> 16 & 255)
+    }
+    let mut z = new()
+    for data in [words, noise, bytes([]), "a".to_bytes(), bytes_of(7, 100000), words.slice(0, 200)] {
+        for level in [0, 1, 6, 9] {
+            let Some(l) = compress.Level.from(level).ok() else { panic("level") }
+            let packed = "xx".to_bytes() + compress.zlib(data, l)
+            assert_eq(z.inflate(packed, 2, data.len()), Ok(data))
+            assert_eq(z.inflate(packed + "more after it".to_bytes(), 2, data.len()), Ok(data))
+            assert_eq(z.inflate(packed, 2, data.len() / 2, part: true), Ok(data.slice(0, data.len() / 2)))
+            if data.len() > 0 {
+                assert(z.inflate(packed, 2, data.len() - 1).is_err())
+                assert(z.inflate(packed, 2, data.len() + 1).is_err())
+                assert(z.inflate(packed.slice(0, packed.len() - 5), 2, data.len()).is_err())
+            }
+        }
+    }
+}
+
+fn sample() -> Bytes {
+    let text = (0..<6000).map(|i| "line {i * i % 977} of {i % 13}\n").join("")
+    compress.zlib(text.to_bytes(), 6)
+}
+
+bench "a hundred thousand bytes" {
+    let packed = sample()
+    let size = (compress.unzlib(packed, 1000000) ?? bytes([])).len()
+    let mut z = new()
+    let mut n = 0
+    for i in 0..<100 { n = n + (z.inflate(packed, i - i, size) ?? bytes([])).len() }
+    n
+}
+
+bench "the same with the standard library" {
+    let packed = sample()
+    let mut n = 0
+    for i in 0..<100 { n = n + (compress.unzlib(packed, 1000000 + i) ?? bytes([])).len() }
+    n
+}

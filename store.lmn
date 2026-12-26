@@ -1,0 +1,502 @@
+// Git's objects: found by name in packs and in files of their own, and undone
+// from the changes that packs keep them as. Only reads.
+//
+// A pack can be larger than memory, and `Fs` opens a file each time it reads,
+// so packs are read in windows of 16 KB that stay, and their indexes by the
+// first byte of the names.
+use hash
+use hex
+use inflate
+
+pub struct Store {
+    git: Fs,
+    // how many bytes a name has: 20 of SHA-1, 32 of SHA-256
+    pub wide: Int,
+    packs: List[Pack],
+    z: inflate.Inflater,
+    // objects that others are changes to, by pack and place, and their weight
+    kept: Map[Int, Object],
+    weight: Int,
+    // how many digits a shortened name has, 0 until it is asked for
+    short: Int,
+    // by first byte, whether there is a folder of objects not in packs
+    folders: List[Bool],
+}
+
+pub struct Object {
+    // 1 a commit, 2 a tree, 3 a blob, 4 a tag
+    pub kind: Int,
+    pub data: Bytes,
+}
+
+struct Pack {
+    // its path without the ending
+    path: Str,
+    fan: Bytes,
+    count: Int,
+    // names, and where the objects are, by first byte
+    names: List[Bytes],
+    places: List[Bytes],
+    size: Int,
+    windows: List[Bytes],
+}
+
+fn window() -> Int { 16384 }
+
+fn overlap() -> Int { 4096 }
+
+// The most one object may hold.
+fn most() -> Int { 1 << 30 }
+
+pub fn open(git: Fs, wide: Int) -> Store {
+    let mut s = Store { git: git, wide: wide, packs: [], z: inflate.new(), kept: map(), weight: 0, short: 0, folders: [] }
+    for name in git.list("objects/pack") ?? [] {
+        if name.ends_with(".idx") {
+            if let Some(p) = open_pack(git, "objects/pack/{name.slice(0, name.len() - 4)}") { s.packs.push(p) }
+        }
+    }
+    s
+}
+
+fn open_pack(git: Fs, path: Str) -> Option[Pack] {
+    let Ok(head) = git.read_at("{path}.idx", 0, 1032) else { return None }
+    if head.len() < 1032 || head.u32_be(0).to_int() != 0xff744f63 || head.u32_be(4).to_int() != 2 { return None }
+    let Ok(info) = git.info("{path}.pack") else { return None }
+    let none = (0..<256).map(|_| bytes([]))
+    let windows = (0..<info.size / window() + 1).map(|_| bytes([]))
+    Some(Pack { path: path, fan: head, count: head.u32_be(1028).to_int(), names: none, places: none, size: info.size, windows: windows })
+}
+
+fn range(self: Pack, first: Int) -> (Int, Int) {
+    (if first == 0 { 0 } else { self.fan.u32_be(4 + first * 4).to_int() }, self.fan.u32_be(8 + first * 4).to_int())
+}
+
+// Reads the part of a pack's index with the names that start with a byte.
+fn load(mut self: Store, i: Int, first: Int) {
+    let wide = self.wide
+    let p = self.packs[i]
+    let path = "{p.path}.idx"
+    let places = 1032 + p.count * (wide + 4)
+    if p.count < whole() {
+        // the whole of a small one at once
+        let all = self.git.read_at(path, 0, places + p.count * 4) ?? bytes([])
+        if all.len() < places + p.count * 4 { return }
+        for b in 0..<256 {
+            let (lo, hi) = p.range(b)
+            self.packs[i].names[b] = all.slice(1032 + lo * wide, 1032 + hi * wide)
+            self.packs[i].places[b] = all.slice(places + lo * 4, places + hi * 4)
+        }
+        return
+    }
+    let (lo, hi) = p.range(first)
+    self.packs[i].names[first] = self.git.read_at(path, 1032 + lo * wide, (hi - lo) * wide) ?? bytes([])
+    self.packs[i].places[first] = self.git.read_at(path, places + lo * 4, (hi - lo) * 4) ?? bytes([])
+}
+
+// Where names of a sorted part stop being below this one.
+fn below(names: Bytes, wide: Int, id: Bytes) -> Int {
+    // names are as good as random after their first byte
+    let want = id.u64_be(0)
+    let mut lo = 0
+    let mut hi = names.len() / wide
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let here = names.u64_be(mid * wide)
+        if here < want || here == want && names.slice(mid * wide, mid * wide + wide) < id { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// The pack an object is in and where, or -1.
+pub fn find(mut self: Store, id: Bytes) -> (Int, Int) {
+    let first = id[0]
+    let wide = self.wide
+    for i in 0..<self.packs.len() {
+        let (lo, hi) = self.packs[i].range(first)
+        if lo == hi { continue }
+        if self.packs[i].names[first].is_empty() { self.load(i, first) }
+        let k = below(self.packs[i].names[first], wide, id)
+        if k * wide < self.packs[i].names[first].len() && self.packs[i].names[first].slice(k * wide, k * wide + wide) == id {
+            let at = self.packs[i].places[first].u32_be(k * 4).to_int()
+            if at < 0x8000_0000 { return (i, at) }
+            let far = 1032 + self.packs[i].count * (wide + 8) + (at - 0x8000_0000) * 8
+            let b = self.git.read_at("{self.packs[i].path}.idx", far, 8) ?? bytes([])
+            return if b.len() == 8 { (i, b.i64_be(0)) } else { (-1, 0) }
+        }
+    }
+    (-1, 0)
+}
+
+pub fn read(mut self: Store, id: Bytes) -> Result[Object, Str] {
+    let (pack, at) = self.find(id)
+    if pack >= 0 { return self.unpack(pack, at) }
+    self.loose(id)
+}
+
+// The same store for another task: what was read of packs is shared, and what
+// it reads from here on is its own.
+pub fn fork(self: Store) -> Store {
+    { self with z: inflate.new(), kept: map(), weight: 0 }
+}
+
+// How many of the objects from a place on are commits, up to the first other.
+pub fn commits_from(mut self: Store, pack: Int, places: List[Int]) -> Int {
+    let mut n = 0
+    for at in places {
+        let (b, i) = self.near(pack, at)
+        if i >= b.len() || b[i] >> 4 & 7 != 1 { break }
+        n = n + 1
+    }
+    n
+}
+
+// Reads the indexes that are read whole, for tasks to share.
+pub fn warm(mut self: Store) {
+    self.find_folders()
+    for i in 0..<self.packs.len() {
+        if self.packs[i].count < whole() { self.load(i, 0) }
+    }
+}
+
+fn find_folders(mut self: Store) {
+    self.folders = (0..<256).map(|_| false)
+    for name in self.git.list("objects") ?? [] {
+        let b = unhex(name.to_bytes(), 0, 1)
+        if name.len() == 2 && b.len() == 1 { self.folders[b[0]] = true }
+    }
+}
+
+// The index of a pack with fewer objects than this is read at once.
+fn whole() -> Int { 400000 }
+
+// Where the objects of a pack start, in the order they are there.
+pub fn order(mut self: Store, pack: Int) -> List[Int] {
+    let p = self.packs[pack]
+    let from = 1032 + p.count * (self.wide + 4)
+    let b = self.git.read_at("{p.path}.idx", from, p.count * 4) ?? bytes([])
+    if b.len() < p.count * 4 { return [] }
+    (0..<p.count).map(|i| b.u32_be(i * 4).to_int()).sort()
+}
+
+pub fn read_as(mut self: Store, id: Bytes, kind: Int) -> Result[Bytes, Str] {
+    let o = self.read(id)?
+    if o.kind != kind { return Err("{hex.encode(id)} is not a {kind_name(kind)}") }
+    Ok(o.data)
+}
+
+fn kind_name(kind: Int) -> Str {
+    match kind {
+        1 => "commit",
+        2 => "tree",
+        3 => "blob",
+        _ => "tag",
+    }
+}
+
+fn loose(mut self: Store, id: Bytes) -> Result[Object, Str] {
+    let name = hex.encode(id)
+    let Ok(text) = self.git.read("objects/{name.slice(0, 2)}/{name.slice(2, name.len())}") else {
+        return Err("object {name} is not in this repository")
+    }
+    let raw = text.to_bytes()
+    // `blob 12` and a zero byte come first
+    let head = self.z.inflate(raw, 0, 32, part: true).map_error(|e| "object {name}: {e}")?
+    let mut kind = 0
+    let mut i = 0
+    while i < head.len() && head[i] != 32 { i = i + 1 }
+    match head.slice(0, i).to_str() {
+        "commit" => { kind = 1 },
+        "tree" => { kind = 2 },
+        "blob" => { kind = 3 },
+        "tag" => { kind = 4 },
+        _ => { return Err("object {name} is damaged") },
+    }
+    let mut end = i
+    while end < head.len() && head[end] != 0 { end = end + 1 }
+    let Some(n) = head.slice(i + 1, end).to_str().parse_int() else { return Err("object {name} is damaged") }
+    if n < 0 || n > most() { return Err("object {name} is too large") }
+    let all = self.z.inflate(raw, 0, end + 1 + n).map_error(|e| "object {name}: {e}")?
+    Ok(Object { kind: kind, data: all.slice(end + 1, all.len()) })
+}
+
+// ---------- packs ----------
+
+// The window that holds a place of a pack, and where it is in it.
+fn near(mut self: Store, pack: Int, at: Int) -> (Bytes, Int) {
+    let w = at / window()
+    let start = w * window()
+    if self.packs[pack].windows[w].is_empty() {
+        let read = self.git.read_at("{self.packs[pack].path}.pack", start, window() + overlap()) ?? bytes([])
+        // so that an object's head can be read without looking for the end
+        self.packs[pack].windows[w] = read + bytes_of(0, 64)
+    }
+    (self.packs[pack].windows[w], at - start)
+}
+
+// An object is there whole, or as what to change in another one.
+pub fn unpack(mut self: Store, pack: Int, place: Int) -> Result[Object, Str] {
+    let mut changes: List[Bytes] = []
+    let mut from = place
+    let mut base = Object { kind: 0, data: bytes([]) }
+    let size_of = self.packs[pack].size
+    while true {
+        if let Some(o) = self.kept.get(pack << 44 | from) {
+            base = o
+            break
+        }
+        if from <= 0 || from >= size_of { return Err("a pack points outside itself") }
+        let (b, start) = self.near(pack, from)
+        if b.len() < start + 40 { return Err("a pack ends too soon") }
+        let mut i = start + 1
+        let mut c = b[start]
+        let kind = c >> 4 & 7
+        let mut size = c & 15
+        let mut shift = 4
+        while c >= 128 && shift < 60 {
+            c = b[i]
+            size = size | (c & 127) << shift
+            shift = shift + 7
+            i = i + 1
+        }
+        if size > most() { return Err("an object of {size} bytes is too large") }
+        let mut next = 0
+        let mut named = bytes([])
+        if kind == 6 {
+            c = b[i]
+            i = i + 1
+            next = c & 127
+            while c >= 128 && next < 1 << 50 {
+                c = b[i]
+                i = i + 1
+                next = (next + 1) << 7 | c & 127
+            }
+            if next <= 0 { return Err("a pack points outside itself") }
+        } else if kind == 7 {
+            named = b.slice(i, i + self.wide)
+            i = i + self.wide
+        }
+        // what it takes when it could not be made smaller
+        let room = size + size / 1000 + 64
+        let data = if i + room <= b.len() || room <= overlap() - 128 {
+            self.z.inflate(b, i, size)?
+        } else {
+            let all = self.git.read_at("{self.packs[pack].path}.pack", from + i - start, room.min(64 << 20)).map_error(|e| e.message())?
+            self.z.inflate(all, 0, size)?
+        }
+        if kind >= 1 && kind <= 4 {
+            base = Object { kind: kind, data: data }
+            if changes.len() > 0 || kind == 2 { self.keep(pack << 44 | from, base) }
+            break
+        }
+        changes.push(data)
+        if kind == 6 {
+            from = from - next
+        } else if kind == 7 {
+            base = self.read(named)?
+            break
+        } else {
+            return Err("a pack holds an object of no known kind")
+        }
+    }
+    if changes.is_empty() { return Ok(base) }
+    let mut data = base.data
+    while let Some(change) = changes.pop() { data = patched(data, change)? }
+    let o = Object { kind: base.kind, data: data }
+    // the next one asked for is often a change to this one
+    self.keep(pack << 44 | place, o)
+    Ok(o)
+}
+
+fn keep(mut self: Store, at: Int, o: Object) {
+    let size = o.data.len() + 100
+    if size > 16 << 20 { return }
+    if self.weight + size > 96 << 20 {
+        self.kept = map()
+        self.weight = 0
+    }
+    self.weight = self.weight + size
+    self.kept[at] = o
+}
+
+// A delta: pieces to copy from the base, and pieces of its own.
+fn patched(base: Bytes, change: Bytes) -> Result[Bytes, Str] {
+    let bad = "a pack holds a change that does not fit"
+    let (from, after) = number(change, 0)
+    let (to, start) = number(change, after)
+    if from != base.len() || to > most() || to < 0 { return Err(bad) }
+    let mut out = bytes([])
+    out.reserve(to)
+    let mut i = start
+    let n = change.len()
+    while i < n {
+        let c = change[i]
+        i = i + 1
+        if c >= 128 {
+            let mut at = 0
+            let mut size = 0
+            if c & 1 != 0 && i < n {
+                at = change[i]
+                i = i + 1
+            }
+            if c & 2 != 0 && i < n {
+                at = at | change[i] << 8
+                i = i + 1
+            }
+            if c & 4 != 0 && i < n {
+                at = at | change[i] << 16
+                i = i + 1
+            }
+            if c & 8 != 0 && i < n {
+                at = at | change[i] << 24
+                i = i + 1
+            }
+            if c & 16 != 0 && i < n {
+                size = change[i]
+                i = i + 1
+            }
+            if c & 32 != 0 && i < n {
+                size = size | change[i] << 8
+                i = i + 1
+            }
+            if c & 64 != 0 && i < n {
+                size = size | change[i] << 16
+                i = i + 1
+            }
+            if size == 0 { size = 65536 }
+            if at + size > base.len() { return Err(bad) }
+            out.push_all(base.slice(at, at + size))
+        } else {
+            if c == 0 || i + c > n { return Err(bad) }
+            out.push_all(change.slice(i, i + c))
+            i = i + c
+        }
+    }
+    if out.len() != to { Err(bad) } else { Ok(out) }
+}
+
+// A number of seven bits a byte, the lowest first, and where it ends.
+fn number(b: Bytes, at: Int) -> (Int, Int) {
+    let mut n = 0
+    let mut shift = 0
+    let mut i = at
+    while i < b.len() && shift < 56 {
+        let c = b[i]
+        i = i + 1
+        n = n | (c & 127) << shift
+        shift = shift + 7
+        if c < 128 { break }
+    }
+    (n, i)
+}
+
+// ---------- names ----------
+
+// The 20 or 32 bytes that hex digits of `b` say, none when they are not that.
+pub fn unhex(b: Bytes, at: Int, wide: Int) -> Bytes {
+    if at + wide * 2 > b.len() { return bytes([]) }
+    let mut out = bytes_of(0, wide)
+    let mut wrong = false
+    for i in 0..<wide {
+        let hi = digit(b[at + i * 2])
+        let lo = digit(b[at + i * 2 + 1])
+        if hi | lo > 15 { wrong = true } else { out[i] = hi << 4 | lo }
+    }
+    if wrong { bytes([]) } else { out }
+}
+
+fn digit(c: Int) -> Int {
+    if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { 16 }
+}
+
+// How many digits a shortened name has at least, by how many objects there are.
+pub fn digits(mut self: Store) -> Int {
+    if self.short == 0 {
+        let mut n = self.packs.map(|p| p.count).sum()
+        let mut bits = 0
+        while n > 0 {
+            n = n >> 1
+            bits = bits + 1
+        }
+        self.short = ((bits + 1) / 2).max(7)
+    }
+    self.short
+}
+
+// A name as short as git writes it: long enough for as many objects as there
+// are, and for no other to start with it.
+pub fn brief(mut self: Store, id: Bytes) -> Str {
+    let mut len = self.digits()
+    let name = hex.encode(id)
+    let first = id[0]
+    let wide = self.wide
+    for i in 0..<self.packs.len() {
+        let (lo, hi) = self.packs[i].range(first)
+        if lo == hi { continue }
+        if self.packs[i].names[first].is_empty() { self.load(i, first) }
+        let names = self.packs[i].names[first]
+        let k = below(names, wide, id)
+        let here = (k + 1) * wide <= names.len() && names.slice(k * wide, k * wide + wide) == id
+        for j in [k - 1, if here { k + 1 } else { k }] {
+            if j >= 0 && (j + 1) * wide <= names.len() { len = len.max(shared_digits(id, names, j * wide, wide) + 1) }
+        }
+    }
+    if self.folders.is_empty() { self.find_folders() }
+    if self.folders[first] {
+        for other in self.git.list("objects/{name.slice(0, 2)}") ?? [] {
+            let b = unhex("{name.slice(0, 2)}{other}".to_bytes(), 0, wide)
+            if b.len() == wide && b != id { len = len.max(shared_digits(id, b, 0, wide) + 1) }
+        }
+    }
+    name.slice(0, len)
+}
+
+fn shared_digits(a: Bytes, b: Bytes, at: Int, wide: Int) -> Int {
+    let mut i = 0
+    while i < wide && a[i] == b[at + i] { i = i + 1 }
+    if i < wide && a[i] >> 4 == b[at + i] >> 4 { i * 2 + 1 } else { i * 2 }
+}
+
+// The object a shortened name stands for, when it is one alone.
+pub fn full(mut self: Store, short: Str) -> Option[Bytes] {
+    let digits = short.to_lower()
+    if digits.len() < 4 || digits.len() > self.wide * 2 { return None }
+    let wide = self.wide
+    let low = unhex((digits + "0000000000000000000000000000000000000000000000000000000000000000".slice(0, wide * 2 - digits.len())).to_bytes(), 0, wide)
+    if low.is_empty() { return None }
+    if digits.len() == wide * 2 { return Some(low) }
+    let first = low[0]
+    let mut found: List[Bytes] = []
+    for i in 0..<self.packs.len() {
+        let (lo, hi) = self.packs[i].range(first)
+        if lo == hi { continue }
+        if self.packs[i].names[first].is_empty() { self.load(i, first) }
+        let names = self.packs[i].names[first]
+        let mut k = below(names, wide, low)
+        while (k + 1) * wide <= names.len() && shared_digits(low, names, k * wide, wide) >= digits.len() {
+            found.push(names.slice(k * wide, k * wide + wide))
+            k = k + 1
+        }
+    }
+    for other in self.git.list("objects/{digits.slice(0, 2)}") ?? [] {
+        if "{digits.slice(0, 2)}{other}".starts_with(digits) { found.push(unhex("{digits.slice(0, 2)}{other}".to_bytes(), 0, wide)) }
+    }
+    let found = found.distinct()
+    if found.len() == 1 { found.first() } else { None }
+}
+
+// The name git gives a file with this in it.
+pub fn name_of(b: Bytes, wide: Int) -> Bytes {
+    let head = "blob {b.len()}\0".to_bytes()
+    if wide == 32 { hash.sha256_new().update(head).update(b).finish() } else { hash.sha1_new().update(head).update(b).finish() }
+}
+
+test "a delta copies and adds" {
+    // 11 bytes to 9: copy 5 from 6, then " you"
+    let change = bytes([11, 9, 0x91, 6, 5, 4, 32, 121, 111, 117])
+    assert_eq(patched("hello world".to_bytes(), change).map(|b| b.to_str()), Ok("world you"))
+    assert(patched("hello".to_bytes(), change).is_err())
+}
+
+test "a file's name" {
+    assert_eq(hex.encode(name_of("hello\n".to_bytes(), 20)), "ce013625030ba8dba906f756967f9e9ca394464a")
+}
