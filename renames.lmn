@@ -29,12 +29,15 @@ struct Pair {
 }
 
 // The changes with those that belong together as one, at the new path.
-// `disk` says that the new side is the files as they are there.
-pub fn find(mut r: repo.Repo, all: List[changes.Change], disk: Bool) -> Result[List[changes.Change], Str] {
+// `disk` says that the new side is the files as they are there. Of the files
+// that went, those that `matter` are looked for when no other is the same.
+pub fn find(mut r: repo.Repo, all: List[changes.Change], disk: Bool, matter: Option[fn(Str) -> Bool] = None) -> Result[List[changes.Change], Str] {
     let mut all = all
     let mut gone: List[Int] = []
     let mut came: List[Int] = []
     for (i, c) in all.with_index() {
+        // a merge does not take one empty file for another
+        if matter.is_some() && store.name_of(bytes([]), r.wide) == (if c.how == "D" { c.old } else { c.new }) { continue }
         if c.how == "D" { gone.push(i) }
         if c.how == "A" { came.push(i) }
     }
@@ -66,6 +69,7 @@ pub fn find(mut r: repo.Repo, all: List[changes.Change], disk: Bool) -> Result[L
     // much of the same text. First the files with a name that only one that
     // went and only one that came have, which have to be more alike
     gone = gone.filter(|i| !used.contains(i))
+    if let Some(f) = matter { gone = gone.filter(|i| f(all[i].path)) }
     came = came.filter(|i| !from.contains(i))
     if !gone.is_empty() && !came.is_empty() {
         let olds = by_name(all, gone)

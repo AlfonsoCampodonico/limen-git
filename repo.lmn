@@ -347,6 +347,59 @@ pub fn step(mut self: Repo, mut w: Walk, shallow: Map[Bytes, Bool]) -> Result[Op
     Ok(Some(c))
 }
 
+// The best commits that both of these come from: more than one when they were
+// merged with each other before, and none when they have nothing in common.
+pub fn bases(mut self: Repo, a: Bytes, b: Bytes) -> Result[List[Bytes], Str] {
+    if a == b { return Ok([a]) }
+    let ends = self.shallow()
+    // 1 and 2 for what each comes from, 4 for what is before a common one
+    let mut marks: Map[Bytes, Int] = map()
+    marks[a] = 1
+    marks[b] = 2
+    let mut found: List[Bytes] = []
+    let mut next = [(self.commit(a)?).time, (self.commit(b)?).time].zip([a, b]).sort_by(|x| x.0)
+    while next.any(|x| (marks.get(x.1) ?? 0) & 4 == 0) {
+        let Some((_, id)) = next.pop() else { break }
+        let mut c = self.commit(id)?
+        if ends.contains(id) { c.parents = [] }
+        let mut mark = marks.get(id) ?? 0
+        if mark & 3 == 3 {
+            if mark & 4 == 0 && !found.contains(id) { found.push(id) }
+            mark = mark | 4
+        }
+        for p in c.parents {
+            let had = marks.get(p) ?? 0
+            if had & mark == mark { continue }
+            marks[p] = had | mark
+            let time = (self.commit(p)?).time
+            next = placed(next, (time, p))
+        }
+    }
+    found = found.filter(|id| (marks.get(id) ?? 0) & 4 == 0)
+    let mut best: List[Bytes] = []
+    for id in found {
+        let mut covered = false
+        for other in found {
+            if other != id && self.has(other, id)? { covered = true }
+        }
+        if !covered { best.push(id) }
+    }
+    Ok(best)
+}
+
+// Puts one in a list by its time, the newest last.
+fn placed(all: List[(Int, Bytes)], one: (Int, Bytes)) -> List[(Int, Bytes)] {
+    let mut out = all
+    out.push(one)
+    let mut i = out.len() - 1
+    while i > 0 && out[i - 1].0 > one.0 {
+        out[i] = out[i - 1]
+        i = i - 1
+    }
+    out[i] = one
+    out
+}
+
 // Where a shallow clone ends.
 pub fn shallow(self: Repo) -> Map[Bytes, Bool] {
     map((self.at.shared.read("shallow") ?? "").lines().map(|l| (store.unhex(l.to_bytes(), 0, self.wide), true)))

@@ -6,6 +6,7 @@ use changes
 use hex
 use index
 use log
+use merges
 use patch
 use places
 use renames
@@ -39,6 +40,7 @@ fn main(root: Root) -> Result[(), Str] {
             if plain.is_empty() { show_branches(root.stdout, r) } else { branch(root.stdout, desk()?, plain) }
         },
         "switch" => switch(root.stdout, desk()?, places.reach(here, disk), rest),
+        "merge" => merge_in(root.stdout, desk()?, places.reach(here, disk), rest),
         "commit" => commit(root.stdout, desk()?, rest),
         _ => Err(usage()),
     }
@@ -60,6 +62,7 @@ fn usage() -> Str {
         "       limen-git commit -m MESSAGE [-a] [--amend] [--allow-empty] [--no-verify] [--no-gpg-sign]",
         "       limen-git branch [NAME [COMMIT]] | -d NAME | -D NAME | -m [OLD] NEW",
         "       limen-git switch BRANCH | - | -c NEW [COMMIT] | --detach COMMIT",
+        "       limen-git merge [-m MESSAGE] [--no-ff | --ff-only] BRANCH | --abort",
         "       limen-git worktree list [--porcelain]",
         "       limen-git worktree add [-b BRANCH | --detach] [--no-verify] PATH [COMMIT]",
         "       limen-git worktree remove [--force] PATH",
@@ -138,6 +141,37 @@ fn switch(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> R
     wish.from = rest.get(1) ?? ""
     out.print(branches.switch(d, reach.folder(d.r.at.root), wish)?)
     Ok(())
+}
+
+fn merge_in(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Result[(), Str] {
+    let mut wish = merges.Wish { name: "", message: "", ff: "", no_hooks: false, no_sign: false }
+    let work = reach.folder(d.r.at.root)
+    let mut i = 0
+    while i < args.len() {
+        match args[i] {
+            "--abort" => {
+                return if args.len() == 1 { merges.stop(d, work) } else { Err("merge takes --abort alone") }
+            },
+            "--no-ff" => { wish.ff = "no" },
+            "--ff" => { wish.ff = "yes" },
+            "--ff-only" => { wish.ff = "only" },
+            "--no-verify" => { wish.no_hooks = true },
+            "--no-gpg-sign" => { wish.no_sign = true },
+            "--no-edit" => {},
+            "-m" if i + 1 < args.len() => {
+                i = i + 1
+                wish.message = if wish.message == "" { args[i] } else { "{wish.message}\n\n{args[i]}" }
+            },
+            a if a.starts_with("-") => { return Err("merge does not know {a}") },
+            a if wish.name != "" => { return Err("merge takes one branch at a time, and there is {a} too") },
+            a => { wish.name = a },
+        }
+        i = i + 1
+    }
+    if wish.name == "" { return Err("merge takes a branch or a commit") }
+    let (said, done) = merges.run(d, work, wish)?
+    out.print(said)
+    if done { Ok(()) } else { Err("there are conflicts") }
 }
 
 fn commit(out: Stdout, d: stage.Desk, args: List[Str]) -> Result[(), Str] {

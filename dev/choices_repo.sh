@@ -52,7 +52,7 @@ refuses 'a hook' 'the hook pre-commit' commit -m x
 git config commit.gpgsign true; echo d >> a; refuses 'signing' 'sign this commit' commit -am x
 "$tool" commit --no-gpg-sign -am 'not signed' > /dev/null && say 'not signed'; git config commit.gpgsign false
 git checkout -q -b other HEAD~1; echo other > a; git commit -qam other; git merge main > /dev/null 2>&1 || true
-refuses 'a conflict' 'merge is not finished' commit -am x
+refuses 'a conflict' 'there are conflicts' commit -am x
 echo solved > a; "$tool" add a; [ -z "$(git ls-files -u)" ] && say 'a conflict staged' || fail 'the conflict stayed'
 git commit -qm merged; refuses 'nothing' 'nothing is staged' commit -m x
 mkdir .git/index.lock; echo e >> a; refuses 'a lock' 'another git' add a; rmdir .git/index.lock
@@ -104,6 +104,11 @@ echo mine > new; refuses 'a file in the way' 'not in git' switch next
 refuses 'a branch with commits of its own' 'not in HEAD' branch -d next
 git switch -q next; echo x > x.big; echo '*.big filter=lfs' > .gitattributes; git add -f . 2> /dev/null; git commit -qm big; git switch -q -
 refuses 'a filter in a switch' 'filter `lfs`' switch next; [ ! -e x.big ] && [ ! -e new ] && say 'with nothing written'
+printf '#!/bin/sh\n' > .git/hooks/commit-msg; chmod +x .git/hooks/commit-msg
+git switch -qc aside; git commit -q --no-verify --allow-empty -m aside; git switch -q -; git commit -q --no-verify --allow-empty -m on
+refuses 'the hook of a merge' 'commit-msg' merge aside; rm .git/hooks/commit-msg
+refuses 'a merge that is no fast-forward' 'different ways' merge --ff-only aside
+"$tool" merge aside > /dev/null && say 'a merge'
 touch .git/CHERRY_PICK_HEAD; refuses 'an unfinished pick' 'not finished' switch next; rm .git/CHERRY_PICK_HEAD
 
 git fsck --strict > /dev/null 2>&1 && say 'git finds nothing wrong'

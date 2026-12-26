@@ -49,6 +49,8 @@ pub fn desk(r: repo.Repo, reach: places.Reach, env: Env, clock: Clock, few: Bool
     Ok(Desk { r: r, w: w, settings: all, env: env, clock: clock, now: clock.now_ms().value() })
 }
 
+pub fn index_of(self: Desk) -> Result[index.Index, Str] { index.read(self.r.git, self.r.wide) }
+
 // Gives what is in some objects, in the order they are asked for.
 pub fn reader(self: Desk) -> fn(List[Bytes]) -> Result[List[Bytes], Str] {
     let shared = self.r.store
@@ -316,7 +318,7 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
     for s in write.stops(self.w, config.get(self.settings, "core", "", "hookspath"), config.yes(config.get(self.settings, "commit", "", "gpgsign"))) {
         if s.kind == "hook" && !wish.no_hooks && s.what != "reference-transaction" { return Err("git would run the hook {s.what} now, and this does not: use git, or --no-verify to go without it") }
         if s.kind == "sign" && !wish.no_sign { return Err("git would sign this commit, and this does not: use git, or --no-gpg-sign to go without") }
-        if s.kind == "unfinished" { return Err("a {s.what} is not finished, which is for git to do") }
+        if s.kind == "unfinished" && (s.what != "merge" || wish.amend) { return Err("a {s.what} is not finished, which is for git to do") }
     }
     let tidies = config.get(self.settings, "commit", "", "cleanup")
     if tidies != "" && tidies != "default" && tidies != "whitespace" { return Err("commit.cleanup is `{tidies}`, which is not done here") }
@@ -343,6 +345,12 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
     } else if wish.amend {
         return Err("there is no commit to amend yet")
     }
+    // the commit that ends a merge
+    let others = write.merging(self.w)
+    if !others.is_empty() {
+        parents = parents + others
+        if message == "" { message = (self.w.git.read("MERGE_MSG") ?? "").lines().filter(|l| !l.starts_with("#")).join("\n") }
+    }
     if !wish.amend { author = settings.person(self.settings, self.env, self.clock, "author")? }
     let message = write.tidy(message)
     if message == "" { return Err("a commit needs a message: give one with -m") }
@@ -355,17 +363,15 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
         return made.map(|_| "")
     }
     s.save().map_error(|e| "the commit {hex.encode(id)} was made, but the index was not written: {e}")?
-    for left in ["SQUASH_MSG", "MERGE_MSG"] {
-        if self.w.git.exists(left) {
-            let _ = self.w.git.remove(left)
-        }
-    }
+    write.end_merge(self.w)
     let mut store = store.open(self.r.at.shared, self.r.wide)
     let place = if was.branch == "" { "detached HEAD" } else { was.branch.slice(11, was.branch.len()) }
     Ok("[{place}{if parents.is_empty() { " (root-commit)" } else { "" }} {store.brief(id)}] {message.lines().get(0) ?? ""}")
 }
 
 fn make(self: Desk, mut s: write.Stage, puts: List[write.Put], drops: List[Str], wish: Wish, last: Bytes, parents: List[Bytes], author: write.Person, committer: write.Person, message: Str, was: write.Head) -> Result[Bytes, Str] {
+    // with -a git would take conflicts as they are, marks and all
+    if s.torn() { return Err("there are conflicts: put the files right and add them first") }
     s.change(puts, drops)?
     let tree = s.tree()?
     let nothing = if last.is_empty() { tree == write.empty_tree(self.w) } else { tree == last && parents.len() < 2 }

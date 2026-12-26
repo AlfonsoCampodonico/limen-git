@@ -78,6 +78,7 @@ fn of(mut self: Attributes, path: Str) -> Map[Str, Str] {
         for word in l.says {
             if word == "binary" {
                 out["text"] = "-text"
+                out["merge"] = "-merge"
                 continue
             }
             let name = word.slice(if word.starts_with("-") || word.starts_with("!") { 1 } else { 0 }, word.index_of("=") ?? word.len())
@@ -123,6 +124,15 @@ pub fn against(mut self: Attributes, path: Str, b: Bytes) -> Str {
     // with `auto`, what does not look like text is left as it is
     if pairs && !(text == "text=auto" && data) { return "has Windows line ends, which this repository's settings have git change" }
     ""
+}
+
+// How a file is merged: "" as text, `-merge` not at all, else by the name of
+// the way to do it.
+pub fn merging(mut self: Attributes, path: Str) -> Str {
+    let all = self.of(path)
+    if all.contains("conflict-marker-size") { return "conflict-marker-size" }
+    let how = all.get("merge") ?? ""
+    if how == "merge" || how == "merge=text" { "" } else if how == "merge=binary" { "-merge" } else { how.replace("merge=", "") }
 }
 
 // Whether it has a carriage return before a line break, and whether git takes

@@ -1,0 +1,446 @@
+// `merge`: what both sides did to each file since they parted, put together.
+// The rules are those of git's `ort`. What is rare and has rules of its own,
+// such as a file that each side gave another name, is refused before anything
+// is written.
+use attributes
+use branches
+use changes
+use config
+use hex
+use merge
+use places
+use renames
+use repo
+use settings
+use stage
+use turn
+use write
+
+pub struct Wish {
+    pub name: Str,
+    pub message: Str,
+    // `only`, `no` or "" for as it comes
+    pub ff: Str,
+    pub no_hooks: Bool,
+    pub no_sign: Bool,
+}
+
+// A file as one of the two sides has it.
+struct Kind {
+    path: Str,
+    mode: Int,
+    id: Bytes,
+}
+
+// What became of a file, or of a new one, whose sides may have it elsewhere.
+struct Fate {
+    path: Str,
+    base: Option[Kind],
+    ours: Option[Kind],
+    theirs: Option[Kind],
+    // what it comes to: a mode, and an object unless its text has to be made
+    mode: Int,
+    id: Bytes,
+    text: Bool,
+    // why it is a conflict, or ""
+    torn: Str,
+}
+
+fn is_file(mode: Int) -> Bool { mode >> 12 == 8 }
+
+fn too_much(why: Str) -> Str { "{why}, which is for git to merge" }
+
+struct Side {
+    changes: List[changes.Change],
+    // by the path in the base, and the new files by theirs
+    was: Map[Str, changes.Change],
+    new: Map[Str, changes.Change],
+}
+
+fn side(mut r: repo.Repo, base: Bytes, tree: Bytes) -> Result[List[changes.Change], Str] { changes.trees(mut r, base, tree) }
+
+// One side's changes with its renames, given what the other did: a file that
+// went matters when the other side did something to it.
+fn known(mut r: repo.Repo, mine: List[changes.Change], other: List[changes.Change], moves: Bool) -> Result[Side, Str] {
+    let mut all = mine
+    if moves {
+        let mut touched: Map[Str, Bool] = map()
+        let mut fresh: Map[Str, Bool] = map()
+        for c in other {
+            if c.how == "A" {
+                for (k, _) in write.ends(c.path) { fresh[c.path.slice(0, k)] = true }
+            } else { touched[c.path] = true }
+        }
+        all = renames.find(mut r, mine, false, matter: Some(|p: Str| touched.contains(p) || write.ends(p).any(|e| fresh.contains(p.slice(0, e.0)))))?
+    }
+    let mut out = Side { changes: all, was: map(), new: map() }
+    for c in all {
+        if c.how == "A" { out.new[c.path] = c } else {
+            out.was[if c.how == "R" { c.from } else { c.path }] = c
+        }
+    }
+    Ok(out)
+}
+
+fn new_of(c: changes.Change) -> Option[Kind] {
+    if c.new_mode == 0 { None } else { Some(Kind { path: c.path, mode: c.new_mode, id: c.new }) }
+}
+
+// All that changed, by path.
+fn fates(mut r: repo.Repo, base: Bytes, ours: Bytes, theirs: Bytes, moves: Bool, folders: Bool) -> Result[List[Fate], Str] {
+    let (x, y) = (side(mut r, base, ours)?, side(mut r, base, theirs)?)
+    let (a, b) = (known(mut r, x, y, moves)?, known(mut r, y, x, moves)?)
+    if folders {
+        moved_folder(mut r, a, b, ours)?
+        moved_folder(mut r, b, a, theirs)?
+    }
+    let mut out: List[Fate] = []
+    for path in (a.was.keys() + b.was.keys()).distinct() {
+        let (p, q) = (a.was.get(path), b.was.get(path))
+        let Some(c) = if p.is_some() { p } else { q } else { continue }
+        let old = Kind { path: path, mode: c.old_mode, id: c.old }
+        out.push(settle(path, old, if let Some(c) = p { new_of(c) } else { Some(old) }, if let Some(c) = q { new_of(c) } else { Some(old) })?)
+    }
+    for path in (a.new.keys() + b.new.keys()).distinct() {
+        let (p, q) = (a.new.get(path).flat_map(new_of), b.new.get(path).flat_map(new_of))
+        let f = Fate { path: path, base: None, ours: p, theirs: q, mode: 0, id: bytes([]), text: false, torn: "" }
+        out.push(match (p, q) {
+            (Some(x), Some(y)) => {
+                let same = x.mode == y.mode
+                if x.id == y.id {
+                    { f with mode: x.mode, id: x.id, torn: if same { "" } else { "add/add" } }
+                } else if is_file(x.mode) && is_file(y.mode) {
+                    { f with mode: x.mode, text: true, torn: if same { "" } else { "add/add" } }
+                } else { return Err(too_much("{path} is new on both sides, and not a file on both")) }
+            },
+            (Some(x), None) => { f with mode: x.mode, id: x.id },
+            (None, Some(y)) => { f with mode: y.mode, id: y.id },
+            _ => { continue },
+        })
+    }
+    // two that would be in one place
+    let mut there: Map[Str, Bool] = map()
+    for f in out {
+        if f.mode == 0 { continue }
+        if there.contains(f.path) { return Err(too_much("{f.path} is where two files would be")) }
+        there[f.path] = true
+    }
+    for f in out {
+        if f.mode == 0 { continue }
+        if let Some((k, _)) = write.ends(f.path).find(|e| there.contains(f.path.slice(0, e.0))) { return Err(too_much("{f.path.slice(0, k)} would be a file and a folder")) }
+    }
+    Ok(out.sort_by(|f| f.path))
+}
+
+// What a file comes to that both sides had.
+fn settle(path: Str, old: Kind, ours: Option[Kind], theirs: Option[Kind]) -> Result[Fate, Str] {
+    let f = Fate { path: path, base: Some(old), ours: ours, theirs: theirs, mode: 0, id: bytes([]), text: false, torn: "" }
+    let same = |k: Kind| k.id == old.id && k.mode == old.mode
+    match (ours, theirs) {
+        (None, None) => Ok(f),
+        (Some(k), None) | (None, Some(k)) => {
+            if k.path != path { return Ok({ f with path: k.path, mode: k.mode, id: k.id, torn: "rename/delete" }) }
+            if same(k) { return Ok(f) }
+            if !is_file(k.mode) || !is_file(old.mode) { return Err(too_much("{path} was removed on one side, and is no file on the other")) }
+            Ok({ f with mode: k.mode, id: k.id, torn: "modify/delete" })
+        },
+        (Some(a), Some(b)) => {
+            if a.path != path && b.path != path && a.path != b.path { return Err(too_much("{path} was moved to {a.path} on one side and to {b.path} on the other")) }
+            let f = { f with path: if a.path != path { a.path } else { b.path } }
+            if same(a) { return Ok({ f with mode: b.mode, id: b.id }) }
+            if same(b) { return Ok({ f with mode: a.mode, id: a.id }) }
+            if a.mode == b.mode && a.id == b.id { return Ok({ f with mode: a.mode, id: a.id }) }
+            if !is_file(a.mode) || !is_file(b.mode) || !is_file(old.mode) { return Err(too_much("{path} changed on both sides, and is not a file on both")) }
+            let mode = if a.mode == old.mode { b.mode } else { a.mode }
+            if a.id == old.id || a.id == b.id { return Ok({ f with mode: mode, id: b.id }) }
+            if b.id == old.id { return Ok({ f with mode: mode, id: a.id }) }
+            Ok({ f with mode: mode, text: true })
+        },
+    }
+}
+
+// Refuses what git would have follow a folder that one side moved: the other
+// side's new files in it.
+fn moved_folder(mut r: repo.Repo, mover: Side, other: Side, tree: Bytes) -> Result[(), Str] {
+    let news = other.changes.filter(|c| c.how == "A" || c.how == "R")
+    if news.is_empty() { return Ok(()) }
+    let mut asked: Map[Str, Bool] = map()
+    for c in mover.changes {
+        if c.how != "R" { continue }
+        let mut from = above(c.from)
+        let mut to = above(c.path)
+        while from != "" && from != to {
+            if !asked.contains(from) {
+                asked[from] = true
+                if let Some(n) = news.find(|n| n.path.starts_with("{from}/")) && !changes.has_folder(mut r, tree, from)? {
+                    return Err(too_much("{n.path} is new in a folder that the other side moved"))
+                }
+            }
+            // a folder further up moved too when the names below are the same
+            if name(from) != name(to) { break }
+            from = above(from)
+            to = above(to)
+        }
+    }
+    Ok(())
+}
+
+fn above(path: Str) -> Str { path.slice(0, path.last_index_of("/") ?? 0) }
+
+fn name(path: Str) -> Str { path.slice((path.last_index_of("/") ?? -1) + 1, path.len()) }
+
+// The text of what was changed on both sides.
+struct Made {
+    text: Bytes,
+    clean: Bool,
+    // it is not text, and one side's stands
+    binary: Bool,
+}
+
+struct How {
+    names: merge.Names,
+    rules: attributes.Attributes,
+    read: fn(List[Bytes]) -> Result[List[Bytes], Str],
+}
+
+fn make(h: How, all: List[Fate]) -> Result[List[Made], Str] {
+    let mut ids: List[Bytes] = []
+    for f in all {
+        for k in [f.base, f.ours, f.theirs] {
+            if let Some(k) = k { ids.push(k.id) }
+        }
+    }
+    let data = (h.read)(ids)?
+    let mut rules = h.rules
+    let mut out: List[Made] = []
+    let mut at = 0
+    for f in all {
+        let mut three: List[Bytes] = []
+        for k in [f.base, f.ours, f.theirs] {
+            if k.is_some() {
+                three.push(data[at])
+                at = at + 1
+            } else { three.push(bytes([])) }
+        }
+        let how = rules.merging(f.path)
+        if how != "" && how != "-merge" { return Err(too_much("{f.path} is to be merged by the rules of `{how}`")) }
+        if how == "-merge" || three.any(|b| merge.is_binary(b)) {
+            out.push(Made { text: three[1], clean: false, binary: true })
+            continue
+        }
+        let m = merge.texts(three[0], three[1], three[2], all: h.names.all)
+        // where a side has it under another name, git says so
+        let (x, y) = (f.ours.map(|k| k.path) ?? f.path, f.theirs.map(|k| k.path) ?? f.path)
+        let names = if x == y && f.base.map(|k| k.path == x) ?? true { h.names } else {
+            { h.names with ours: "{h.names.ours}:{x}", theirs: "{h.names.theirs}:{y}", base: "{h.names.base}:{f.base.map(|k| k.path) ?? f.path}" }
+        }
+        out.push(Made { text: m.text(names), clean: m.is_clean(), binary: false })
+    }
+    Ok(out)
+}
+
+fn make_all(h: How, all: List[Fate]) -> Result[List[Made], Str] {
+    let parts = group g {
+        for piece in all.chunks((all.len() / 16).max(8)) { g.go(|| make(h, piece)) }
+    }
+    let mut out: List[Made] = []
+    for part in parts { out = out + part? }
+    Ok(out)
+}
+
+struct Rules {
+    moves: Bool,
+    folders: Bool,
+}
+
+// The tree that two commits come from. When there are two best ones they are
+// merged first, as git does it.
+fn base_of(d: stage.Desk, mut r: repo.Repo, a: Bytes, b: Bytes, how: Rules, deep: Int) -> Result[(Bytes, Str), Str] {
+    let all = r.bases(a, b)?
+    if all.is_empty() { return Err("the two have no commit in common") }
+    if all.len() == 1 { return Ok(((r.commit(all[0])?).tree, r.store.brief(all[0]))) }
+    if all.len() > 2 || deep > 8 { return Err(too_much("the two were merged with each other before, in {all.len()} ways")) }
+    let (base, _) = base_of(d, mut r, all[0], all[1], how, deep + 1)?
+    let (x, y) = ((r.commit(all[0])?).tree, (r.commit(all[1])?).tree)
+    let list = fates(mut r, base, x, y, how.moves, how.folders)?
+    let h = How { names: merge.Names { ours: "", theirs: "", base: "", all: false }, rules: attributes.of_tree(r, d.settings, "", map()), read: d.reader() }
+    let texts = list.filter(|f| f.text)
+    let made = make_all(h, texts)?
+    if list.any(|f| f.torn != "") || made.any(|m| !m.clean) { return Err(too_much("the two were merged with each other before, and what they come from is in conflict itself")) }
+    let mut files: Map[Str, write.File] = map()
+    for f in write.files(d.w, x, d.reader())? { files[f.path] = f }
+    let mut k = 0
+    for f in list {
+        if let Some(o) = f.ours { files.remove(o.path) }
+        let mut id = f.id
+        if f.text {
+            id = write.object(d.w, "blob", made[k].text)?
+            k = k + 1
+        }
+        if f.mode != 0 { files[f.path] = write.File { path: f.path, mode: f.mode, id: id } }
+    }
+    let mut s = write.blank(d.w)
+    s.change(files.values().map(|f| write.Put { path: f.path, mode: f.mode, id: f.id, seen: write.unseen() }), [])?
+    Ok((s.tree()?, "merged common ancestors"))
+}
+
+// Merges, and gives what to print, and whether it is done or has conflicts.
+pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
+    let mut r = d.r
+    if r.at.root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
+    let was = write.head(d.w)?
+    let Some(ours) = was.id else { return Err("there is no commit yet to merge into: use switch -c") }
+    if let Some(what) = write.unfinished(d.w).find(|x| x != "bisect" && x != "rebase") { return Err("a {what} is not finished; commit it, or stop it with {if what == "merge" { "merge --abort" } else { "git" }}, first") }
+    let on = if was.branch.starts_with("refs/heads/") { was.branch.slice(11, was.branch.len()) } else { "HEAD" }
+    if config.get(d.settings, "branch", on, "mergeoptions") != "" { return Err(too_much("branch.{on}.mergeOptions is set")) }
+    let (theirs, said) = named(d, mut r, wish.name)?
+    let who = settings.person(d.settings, d.env, d.clock, "committer")?
+    let bases = r.bases(ours, theirs)?
+    if bases.contains(theirs) {
+        write.keep_head(d.w, ours)?
+        return Ok(("Already up to date.", true))
+    }
+    let hooks = |names: List[Str]| {
+        let folder = config.get(d.settings, "core", "", "hookspath")
+        let Some(h) = names.find(|h| folder != "" || r.at.shared.exists("hooks/{h}")) else { return Ok(()) }
+        if wish.no_hooks { Ok(()) } else { Err("git would run the hook {if folder == "" { h } else { folder }} now, and this does not: use git, or --no-verify to go without it") }
+    }
+    let mut ff = wish.ff
+    if ff == "" {
+        let set = config.get(d.settings, "merge", "", "ff").to_lower()
+        if set == "only" { ff = "only" } else if set != "" && !config.yes(set) { ff = "no" }
+    }
+    let to = r.commit(theirs)?
+    let from = r.commit(ours)?
+    if bases.contains(ours) && ff != "no" {
+        hooks(["post-merge"])?
+        write.keep_head(d.w, ours)?
+        let steps = turn.steps(d.w, from.tree, to.tree, d.reader())?
+        turn.turn(d.w, branches.tree_of(d, work, to.tree, steps.map(|s| s.path))?, steps)?
+        write.advance(d.w, was, theirs, who, "merge {wish.name}: Fast-forward{if wish.message == "" { "" } else { " (no commit created; -m option ignored)" }}")?
+        return Ok(("Updating {r.store.brief(ours)}..{r.store.brief(theirs)}\nFast-forward", true))
+    }
+    if ff == "only" { return Err("the two went different ways, and it was to be a fast-forward only") }
+    hooks(["pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge"])?
+    if config.yes(config.get(d.settings, "commit", "", "gpgsign")) && !wish.no_sign { return Err("git would sign this commit, and this does not: use git, or --no-gpg-sign to go without") }
+    let style = config.get(d.settings, "merge", "", "conflictstyle").to_lower()
+    if style != "" && style != "merge" && style != "diff3" { return Err("merge.conflictStyle is `{style}`, which is not done here") }
+    for (key, plain) in [("merge", "text"), ("merge", "default")] {
+        let set = config.get(d.settings, key, "", plain)
+        if set != "" { return Err(too_much("{key}.{plain} is set")) }
+    }
+    let moves = config.get(d.settings, "merge", "", "renames")
+    let moves = if moves == "" { config.get(d.settings, "diff", "", "renames") } else { moves }
+    let folders = config.get(d.settings, "merge", "", "directoryrenames")
+    let how = Rules { moves: moves == "" || config.yes(moves) || moves.to_lower().starts_with("cop"), folders: folders == "" || folders.to_lower() == "conflict" || config.yes(folders) }
+    let staged = changes.staged(mut r, from.tree, d.index_of()?)?
+    if let Some(c) = staged.first() { return Err("something is staged already, which would be lost in the merge; commit it first: {c.path}") }
+
+    let (base, base_name) = base_of(d, mut r, ours, theirs, how, 0)?
+    let list = fates(mut r, base, from.tree, to.tree, how.moves, how.folders)?
+    let paths = list.map(|f| f.path)
+    let t = branches.tree_of(d, work, from.tree, paths)?
+    let after = branches.tree_of(d, work, to.tree, paths)?
+    let rules = branches.rules_of(d, from.tree, paths)?
+    let names = merge.Names { ours: "HEAD", theirs: wish.name, base: base_name, all: style == "diff3" }
+    let made = make_all(How { names: names, rules: rules, read: t.read }, list.filter(|f| f.text))?
+
+    // from our files to what it comes to
+    let mut steps: Map[Str, turn.Step] = map()
+    let mut notes: List[Str] = []
+    let mut torn: List[Str] = []
+    let mut k = 0
+    for f in list {
+        let mut id = f.id
+        let mut text: Option[Bytes] = None
+        let mut why = f.torn
+        if f.text {
+            let m = made[k]
+            k = k + 1
+            if !m.binary { notes.push("Auto-merging {f.path}") }
+            if m.clean && why == "" { id = write.object(d.w, "blob", m.text)? } else {
+                text = Some(m.text)
+                if m.binary { notes.push("warning: Cannot merge binary files: {f.path} ({names.ours} vs. {names.theirs})") }
+                if why == "" {
+                    why = if f.base.is_none() { "add/add" } else { "content" }
+                }
+            }
+        }
+        let old = f.ours.map(|k| write.File { path: k.path, mode: k.mode, id: k.id })
+        let here = if let Some(o) = old && o.path == f.path { Some(o) } else { None }
+        if let Some(o) = old && o.path != f.path { steps[o.path] = turn.Step { path: o.path, old: Some(o), new: None, torn: None } }
+        if why != "" {
+            torn.push(f.path)
+            notes.push("CONFLICT ({why}): {if why == "modify/delete" { "{f.path} was removed on one side and changed on the other" } else if why == "rename/delete" { "{f.base.map(|k| k.path) ?? ""} was removed on one side and moved to {f.path} on the other" } else { "Merge conflict in {f.path}" }}")
+            let mut sides: List[write.Kept] = []
+            for (n, k) in [(1, f.base), (2, f.ours), (3, f.theirs)] {
+                if let Some(k) = k { sides.push(write.Kept { path: f.path, mode: k.mode, id: k.id, side: n, size: 0, modified_ms: 0 }) }
+            }
+            let ours_id = f.ours.map(|k| k.id) ?? bytes([])
+            // ours is there already, under this name and mode
+            let stays = here.map(|o| o.mode == f.mode) ?? false && (if let Some(b) = text { write.blob_name(d.w, b) == ours_id } else { id == ours_id })
+            if text.is_none() { text = Some((t.read)([id])?[0]) }
+            steps[f.path] = turn.Step { path: f.path, old: here, new: None, torn: Some(turn.Torn { sides: sides, text: text, mode: f.mode, stays: stays }) }
+            continue
+        }
+        let new = if f.mode == 0 { None } else { Some(write.File { path: f.path, mode: f.mode, id: id }) }
+        if let (Some(o), Some(n)) = (here, new) && o.id == n.id && o.mode == n.mode { continue }
+        if here.is_none() && new.is_none() { continue }
+        steps[f.path] = turn.Step { path: f.path, old: here, new: new, torn: None }
+    }
+    let both = { t with why_not: |p| {
+        let why = (t.why_not)(p)
+        if why == "" { (after.why_not)(p) } else { why }
+    } }
+    let message = if wish.message != "" { write.tidy(wish.message) } else { "Merge {said}{into(d, on)}\n" }
+    write.keep_head(d.w, ours)?
+    turn.turn(d.w, both, steps.values().sort_by(|s| s.path))?
+    if !torn.is_empty() {
+        write.begin_merge(d.w, [theirs], "{if wish.message == "" { message } else { "{wish.message}\n" }}\n# Conflicts:\n{torn.map(|p| "#\t{p}\n").join("")}", ff == "no")?
+        notes.push("Automatic merge failed; fix conflicts and then commit the result.")
+        return Ok((notes.join("\n"), false))
+    }
+    let mut s = write.peek(d.w)?
+    let author = settings.person(d.settings, d.env, d.clock, "author")?
+    let id = write.commit(d.w, s.tree()?, [ours, theirs], author, who, message, was, note: "merge {wish.name}: Merge made by the 'ort' strategy.")?
+    notes.push("Merge made: {r.store.brief(id)}")
+    Ok((notes.join("\n"), true))
+}
+
+// The commit that a name leads to, and what git calls it in a message.
+fn named(d: stage.Desk, mut r: repo.Repo, name: Str) -> Result[(Bytes, Str), Str] {
+    let at = r.resolve(name)?
+    let id = r.peel(at, 1)?
+    if at != id { return Err("{name} is a tag with a message of its own, which git puts in the merge: use git, or its commit") }
+    if r.ref("refs/tags/{name}").is_some() { return Ok((id, "tag '{name}'")) }
+    if r.ref("refs/heads/{name}").is_some() { return Ok((id, "branch '{name}'")) }
+    if r.ref("refs/remotes/{name}").is_some() { return Ok((id, "remote-tracking branch '{name}'")) }
+    // `x~2` is a part of the branch x
+    let b = name.to_bytes()
+    let mut end = b.len()
+    while end > 0 && b[end - 1] == 94 { end = end - 1 }
+    if end == b.len() && let Some(k) = name.last_index_of("~") && (k + 1 == end || name.slice(k + 1, end).parse_int().is_some()) { end = k }
+    let short = name.slice(0, end)
+    if end < b.len() && r.ref("refs/heads/{short}").is_some() { return Ok((id, "branch '{short}'{if at == r.resolve(short)? { "" } else { " (early part)" }}")) }
+    Ok((id, "commit '{name}'"))
+}
+
+fn into(d: stage.Desk, on: Str) -> Str {
+    let quiet = d.settings.filter(|e| e.section == "merge" && e.key == "suppressdest").map(|e| e.value)
+    let plain = if quiet.is_empty() { ["master", "main"] } else { quiet }
+    if plain.contains(on) { "" } else { " into {on}" }
+}
+
+// Puts everything back to how it was before a merge that is not finished.
+pub fn stop(d: stage.Desk, work: Fs) -> Result[(), Str] {
+    let mut r = d.r
+    if write.merging(d.w).is_empty() { return Err("there is no merge to stop") }
+    let was = write.head(d.w)?
+    let Some(id) = was.id else { return Err("there is no commit to go back to") }
+    let tree = (r.commit(id)?).tree
+    turn.back(d.w, branches.tree_of(d, work, tree, (write.files(d.w, tree, d.reader())?).map(|f| f.path))?, tree)?
+    // git does this with a reset, and tells of that
+    write.keep_head(d.w, id)?
+    write.end_merge(d.w)
+    write.go(d.w, was.branch, Some(id), was, settings.person(d.settings, d.env, d.clock, "committer")?, "reset: moving to HEAD")
+}

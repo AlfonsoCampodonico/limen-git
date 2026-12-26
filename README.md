@@ -1,7 +1,7 @@
 # limen-git
 
-Git's `log`, `status`, `diff`, `add`, `commit`, `branch`, `switch` and
-`worktree`, written in
+Git's `log`, `status`, `diff`, `add`, `commit`, `branch`, `switch`,
+`merge` and `worktree`, written in
 [Limen](https://github.com/AlfonsoCampodonico/limen-lang) to see how fast that
 can be. It reads and writes `.git` itself: packs, deltas, the index and zlib's
 compression are all done in Limen, with no C library, and it never starts
@@ -90,6 +90,8 @@ limen-git restore --staged PATH...
 limen-git commit -m MESSAGE [-a] [--amend] [--allow-empty] [--no-verify] [--no-gpg-sign]
 limen-git branch [NAME [COMMIT]] | -d NAME | -D NAME | -m [OLD] NEW
 limen-git switch BRANCH | - | -c NEW [COMMIT] | --detach COMMIT
+limen-git merge [-m MESSAGE] [--no-ff | --ff-only] BRANCH
+limen-git merge --abort              # or resolve, add, and commit
 limen-git worktree add [-b BRANCH | --detach] [--no-verify] PATH [COMMIT]
 limen-git worktree remove [--force] PATH
 ```
@@ -127,12 +129,21 @@ folder where git makes a file, and either stops the other.
 files in the way, and writes nothing when there are any. Changes to files that
 are the same on both sides come along, as with git.
 
+`merge` puts files together line by line as git does, follows files that one
+side moved, and leaves conflicts in the files and the index the way git does,
+so either can finish it. `commit` without `-m` takes the message of the merge.
+It leaves to git, before it touches anything, a file that each side moved
+elsewhere, new files in a folder that the other side moved, submodules and
+links changed on both sides, `merge` drivers in `.gitattributes`, and branches
+that were merged with each other before in ways that are in conflict
+themselves.
+
 Some of what git does at a commit is not done here. Rather than leave it out
 unsaid, it refuses and says so:
 
 - Hooks, unless `--no-verify`, and signing, unless `--no-gpg-sign`.
-- A merge, cherry-pick or revert that is not finished: git has to commit it.
-  Its conflicts can be staged.
+- A cherry-pick or revert that is not finished: git has to commit it. Its
+  conflicts can be staged.
 - Files that git would change on the way in or out: filters such as Git LFS,
   `ident`, other encodings, and Windows line ends where the settings have git
   change them.
@@ -165,7 +176,9 @@ goes between them with git in one and limen-git in the other. After each
 command the files, the index, the status, the commits with their names and the
 history of the branches have to be the same, and `git fsck --strict` has to
 find nothing.
-`dev/worktree_writes.py` does so with worktrees, and `dev/choices_repo.sh` with
+`dev/merges.py` grows branches at random and merges them in both, conflicts and
+all. The two differ only where several equal files could be the one that moved,
+and each takes another of them. `dev/worktree_writes.py` does so with worktrees, and `dev/choices_repo.sh` with
 a person's settings, hooks and attributes.
 
 What it does not do:
@@ -190,8 +203,8 @@ What it does not do:
 | `renames.lmn` | which of them moved |
 | `write.lmn` | objects, the index, trees, commits, branches and worktrees written; it uses only Limen's library, for other programs to copy |
 | `turn.lmn` | the files of a worktree taken from one commit to another; to copy with `write.lmn` |
-| `merge.lmn` | two changes to one file put together |
-| `stage.lmn`, `branches.lmn`, `worktrees.lmn` | the commands that write |
+| `merge.lmn` | two changes to one file put together; to copy with `lines.lmn` |
+| `stage.lmn`, `branches.lmn`, `merges.lmn`, `worktrees.lmn` | the commands that write |
 | `settings.lmn`, `attributes.lmn` | who you are, and what git would do to a file |
 | `lines.lmn`, `patch.lmn`, `log.lmn` | lines compared, and what is printed |
 

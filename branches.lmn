@@ -40,18 +40,43 @@ fn before(d: stage.Desk) -> Result[Str, Str] {
     Err("there is nothing to go back to: this has always been where it is")
 }
 
-// What a worktree is to `turn`.
-pub fn tree_of(d: stage.Desk, reach: Fs, tree: Bytes) -> Result[turn.Tree, Str] {
+// What `.gitattributes` says in a commit's files, of these paths.
+pub fn rules_of(d: stage.Desk, tree: Bytes, paths: List[Str]) -> Result[attributes.Attributes, Str] {
     let read = d.reader()
-    let files = write.files(d.w, tree, read)?
-    let rules = files.filter(|f| f.path == ".gitattributes" || f.path.ends_with("/.gitattributes"))
-    let texts = read(rules.map(|f| f.id))?
+    let mut wanted: Map[Str, Bool] = map()
+    let mut last = ""
+    for p in paths {
+        let up = p.slice(0, (p.last_index_of("/") ?? -1) + 1)
+        if up == last { continue }
+        last = up
+        for (k, _) in write.ends(p) { wanted[p.slice(0, k)] = true }
+    }
+    let mut found: List[write.File] = []
+    let mut folders = [("", tree)]
+    while !folders.is_empty() {
+        let data = read(folders.map(|f| f.1))?
+        let mut next: List[(Str, Bytes)] = []
+        for (k, (under, _)) in folders.with_index() {
+            for f in write.entries(d.w, under, data[k])? {
+                if f.mode == 16384 {
+                    if wanted.contains(f.path) { next.push(("{f.path}/", f.id)) }
+                } else if f.path == "{under}.gitattributes" { found.push(f) }
+            }
+        }
+        folders = next
+    }
+    let texts = read(found.map(|f| f.id))?
     let mut by_folder: Map[Str, Str] = map()
-    for (k, f) in rules.with_index() { by_folder[f.path.slice(0, f.path.len() - 14)] = texts[k].to_str() }
-    let says = attributes.of_tree(d.r, d.settings, settings.attributes(d.r, d.env, d.settings), by_folder)
+    for (k, f) in found.with_index() { by_folder[f.path.slice(0, f.path.len() - 14)] = texts[k].to_str() }
+    Ok(attributes.of_tree(d.r, d.settings, settings.attributes(d.r, d.env, d.settings), by_folder))
+}
+
+// What a worktree is to `turn`.
+pub fn tree_of(d: stage.Desk, reach: Fs, tree: Bytes, paths: List[Str]) -> Result[turn.Tree, Str] {
+    let says = rules_of(d, tree, paths)?
     Ok(turn.Tree {
         to: reach,
-        read: read,
+        read: d.reader(),
         ignored: changes.ignoring(d.r),
         link: Some(|fs: Fs, at: Str, to: Str| path.make_link(fs, at, to).map_error(|e| "{at}: {e.message()}")),
         modes: d.r.modes,
@@ -124,8 +149,8 @@ pub fn switch(d: stage.Desk, work: Fs, wish: Wish) -> Result[Str, Str] {
         let none = bytes([])
         let old = if let Some(h) = was.id { (r.commit(h)?).tree } else { none }
         let new = (r.commit(to)?).tree
-        let t = tree_of(d, work, new)?
-        turn.turn(d.w, t, turn.steps(d.w, old, new, t.read)?)?
+        let steps = turn.steps(d.w, old, new, d.reader())?
+        turn.turn(d.w, tree_of(d, work, new, steps.map(|s| s.path))?, steps)?
     }
     if fresh && let Some(at) = id { write.branch(d.w, name, at, who, "branch: Created from {note}")? }
     let left = if was.branch == "" { hex.encode(was.id ?? bytes([])) } else { short(was.branch) }

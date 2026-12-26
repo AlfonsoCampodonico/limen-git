@@ -159,6 +159,17 @@ pub fn file_in(mut r: repo.Repo, root: Bytes, path: Str) -> Result[Option[(Int, 
     Ok(None)
 }
 
+pub fn has_folder(mut r: repo.Repo, root: Bytes, path: Str) -> Result[Bool, Str] {
+    let mut at = root
+    for part in path.split("/") {
+        let mut c = cursor(mut r, at)?
+        while c.mode != 0 && !(c.name() == part && is_tree(c.mode)) { c.next(r.wide) }
+        if c.mode == 0 { return Ok(false) }
+        at = c.id()
+    }
+    Ok(true)
+}
+
 // ---------- a tree and the index ----------
 
 fn leaves(mut r: repo.Repo, id: Bytes, under: Str, trees: Map[Str, Bytes], mut out: List[Leaf]) -> Result[(), Str] {
