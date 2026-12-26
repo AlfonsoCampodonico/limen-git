@@ -27,7 +27,7 @@ pub struct Wish {
 pub fn add(d: stage.Desk, reach: places.Reach, wish: Wish) -> Result[Str, Str] {
     let mut r = d.r
     let hooks = config.get(d.settings, "core", "", "hookspath")
-    if !wish.no_hooks && (hooks != "" || r.at.shared.exists("hooks/post-checkout")) { return Err("git would run the hook post-checkout now, and this does not: use git, or --no-verify to go without it") }
+    if !wish.no_hooks && (hooks != "" || d.runs("post-checkout")) { return Err("git would run the hook post-checkout now, and this does not: use git, or --no-verify to go without it") }
     if config.yes(config.get(d.settings, "core", "", "sparsecheckout")) { return Err("this repository has only some of its files in worktrees, which is for git to do") }
     if r.git.exists("config.worktree") { return Err("this worktree has settings of its own, which git would copy and this does not: use git") }
     let want = places.join(r.reach.path, wish.path)
@@ -49,29 +49,17 @@ pub fn add(d: stage.Desk, reach: places.Reach, wish: Wish) -> Result[Str, Str] {
     let said = r.resolve(if from == "" { "HEAD" } else { from }).map_error(|e| if from == "" { "there is no commit yet to have in it" } else { e })?
     let commit = r.peel(said, 1)?
     let c = r.commit(commit)?
-    let shared = r.store
-    let read = |ids: List[Bytes]| {
-        let mut s = shared.fork()
-        let mut out: List[Bytes] = []
-        let mut bad = ""
-        for id in ids {
-            match s.read(id) {
-                Ok(o) => out.push(o.data),
-                Err(e) => { bad = e },
-            }
-        }
-        if bad == "" { Ok(out) } else { Err(bad) }
-    }
+    let read = d.reader()
     let files = write.files(d.w, c.tree, read)?
     let rules = files.filter(|f| f.path == ".gitattributes" || f.path.ends_with("/.gitattributes"))
     let texts = read(rules.map(|f| f.id))?
     let mut by_folder: Map[Str, Str] = map()
     for (k, f) in rules.with_index() { by_folder[f.path.slice(0, f.path.len() - 14)] = texts[k].to_str() }
-    let mut says = attributes.of_tree(r, d.settings, settings.attributes(r, d.env, d.settings), by_folder)
+    let says = attributes.of_tree(r, d.settings, settings.attributes(r, d.env, d.settings), by_folder, true).writer(r)
     for f in files {
         if f.mode >> 12 != 8 { continue }
-        let why = says.against_writing(f.path)
-        if why != "" { return Err("{f.path} {why}, which is not done here: use git for it") }
+        let why = (says.why_not)(f.path, f.id)
+        if why != "" { return Err("{f.path} {why}") }
     }
     let who = settings.person(d.settings, d.env, d.clock, "committer")?
 
@@ -97,6 +85,7 @@ pub fn add(d: stage.Desk, reach: places.Reach, wish: Wish) -> Result[Str, Str] {
             commit: commit,
             files: files,
             link: Some(|fs: Fs, at: Str, to: Str| path.make_link(fs, at, to).map_error(|e| "{at}: {e.message()}")),
+            smudge: says.smudge,
             who: who,
         }, read)
     }
@@ -133,7 +122,7 @@ pub fn remove(d: stage.Desk, reach: places.Reach, given: Str, force: Int) -> Res
     if !to.exists("") { return write.forget_tree(d.w, t.path) }
     if !points_back(d, reach, t.path) { return Err("{t.path} is not removed: its .git leads to other git data than this repository's own of it") }
     if force == 0 {
-        let left = pending(d.r.reach, t.path)?
+        let left = pending(d.r.dress, d.r.reach, t.path)?
         if left > 0 { return Err("{t.path} has {left} {if left == 1 { "file" } else { "files" }} with something that is not committed; give --force to remove it all the same") }
     }
     write.remove_tree(d.w, to, locked_too: force > 1)?
@@ -153,9 +142,9 @@ fn points_back(d: stage.Desk, reach: places.Reach, path: Str) -> Bool {
 }
 
 // How many files of a worktree are not as they were committed.
-fn pending(reach: places.Reach, path: Str) -> Result[Int, Str] {
+fn pending(dress: fn(repo.Repo) -> repo.Repo, reach: places.Reach, path: Str) -> Result[Int, Str] {
     let Some(at) = reach.open(path)? else { return Err("{path} is not a worktree any more: its .git is gone") }
-    let mut r = repo.open(reach, at)?
+    let mut r = dress(repo.open(reach, at)?)
     let known = index.read(r.git, r.wide)?
     for f in known.files() {
         if changes.is_module(f.mode) && r.work.exists("{f.path}/.git") { return Err("{path} has submodules in it; give --force to remove it all the same") }

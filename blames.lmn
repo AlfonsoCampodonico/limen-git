@@ -1,0 +1,203 @@
+// `blame`: who last changed each line of a file, as `git blame` prints it.
+use blame
+use changes
+use hex
+use log
+use renames
+use repo
+use settings
+use stage
+
+struct Files {
+    r: repo.Repo,
+    // commits and their trees that another task reads ahead
+    more: fn() -> List[Ahead],
+    // the last of those that came, and those before them
+    got: Map[Bytes, Bytes],
+    past: Map[Bytes, Bytes],
+    // the commit the next ones begin with, empty for no more
+    next: Bytes,
+}
+
+struct Ahead {
+    id: Bytes,
+    commit: Bytes,
+    root: Bytes,
+    tree: Bytes,
+    parent: Bytes,
+}
+
+// Reads commits and the trees they begin with, each the first parent of the
+// one before, until there are no more or nobody wants them.
+fn read_ahead(shared: repo.Repo, from: Bytes, more: Chan[List[Ahead]], enough: Chan[()]) {
+    let mut r = shared
+    let mut id = from
+    let mut n = 4
+    while !id.is_empty() {
+        let mut some: List[Ahead] = []
+        while !id.is_empty() && some.len() < n {
+            let Ok(c) = r.commit(id) else { break }
+            let Ok(tree) = r.store.read(c.tree) else { break }
+            let next = c.parents.first() ?? bytes([])
+            some.push(Ahead { id: id, commit: c.text, root: c.tree, tree: tree.data, parent: next })
+            id = next
+        }
+        n = 32
+        if some.is_empty() { break }
+        let go = select {
+            enough.recv() => false,
+            more.send(some) => true,
+        }
+        if !go { return }
+    }
+    more.close()
+}
+
+fn commit(mut self: Files, id: Bytes) -> Result[Bytes, Str] {
+    if id == self.next {
+        self.next = bytes([])
+        self.past = self.got
+        self.got = map()
+        for a in (self.more)() {
+            self.got[a.id] = a.commit
+            self.got[a.root] = a.tree
+            self.next = a.parent
+        }
+    }
+    if let Some(b) = self.had(id) { return Ok(b) }
+    Ok((self.r.commit(id)?).text)
+}
+
+fn had(self: Files, id: Bytes) -> Option[Bytes] {
+    if let Some(b) = self.got.get(id) { return Some(b) }
+    self.past.get(id)
+}
+
+fn read(mut self: Files, id: Bytes) -> Result[Bytes, Str] {
+    if let Some(b) = self.had(id) { return Ok(b) }
+    Ok((self.r.store.read(id)?).data)
+}
+
+fn moved(mut self: Files, old: Bytes, new: Bytes, path: Str) -> Result[Option[Str], Str] {
+    let all = changes.trees(mut self.r, old, new)?
+    // a file that came can only be one that went
+    let some = all.filter(|c| c.how == "D" || c.path == path)
+    let found = renames.find(mut self.r, some, false)?
+    Ok(found.find(|c| c.how == "R" && c.path == path).map(|c| c.from))
+}
+
+struct Said {
+    short: Str,
+    who: Str,
+    when: Str,
+}
+
+// `lines` are the first and the last to show, from 1, or 0 for all.
+pub fn write(d: stage.Desk, path: Str, name: Str, lines: (Int, Int)) -> Result[Bytes, Str] {
+    let mut r = d.r
+    let at = r.resolve(if name == "" { "HEAD" } else { name })?
+    let from = r.peel(at, 1)?
+    let mut disk: Option[Bytes] = None
+    if name == "" {
+        if r.at.root == "" { return Err("this repository has no files beside it, only their history: say of which commit") }
+        let raw = (r.work.read(path).map_error(|e| "{path}: {e.message()}")?).to_bytes()
+        // as git would keep it, which hangs on what the index has of it
+        let mut text = (r.keeps)(path, raw, bytes([]))
+        if text != raw && let Some(f) = (d.index_of()?).files().find(|f| f.path == path && f.stage % 2 == 0) { text = (r.keeps)(path, raw, f.id) }
+        disk = Some(text)
+    }
+    let more: Chan[List[Ahead]] = channel(4)
+    let mut mine = Files { r: r, more: || more.recv() ?? [], got: map(), past: map(), next: from }
+    let enough: Chan[()] = channel(0)
+    let ends = r.shallow().keys()
+    let (shared, wide) = (r, r.wide)
+    let mut all: Result[blame.Blame, Str] = Err("")
+    group g {
+        g.go(|| read_ahead(shared, from, more, enough))
+        all = whose(wide, from, path, disk, mut mine, ends)
+        enough.close()
+    }
+    let mut b = all?
+    let text = if let Some(t) = disk { t } else { b.whole(mut mine)? }
+
+    let first = if lines.0 == 0 { 0 } else { lines.0 - 1 }
+    let last = if lines.1 == 0 { b.count } else { lines.1.min(b.count) }
+    if first >= b.count && b.count > 0 { return Err("{path} has only {b.count} lines") }
+    let hunks = b.found().filter(|h| h.at < last && h.at + h.n > first)
+    let mut said: Map[Bytes, Said] = map()
+    let mut digits = 0
+    let mut broad = 0
+    let mut long = 0
+    let mut most = 0
+    for h in hunks {
+        if !said.contains(h.commit) {
+            let mut s = Said { short: "", who: "Not Committed Yet", when: "" }
+            if h.commit.is_empty() {
+                let now = settings.now(d.clock)
+                s.when = log.iso(now.0, now.1)
+            } else {
+                let c = b.commit(h.commit, mut mine)?
+                let (who, at) = log.author(c.text)
+                s = Said { short: r.store.brief(h.commit), who: who, when: at }
+            }
+            said[h.commit] = s
+            digits = digits.max(s.short.len())
+            broad = broad.max(columns(s.who))
+        }
+        long = long.max(h.path.len())
+        most = most.max((h.at + h.n).min(last))
+    }
+    let named = hunks.any(|h| h.path != path)
+    // room for the `^` where one is shown, as in newer versions of git
+    let digits = digits.max(r.store.digits()) + if hunks.any(|h| h.first) { 1 } else { 0 }
+    let wide = "{most}".len()
+    let mut out = bytes([])
+    let mut at = 0
+    let mut line = 0
+    for h in hunks {
+        let Some(s) = said.get(h.commit) else { continue }
+        let id = if h.commit.is_empty() { (0..<64).map(|_| "0").join("") } else { hex.encode(h.commit) }
+        let mut head = if h.first { "^{id.slice(0, digits - 1)}" } else { id.slice(0, digits) }
+        if named { head = "{head} {h.path}{space(long - h.path.len())}" }
+        head = "{head} ({s.who}{space(broad - columns(s.who))} {s.when} "
+        for k in h.at.max(first)..<(h.at + h.n).min(last) {
+            while line < k {
+                while text[at] != 10 { at = at + 1 }
+                at = at + 1
+                line = line + 1
+            }
+            let mut end = at
+            while end < text.len() && text[end] != 10 { end = end + 1 }
+            let no = "{k + 1}"
+            out.push_all("{head}{space(wide - no.len())}{no}) ".to_bytes())
+            out.push_all(text.slice(at, end))
+            out.push(10)
+        }
+    }
+    Ok(out)
+}
+
+fn whose(wide: Int, from: Bytes, path: Str, disk: Option[Bytes], mut mine: Files, ends: List[Bytes]) -> Result[blame.Blame, Str] {
+    let mut b = blame.start(wide, from, path, disk, mut mine, ends)?
+    while !b.go_on(1000, mut mine)? {}
+    Ok(b)
+}
+
+fn space(n: Int) -> Str { (0..<n).map(|_| " ").join("") }
+
+fn code(c: Str) -> Int {
+    let b = c.to_bytes()
+    let mut n = if b[0] < 128 { b[0] } else if b[0] < 224 { b[0] & 31 } else if b[0] < 240 { b[0] & 15 } else { b[0] & 7 }
+    for i in 1..<b.len() { n = n << 6 | b[i] & 63 }
+    n
+}
+
+// How many columns a name takes: those of the east take two.
+fn columns(name: Str) -> Int {
+    let mut n = 0
+    for c in name.chars() {
+        let k = code(c)
+        n = n + if k >= 0x1100 && (k <= 0x115f || k >= 0x2e80 && k <= 0xa4cf || k >= 0xac00 && k <= 0xd7a3 || k >= 0xf900 && k <= 0xfaff || k >= 0xfe30 && k <= 0xfe6f || k >= 0xff00 && k <= 0xff60 || k >= 0xffe0 && k <= 0xffe6) { 2 } else if k >= 0x300 && k <= 0x36f { 0 } else { 1 }
+    }
+    n
+}

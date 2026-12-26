@@ -52,7 +52,7 @@ refuses 'a hook' 'the hook pre-commit' commit -m x
 git config commit.gpgsign true; echo d >> a; refuses 'signing' 'sign this commit' commit -am x
 "$tool" commit --no-gpg-sign -am 'not signed' > /dev/null && say 'not signed'; git config commit.gpgsign false
 git checkout -q -b other HEAD~1; echo other > a; git commit -qam other; git merge main > /dev/null 2>&1 || true
-refuses 'a conflict' 'merge is not finished' commit -am x
+refuses 'a conflict' 'there are conflicts' commit -am x
 echo solved > a; "$tool" add a; [ -z "$(git ls-files -u)" ] && say 'a conflict staged' || fail 'the conflict stayed'
 git commit -qm merged; refuses 'nothing' 'nothing is staged' commit -m x
 mkdir .git/index.lock; echo e >> a; refuses 'a lock' 'another git' add a; rmdir .git/index.lock
@@ -60,10 +60,12 @@ mkdir .git/index.lock; echo e >> a; refuses 'a lock' 'another git' add a; rmdir 
 
 # what git changes in files before it keeps them
 printf 'a\r\nb\r\n' > dos; "$tool" add dos; [ "$(git cat-file -s :dos)" = 6 ] && say 'line ends as they are' || fail 'line ends'
-git config core.autocrlf input; printf 'c\r\n' >> dos; refuses 'line ends that change' 'Windows line ends' add dos
+git config core.autocrlf input; printf 'a\r\nb\n' > new; "$tool" add new; [ "$(git cat-file -s :new)" = 4 ] && say 'line ends that change' || fail 'line ends that change'
+git config core.safecrlf true; printf 'a\r\n' > newer; refuses 'and are not to' 'core.safecrlf' add newer; git config --unset core.safecrlf; rm newer; git rm -qf new; printf 'c\r\n' >> dos
 printf 'a\r\n\0' > bin; "$tool" add bin && say 'binary is left alone'; git config core.autocrlf false
-echo '*.big filter=lfs diff=lfs merge=lfs -text' > .gitattributes; echo x > x.big
-refuses 'a filter' 'filter `lfs`' add x.big; "$tool" add .gitattributes && "$tool" commit -m attributes > /dev/null
+echo '*.big filter=odd diff=odd merge=odd -text' > .gitattributes; echo x > x.big
+"$tool" add x.big && say 'a filter that nobody set'; git rm -qf x.big; echo x > x.big
+git config filter.odd.clean cat; refuses 'a filter' 'filter `odd`' add x.big; "$tool" add .gitattributes && "$tool" commit -m attributes > /dev/null
 refuses 'a file in a folder that is no part of it' 'outside the repository' add "$top/other/x"
 refuses 'its own data' "is git's own" add .git/config
 git init -q nested; (cd nested; echo n > n; git add n; git commit -qm n); refuses 'a repository in it' 'repository of its own' add nested
@@ -79,7 +81,7 @@ printf 'a.swp\n' > "$HOME/mine"; rm .gitignore; git config core.excludesFile '~/
 git config --unset core.excludesFile; rm .DS_Store a.swp; echo x > x.big
 
 # worktrees
-git add -f x.big 2> /dev/null; git commit -qm big; refuses 'a filter in a worktree' 'filter `lfs`' worktree add ../b
+git add -f x.big 2> /dev/null; git commit -qm big; refuses 'a filter in a worktree' 'filter `odd`' worktree add ../b
 [ ! -e ../b ] && [ -z "$(git worktree list | sed 1d)" ] && [ -z "$(git branch --list b)" ] && say 'nothing left of it' || fail 'something was left'
 rm x.big .gitattributes; git commit -qam none
 printf '#!/bin/sh\n' > .git/hooks/post-checkout; chmod +x .git/hooks/post-checkout
@@ -91,5 +93,38 @@ rm -rf ../b; git init -q ../second; git -C ../second commit -q --allow-empty -m 
 echo mine > ../b/mine; refuses 'the worktree of another' 'other git data' worktree remove --force ../b
 [ -e ../b/mine ] && [ -e .git/worktrees/b ] && git -C ../b status > /dev/null && say 'both left as they were' || fail 'something is gone'
 rm -rf ../b; "$tool" worktree remove ../b && [ ! -e .git/worktrees/b ] && [ -e ../second/.git/worktrees/b ] && say 'forgotten once gone'
+
+# branches, and going between them
+rm -rf ../b; git worktree prune; git branch elsewhere; git worktree add -q ../b elsewhere
+refuses 'a branch in another worktree' 'can only be in one' switch --no-verify elsewhere
+refuses 'removing one that is in use' 'elsewhere' branch -D elsewhere
+refuses 'the hook of a switch' 'post-checkout' switch -c next
+"$tool" switch --no-verify -c next > /dev/null && [ "$(git branch --show-current)" = next ] && say 'past that one too'
+rm .git/hooks/post-checkout; echo theirs > new; git add new; git commit -qm new; "$tool" switch main > /dev/null 2>&1 || "$tool" switch master > /dev/null
+echo mine > new; refuses 'a file in the way' 'not in git' switch next
+[ "$(cat new)" = mine ] && [ ! -e .git/index.lock ] && say 'left as it was' || fail 'it was written over'; rm new
+refuses 'a branch with commits of its own' 'not in HEAD' branch -d next
+git switch -q next; echo x > x.big; echo '*.big filter=odd' > .gitattributes; git add -f . 2> /dev/null; git commit -qm big; git switch -q -
+refuses 'a filter in a switch' 'filter `odd`' switch next; [ ! -e x.big ] && [ ! -e new ] && say 'with nothing written'
+printf '#!/bin/sh\n' > .git/hooks/commit-msg; chmod +x .git/hooks/commit-msg
+git switch -qc aside; git commit -q --no-verify --allow-empty -m aside; git switch -q -; git commit -q --no-verify --allow-empty -m on
+refuses 'the hook of a merge' 'commit-msg' merge aside; rm .git/hooks/commit-msg
+refuses 'a merge that is no fast-forward' 'different ways' merge --ff-only aside
+"$tool" merge aside > /dev/null && say 'a merge'
+touch .git/CHERRY_PICK_HEAD; refuses 'an unfinished pick' 'not finished' switch next; rm .git/CHERRY_PICK_HEAD
+
+# Git LFS
+if command -v git-lfs > /dev/null; then
+  git lfs install --local > /dev/null; git config filter.odd.clean ''; git config --unset filter.odd.clean
+  echo '*.lfs filter=lfs diff=lfs merge=lfs -text' > .gitattributes; printf 'large\0' > a.lfs
+  "$tool" add .gitattributes a.lfs; [ "$(git lfs ls-files -n)" = a.lfs ] && git lfs fsck > /dev/null && say 'Git LFS'  || fail 'Git LFS'
+  [ -z "$("$tool" status | grep -v '^A')" ] || fail "$("$tool" status)"
+  "$tool" commit -m lfs > /dev/null && say 'past its hooks, which have nothing to do'
+  "$tool" worktree add ../large > /dev/null; cmp a.lfs ../large/a.lfs && [ -z "$(git -C ../large status --porcelain)" ] && say 'and in a worktree'
+  "$tool" switch -c small > /dev/null; "$tool" switch --detach HEAD~1 > /dev/null; [ ! -e a.lfs ] || fail 'a.lfs stayed'
+  mv .git/lfs/objects ../kept; refuses 'a file that is not here' 'git lfs fetch' switch small; mv ../kept .git/lfs/objects
+  "$tool" switch small > /dev/null; cmp a.lfs ../large/a.lfs && say 'back again'
+  echo '*.lfs lockable' >> .gitattributes; refuses 'files to be locked' 'post-commit' commit -am lock; git checkout -q .gitattributes
+else echo 'skipped   Git LFS, which is not installed'; fi
 
 git fsck --strict > /dev/null 2>&1 && say 'git finds nothing wrong'

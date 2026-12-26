@@ -15,7 +15,7 @@ top = os.path.realpath(tempfile.mkdtemp(prefix="trees"))
 home = os.path.join(top, "home")
 os.mkdir(home)
 with open(os.path.join(home, ".gitconfig"), "w") as f:
-    f.write("[user]\n\tname = Ann\n\temail = ann@example.com\n[init]\n\tdefaultBranch = main\n[protocol \"file\"]\n\tallow = always\n")
+    f.write("[user]\n\tname = Ann\n\temail = ann@example.com\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[init]\n\tdefaultBranch = main\n[protocol \"file\"]\n\tallow = always\n")
 env = {"PATH": os.environ["PATH"], "HOME": home, "GIT_CONFIG_NOSYSTEM": "1", "TZ": "UTC", "LC_ALL": "C", "GIT_AUTHOR_DATE": "1700000000 +0000", "GIT_COMMITTER_DATE": "1700000000 +0000"}
 bad = 0
 

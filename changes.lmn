@@ -159,6 +159,17 @@ pub fn file_in(mut r: repo.Repo, root: Bytes, path: Str) -> Result[Option[(Int, 
     Ok(None)
 }
 
+pub fn has_folder(mut r: repo.Repo, root: Bytes, path: Str) -> Result[Bool, Str] {
+    let mut at = root
+    for part in path.split("/") {
+        let mut c = cursor(mut r, at)?
+        while c.mode != 0 && !(c.name() == part && is_tree(c.mode)) { c.next(r.wide) }
+        if c.mode == 0 { return Ok(false) }
+        at = c.id()
+    }
+    Ok(true)
+}
+
 // ---------- a tree and the index ----------
 
 fn leaves(mut r: repo.Repo, id: Bytes, under: Str, trees: Map[Str, Bytes], mut out: List[Leaf]) -> Result[(), Str] {
@@ -235,6 +246,7 @@ struct Found {
 // What it takes to look into submodules.
 struct Modules {
     reach: places.Reach,
+    dress: fn(repo.Repo) -> repo.Repo,
     root: Str,
     // by path, what of each does not count: `all`, `dirty` or `untracked`
     skip: Map[Str, Str],
@@ -248,8 +260,10 @@ pub struct Disk {
     pub untracked: List[Str],
 }
 
-pub fn disk(r: repo.Repo, index: index.Index, untracked: Bool) -> Result[Disk, Str] {
-    let work = r.work
+// `by_size` takes a file whose size is not the one git last saw for changed,
+// though git would keep the same of it: `git status` does so.
+pub fn disk(r: repo.Repo, index: index.Index, untracked: Bool, by_size: Bool = false) -> Result[Disk, Str] {
+    let (work, keeps) = (r.work, r.keeps)
     let modules = modules_of(r, index)
     // a folder that several pieces have files under is read once, for all
     let wanted = if untracked { on_the_way(index) } else { [] }
@@ -262,7 +276,7 @@ pub fn disk(r: repo.Repo, index: index.Index, untracked: Bool) -> Result[Disk, S
     }
     let ready = arena.forever(known)
     let found = group g {
-        for piece in index.pieces { g.go(|| look(work, r.modes, index, ready, piece, untracked, modules)) }
+        for piece in index.pieces { g.go(|| look(work, r.modes, keeps, by_size, index, ready, piece, untracked, modules)) }
     }
     let mut changed: List[Change] = []
     let mut strange: Map[Str, List[Str]] = map()
@@ -286,7 +300,7 @@ pub fn disk(r: repo.Repo, index: index.Index, untracked: Bool) -> Result[Disk, S
         let mut rules: Map[Str, ignore.Rules] = map()
         rules[""] = with_own(ignore.none().with_file("", r.reach.ignores).with_file("", r.at.shared.read("info/exclude") ?? ""), work, "")
         for (under, names) in strange.entries() {
-            if names.is_empty() { continue }
+            if names.is_empty() || is_out(work, under, mut rules) { continue }
             let own = rules_of(work, under, mut rules)
             for name in names { judge(work, "{under}{name}", own, mut fresh) }
         }
@@ -296,7 +310,7 @@ pub fn disk(r: repo.Repo, index: index.Index, untracked: Bool) -> Result[Disk, S
 
 fn modules_of(r: repo.Repo, known: index.Index) -> Modules {
     let skip = if known.modules { skipped(r) } else { map() }
-    Modules { reach: r.reach, root: r.at.root, skip: skip, others: config.get(r.at.config, "diff", "", "ignoresubmodules") }
+    Modules { reach: r.reach, dress: r.dress, root: r.at.root, skip: skip, others: config.get(r.at.config, "diff", "", "ignoresubmodules") }
 }
 
 // What `.gitmodules` and the config say to overlook in submodules, by path.
@@ -328,7 +342,7 @@ fn module(m: Modules, f: index.Known, untracked: Bool) -> Result[Option[Change],
     let how = m.skip.get(f.path) ?? m.others
     if how == "all" { return Ok(None) }
     let Some(at) = m.reach.open(places.join(m.root, f.path))? else { return Ok(None) }
-    let mut r = repo.open(m.reach, at).map_error(|e| "{f.path}: {e}")?
+    let mut r = (m.dress)(repo.open(m.reach, at).map_error(|e| "{f.path}: {e}")?)
     let Some(head) = r.head() else { return Ok(None) }
     let mut dirty = false
     if how != "dirty" {
@@ -357,6 +371,17 @@ fn rules_of(work: Fs, under: Str, mut rules: Map[Str, ignore.Rules]) -> ignore.R
     let here = with_own(rules_of(work, up, mut rules), work, under)
     rules[under] = here
     here
+}
+
+// Whether a folder, "" or ending in a slash, is to be ignored or is in one that
+// is. git knows of files in it all the same.
+fn is_out(work: Fs, under: Str, mut rules: Map[Str, ignore.Rules]) -> Bool {
+    for i in 0..<under.len() {
+        if under.slice(i, i + 1) != "/" { continue }
+        let up = under.slice(0, (under.slice(0, i).last_index_of("/") ?? -1) + 1)
+        if rules_of(work, up, mut rules).ignores(under.slice(0, i), true) { return true }
+    }
+    false
 }
 
 // Adds what is there under a name git does not know, unless it is ignored.
@@ -392,6 +417,24 @@ pub fn fresh(r: repo.Repo, path: Str) -> Result[Option[List[Str]], Str] {
         if folder { gather(r.work, "{path}/", with_own(rules, r.work, "{path}/"), mut out)? } else { out.push(path) }
     }
     Ok(Some(out))
+}
+
+// Tells whether a path is to be ignored, itself or a folder it is in. A
+// folder's ends in a slash.
+pub fn ignoring(r: repo.Repo) -> fn(Str) -> Bool {
+    let first = with_own(ignore.none().with_file("", r.reach.ignores).with_file("", r.at.shared.read("info/exclude") ?? ""), r.work, "")
+    |path| {
+        let mut rules = first
+        let mut at = 0
+        let mut ignored = false
+        while !ignored && let Some(k) = path.slice(at, path.len()).index_of("/") {
+            let up = path.slice(0, at + k)
+            ignored = rules.ignores(up, true)
+            at = at + k + 1
+            if !ignored && at < path.len() { rules = with_own(rules, r.work, "{up}/") }
+        }
+        ignored || at < path.len() && rules.ignores(path, false)
+    }
 }
 
 fn gather(work: Fs, under: Str, rules: ignore.Rules, mut out: List[Str]) -> Result[(), Str] {
@@ -482,7 +525,7 @@ fn folders_of(index: index.Index, piece: index.Piece) -> List[Folder] {
     out
 }
 
-fn look(work: Fs, modes: Bool, index: index.Index, ready: Map[Str, List[path.Item]], piece: index.Piece, untracked: Bool, modules: Modules) -> Found {
+fn look(work: Fs, modes: Bool, keeps: fn(Str, Bytes, Bytes) -> Bytes, by_size: Bool, index: index.Index, ready: Map[Str, List[path.Item]], piece: index.Piece, untracked: Bool, modules: Modules) -> Found {
     let mut changed: List[Change] = []
     let mut strange: List[(Str, List[Str])] = []
     let mut fault = ""
@@ -530,7 +573,7 @@ fn look(work: Fs, modes: Bool, index: index.Index, ready: Map[Str, List[path.Ite
                     Err(e) => { fault = e },
                 }
             } else {
-                if let Some(c) = touched(work, modes, index.wide, file, if here { Some(items[k]) } else { None }) { changed.push(c) }
+                if let Some(c) = touched(work, modes, keeps, by_size, index.wide, file, if here { Some(items[k]) } else { None }) { changed.push(c) }
             }
         }
         if untracked {
@@ -559,19 +602,21 @@ fn find(items: List[path.Item], name: Str) -> Int {
 // A conflict, whose sides are among the `most` entries from here.
 fn unmerged(index: index.Index, from: Int, most: Int, f: index.Known) -> Change {
     let mut sides = 0
+    let mut ours = bytes([])
     let mut at = from
     for _ in 0..<most {
         let (side, next) = index.entry(at)
         if side.path != f.path { break }
         sides = sides | 1 << (side.stage - 1)
+        if side.stage == 2 { ours = side.id }
         at = next
     }
     let how = ["", "DD", "AU", "UD", "UA", "DU", "AA", "UU"][sides]
-    Change { path: f.path, how: how, old: f.id, new: bytes([]), old_mode: f.mode, new_mode: f.mode, from: "", score: 0, dirty: false }
+    Change { path: f.path, how: how, old: ours, new: bytes([]), old_mode: f.mode, new_mode: f.mode, from: "", score: 0, dirty: false }
 }
 
 // A known file that is not as git last saw it.
-fn touched(work: Fs, modes: Bool, wide: Int, f: index.Known, there: Option[path.Item]) -> Option[Change] {
+fn touched(work: Fs, modes: Bool, keeps: fn(Str, Bytes, Bytes) -> Bytes, by_size: Bool, wide: Int, f: index.Known, there: Option[path.Item]) -> Option[Change] {
     let none = bytes([])
     let gone = Some(change(f.path, f.id, f.mode, none, 0))
     let Some(item) = there else { return gone }
@@ -584,7 +629,8 @@ fn touched(work: Fs, modes: Bool, wide: Int, f: index.Known, there: Option[path.
     if is_module(f.mode) { return Some(change(f.path, f.id, f.mode, none, 33188)) }
     let mode = if !modes && !is_link(f.mode) { f.mode } else if item.is_executable { 33261 } else { 33188 }
     if f.coming { return Some(change(f.path, none, 0, none, mode)) }
-    let same = work.read(f.path).map(|text| store.name_of(text.to_bytes(), wide) == f.id) ?? false
+    let other = by_size && f.size != 0 && f.size != item.size & 0xffff_ffff
+    let same = !other && (work.read(f.path).map(|text| store.name_of(keeps(f.path, text.to_bytes(), f.id), wide) == f.id) ?? false)
     if same && mode == f.mode { return None }
     Some(change(f.path, f.id, f.mode, none, mode))
 }

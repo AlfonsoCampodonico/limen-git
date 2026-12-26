@@ -110,12 +110,15 @@ pub fn person(all: List[config.Entry], env: Env, clock: Clock, kind: Str) -> Res
     if name == "" || mail == "" { return Err("git does not know who you are: set it with `git config --global user.name` and `user.email`") }
     let (at, zone) = match env.get("{large}_DATE") {
         Some(text) if text != "" => date(text)?,
-        _ => {
-            let now = clock.now_ms()
-            (now.value() / 1000, time.local_zone(clock).map(|z| time.offset_in(now, z).value()) ?? 0)
-        },
+        _ => now(clock),
     }
     Ok(write.Person { name: name, mail: mail, at: at, zone: zone })
+}
+
+// The time, in seconds, and how many minutes it is ahead of UTC here.
+pub fn now(clock: Clock) -> (Int, Int) {
+    let ms = clock.now_ms()
+    (ms.value() / 1000, time.local_zone(clock).map(|z| time.offset_in(ms, z).value()) ?? 0)
 }
 
 // `1700000000 +0100`, with an @ before it or not, or a date such as

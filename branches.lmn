@@ -1,0 +1,263 @@
+// `branch` and `switch`: what they mean in one repository. `write.lmn` and
+// `turn.lmn` do the writing.
+use attributes
+use changes
+use config
+use hex
+use path
+use repo
+use settings
+use stage
+use turn
+use write
+
+pub struct Wish {
+    // the branch to be on, or with `loose` the commit
+    pub name: Str,
+    // it is to be made, from `from` or HEAD
+    pub fresh: Bool,
+    pub from: Str,
+    pub loose: Bool,
+    pub no_hooks: Bool,
+}
+
+fn no_files() -> Str { "this repository has no files beside it, only their history: start it in a worktree" }
+
+// The branch that a name on the command line is, "" for none.
+fn short(full: Str) -> Str {
+    if full.starts_with("refs/heads/") { full.slice(11, full.len()) } else { full }
+}
+
+// Where HEAD was before the last switch, for `-`.
+fn before(d: stage.Desk) -> Result[Str, Str] {
+    let lines = (d.w.git.read("logs/HEAD") ?? "").lines()
+    for l in lines.reverse() {
+        let Some(at) = l.index_of("\tcheckout: moving from ") else { continue }
+        let rest = l.slice(at + 23, l.len())
+        let Some(end) = rest.index_of(" to ") else { continue }
+        return Ok(rest.slice(0, end))
+    }
+    Err("there is nothing to go back to: this has always been where it is")
+}
+
+// What `.gitattributes` says in a commit's files, of these paths.
+// `over` has what some of those files are to say instead, by folder.
+pub fn rules_of(d: stage.Desk, tree: Bytes, paths: List[Str], over: List[(Str, Str)] = []) -> Result[attributes.Attributes, Str] {
+    let read = d.reader()
+    let mut wanted: Map[Str, Bool] = map()
+    let mut last = ""
+    for p in paths {
+        let up = p.slice(0, (p.last_index_of("/") ?? -1) + 1)
+        if up == last { continue }
+        last = up
+        for (k, _) in write.ends(p) { wanted[p.slice(0, k)] = true }
+    }
+    let mut found: List[write.File] = []
+    let mut folders = [("", tree)]
+    while !folders.is_empty() {
+        let data = read(folders.map(|f| f.1))?
+        let mut next: List[(Str, Bytes)] = []
+        for (k, (under, _)) in folders.with_index() {
+            for f in write.entries(d.w, under, data[k])? {
+                if f.mode == 16384 {
+                    if wanted.contains(f.path) { next.push(("{f.path}/", f.id)) }
+                } else if f.path == "{under}.gitattributes" { found.push(f) }
+            }
+        }
+        folders = next
+    }
+    let texts = read(found.map(|f| f.id))?
+    let mut by_folder: Map[Str, Str] = map()
+    for (k, f) in found.with_index() { by_folder[f.path.slice(0, f.path.len() - 14)] = texts[k].to_str() }
+    for (under, text) in over { by_folder[under] = text }
+    Ok(attributes.of_tree(d.r, d.settings, settings.attributes(d.r, d.env, d.settings), by_folder, false))
+}
+
+// What a worktree is to `turn`.
+pub fn tree_of(d: stage.Desk, reach: Fs, rules: attributes.Attributes) -> turn.Tree {
+    let w = rules.writer(d.r)
+    let keeps = d.r.keeps
+    turn.Tree {
+        to: reach,
+        read: d.reader(),
+        ignored: changes.ignoring(d.r),
+        link: Some(|fs: Fs, at: Str, to: Str| path.make_link(fs, at, to).map_error(|e| "{at}: {e.message()}")),
+        modes: d.r.modes,
+        here: d.here(),
+        why_not: w.why_not,
+        clean: |p, b, id| Ok(keeps(p, b, id)),
+        smudge: w.smudge,
+    }
+}
+
+// Goes to a branch or a commit, and gives what git says of it. `work` is the
+// folder of the files, to write in.
+pub fn switch(d: stage.Desk, work: Fs, wish: Wish) -> Result[Str, Str] {
+    let mut r = d.r
+    if r.at.root == "" { return Err(no_files()) }
+    let hooks = config.get(d.settings, "core", "", "hookspath")
+    if !wish.no_hooks && (hooks != "" || d.runs("post-checkout")) { return Err("git would run the hook post-checkout now, and this does not: use git, or --no-verify to go without it") }
+    if config.yes(config.get(d.settings, "core", "", "sparsecheckout")) { return Err("this worktree has only some of the repository's files in it, which is for git to do") }
+    if let Some(what) = write.unfinished(d.w).find(|x| x != "bisect") { return Err("a {what} is not finished; finish it, or stop it with git, first") }
+    let was = write.head(d.w)?
+    let who = settings.person(d.settings, d.env, d.clock, "committer")?
+    let mut name = wish.name
+    let mut loose = wish.loose
+    let mut fresh = wish.fresh
+    let mut from = wish.from
+    let mut note = if from == "" { "HEAD" } else { from }
+    let mut follow = ("", "")
+    if name == "-" && !fresh {
+        name = before(d)?
+        if !loose && r.ref("refs/heads/{name}").is_none() { return Err("this was at {name} before, which is not a branch; to go there, use --detach -") }
+    }
+    if fresh {
+        if !write.is_branch(name) { return Err("`{name}` cannot be the name of a branch") }
+        if r.ref("refs/heads/{name}").is_some() { return Err("there is a branch {name} already") }
+        follow = remote_of(d, from)
+    } else if !loose && r.ref("refs/heads/{name}").is_none() {
+        if was.branch == "refs/heads/{name}" { return Err("{name} has no commit yet, and is where this is already") }
+        // one that a single remote has is made here to follow it
+        let mut at: List[Str] = []
+        for x in remotes(d) {
+            if r.ref("refs/remotes/{x}/{name}").is_some() { at.push(x) }
+        }
+        if at.len() > 1 { return Err("{at.join(" and ")} both have a branch {name}: say which with -c {name} {at[0]}/{name}") }
+        if at.is_empty() {
+            return Err(if r.resolve(name).is_ok() { "{name} is not a branch; to look at a commit, use --detach" } else { "there is no branch {name}" })
+        }
+        fresh = true
+        from = "refs/remotes/{at[0]}/{name}"
+        note = from
+        follow = (at[0], "refs/heads/{name}")
+    }
+    let moves = if fresh { from != "" } else { !loose || name != "" }
+    if name == "" { name = "HEAD" }
+    let mut id: Option[Bytes] = None
+    if fresh && from == "" { id = was.id } else {
+        let said = r.resolve(if loose { name } else if fresh { from } else { "refs/heads/{name}" })?
+        id = Some(r.peel(said, 1)?)
+    }
+    let full = if loose { "" } else { "refs/heads/{name}" }
+    if !loose && !fresh {
+        let at = write.tree_on(d.w, name)
+        if at != "" && was.branch != full { return Err("{name} is what the worktree {at} is on, and a branch can only be in one") }
+    }
+    if moves && id == was.id && (write.peek(d.w)?).torn() { return Err("the index has files that were not merged: put them right and add them first") }
+    if id != was.id && let Some(to) = id {
+        let none = bytes([])
+        let old = if let Some(h) = was.id { (r.commit(h)?).tree } else { none }
+        let new = (r.commit(to)?).tree
+        let steps = turn.steps(d.w, old, new, d.reader())?
+        turn.turn(d.w, tree_of(d, work, rules_of(d, new, steps.map(|s| s.path))?), steps)?
+    }
+    if fresh && let Some(at) = id { write.branch(d.w, name, at, who, "branch: Created from {note}")? }
+    let left = if was.branch == "" { hex.encode(was.id ?? bytes([])) } else { short(was.branch) }
+    // git tells nothing of going from a commit to that same commit
+    if full != "" || was.branch != "" || id != was.id { write.go(d.w, full, id, was, who, "checkout: moving from {left} to {name}")? }
+    // the way back to what no branch may have
+    let mut out = if was.branch == "" && id != was.id && let Some(at) = was.id { "Previous HEAD position was {brief(mut r, at)}\n" } else { "" }
+    if follow.0 != "" {
+        write.follow(d.w, name, follow.0, follow.1)?
+        out = out + "branch '{name}' set up to track '{follow.0}/{short(follow.1)}'.\n"
+    }
+    Ok(out + if loose { "HEAD is now at {brief(mut r, id ?? bytes([]))}" } else if fresh { "Switched to a new branch '{name}'" } else if was.branch == full { "Already on '{name}'" } else { "Switched to branch '{name}'" })
+}
+
+// A commit's short name and the first line of its message.
+fn brief(mut r: repo.Repo, id: Bytes) -> Str {
+    let Ok(c) = r.commit(id) else { return hex.encode(id) }
+    let end = c.text.to_str().index_of("\n\n") ?? c.text.len()
+    "{r.store.brief(id)} {c.text.slice((end + 2).min(c.text.len()), c.text.len()).to_str().lines().get(0) ?? ""}"
+}
+
+fn remotes(d: stage.Desk) -> List[Str] { d.settings.filter(|e| e.section == "remote" && e.key == "fetch").map(|e| e.name).distinct() }
+
+// The remote and its branch that a new branch from here is to follow.
+fn remote_of(d: stage.Desk, from: Str) -> (Str, Str) {
+    let how = config.get(d.settings, "branch", "", "autosetupmerge").to_lower()
+    if from == "" || how == "false" { return ("", "") }
+    let bare = if from.starts_with("refs/remotes/") { from.slice(13, from.len()) } else if from.starts_with("remotes/") { from.slice(8, from.len()) } else { from }
+    for x in remotes(d) {
+        if !bare.starts_with("{x}/") || d.r.ref("refs/heads/{from}").is_some() { continue }
+        let name = bare.slice(x.len() + 1, bare.len())
+        if name != "HEAD" && d.r.ref("refs/remotes/{bare}").is_some() { return (x, "refs/heads/{name}") }
+    }
+    ("", "")
+}
+
+pub fn make(d: stage.Desk, name: Str, from: Str) -> Result[Str, Str] {
+    let mut r = d.r
+    let was = write.head(d.w)?
+    let at = r.resolve(if from == "" { "HEAD" } else { from }).map_error(|e| if from == "" { "there is no commit yet to make a branch from" } else { e })?
+    let id = r.peel(at, 1)?
+    let note = if from != "" { from } else if was.branch == "" { "HEAD" } else { short(was.branch) }
+    write.branch(d.w, name, id, settings.person(d.settings, d.env, d.clock, "committer")?, "branch: Created from {note}")?
+    let (remote, theirs) = remote_of(d, from)
+    if remote == "" { return Ok("") }
+    write.follow(d.w, name, remote, theirs)?
+    Ok("branch '{name}' set up to track '{remote}/{short(theirs)}'.")
+}
+
+pub fn rename(d: stage.Desk, old: Str, new: Str) -> Result[(), Str] {
+    let was = write.head(d.w)?
+    let old = if old != "" { old } else if was.branch == "" { return Err("HEAD is on no branch: say which one to rename") } else { short(was.branch) }
+    if old == new && write.is_branch(old) && d.r.ref("refs/heads/{old}").is_some() { return Ok(()) }
+    if was.id.is_none() && was.branch == "refs/heads/{old}" {
+        // it is only a name yet
+        if !write.is_branch(new) { return Err("`{new}` cannot be the name of a branch") }
+        if d.r.ref("refs/heads/{new}").is_some() { return Err("there is a branch {new} already") }
+        return write.go(d.w, "refs/heads/{new}", None, was, settings.person(d.settings, d.env, d.clock, "committer")?, "")
+    }
+    write.rename_branch(d.w, old, new, settings.person(d.settings, d.env, d.clock, "committer")?)
+}
+
+// Removes a branch whose commits are all in another one: the one it follows,
+// or HEAD. With `force` it goes whatever it has.
+pub fn drop(d: stage.Desk, name: Str, force: Bool) -> Result[Str, Str] {
+    let mut r = d.r
+    let Some(id) = r.ref("refs/heads/{name}") else { return Err("there is no branch {name}") }
+    if !force {
+        let remote = config.get(d.settings, "branch", name, "remote")
+        let theirs = short(config.get(d.settings, "branch", name, "merge"))
+        let up = if remote == "" { None } else if remote == "." { r.ref("refs/heads/{theirs}") } else { r.ref("refs/remotes/{remote}/{theirs}") }
+        let Some(into) = if up.is_some() { up } else { r.head() } else { return Err("there is no commit yet to hold {name} against; -D removes it all the same") }
+        if !r.has(into, id)? { return Err("{name} has commits that are not in {if up.is_some() { "{remote}/{theirs}" } else { "HEAD" }}; -D removes it all the same") }
+    }
+    write.drop_branch(d.w, name, id)?
+    Ok("Deleted branch {name} (was {r.store.brief(id)}).")
+}
+
+// What git says of a HEAD that is on no branch: where it was last sent, and
+// whether it is still there.
+fn detached(mut r: repo.Repo, id: Bytes) -> Str {
+    for l in (r.git.read("logs/HEAD") ?? "").lines().reverse() {
+        let Some(at) = l.index_of("\tcheckout: moving from ") else { continue }
+        let rest = l.slice(at + 23, l.len())
+        let Some(end) = rest.index_of(" to ") else { continue }
+        let to = rest.slice(end + 4, rest.len())
+        let there = hex.decode(l.slice(id.len() * 2 + 1, id.len() * 4 + 1)) ?? id
+        let name = if to == "HEAD" { "" } else { ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"].map(|p| "{p}{to}").find(|n| n.starts_with("refs/") && r.ref(n).is_some()) ?? "" }
+        let mut said = r.store.brief(there)
+        if name != "" && let Some(x) = r.ref(name) && let Ok(c) = r.peel(x, 1) && c == there {
+            said = name
+            for p in ["refs/tags/", "refs/remotes/"] {
+                if name.starts_with(p) { said = name.slice(p.len(), name.len()) }
+            }
+        }
+        return "HEAD detached {if there == id { "at" } else { "from" }} {said}"
+    }
+    "no branch"
+}
+
+// As `git branch`.
+pub fn list(r: repo.Repo, on: Map[Str, Bool]) -> Str {
+    let mut r = r
+    let (head, id) = r.head_of(r.git)
+    let mut out = if head != "" { "" } else if let Some(at) = id { "* ({detached(mut r, at)})\n" } else { "" }
+    for name in r.branches() {
+        let full = "refs/heads/{name}"
+        out = out + (if full == head { "* " } else if on.contains(full) { "+ " } else { "  " }) + name + "\n"
+    }
+    out
+}

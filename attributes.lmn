@@ -1,11 +1,17 @@
-// What `.gitattributes` and the settings say git does to a file before it
-// keeps it. None of that is done here, so what matters is whether any would.
+// What `.gitattributes` and the settings say git does to a file between the
+// disk and its objects. convert.lmn does it.
 use config
+use convert
 use ignore
+use index
 use repo
+use store
 
 pub struct Attributes {
     work: Fs,
+    // the `.gitattributes` that are in the index, by folder, for those that
+    // are gone from the disk
+    stored: fn() -> Map[Str, Str],
     // `$GIT_DIR/info/attributes`, which has the last word, and a person's own
     first: List[Line],
     last: List[Line],
@@ -15,33 +21,84 @@ pub struct Attributes {
     auto: Bool,
     // files are to have Windows line ends on the disk
     windows: Bool,
+    settings: List[config.Entry],
+}
+
+// What becomes of one file.
+pub struct Way {
+    pub how: convert.How,
+    // what else git would do to it, which is not done here, "" for nothing
+    pub why_not: Str,
+    // whether it is shown as text: 0 for no, 1 for yes, 2 for when it looks
+    // like it
+    pub shows: Int,
 }
 
 struct Line {
     rule: ignore.Rules,
+    // of `[attr]name`, which is for no file by itself
+    name: Str,
     says: List[Str],
 }
 
 pub fn open(r: repo.Repo, settings: List[config.Entry], own: Str) -> Attributes {
     let auto = config.get(settings, "core", "", "autocrlf").to_lower()
     let eol = config.get(settings, "core", "", "eol").to_lower()
-    Attributes { work: r.work, first: lines(own, ""), last: lines(r.at.shared.read("info/attributes") ?? "", ""), folders: map(), auto: auto == "input" || config.yes(auto), windows: config.yes(auto) || eol == "crlf" }
+    Attributes { work: r.work, stored: stored(r), first: lines(own, ""), last: lines(r.at.shared.read("info/attributes") ?? "", ""), folders: map(), auto: auto == "input" || config.yes(auto), windows: config.yes(auto) || eol == "crlf" && auto != "input", settings: settings }
+}
+
+// The `.gitattributes` of the index, read when they are asked for.
+fn stored(r: repo.Repo) -> fn() -> Map[Str, Str] {
+    let known: Shared[Option[Map[Str, Str]]] = shared(None)
+    || {
+        if let Some(all) = known.get() { return all }
+        let mut out: Map[Str, Str] = map()
+        // most have none, which the bytes of the index tell at once; a part
+        // of the name can be left out where the file before begins alike
+        if (r.git.read("index") ?? "").contains("ttributes\0") && let Ok(i) = index.read(r.git, r.wide) {
+            let had = kept(r)
+            for f in i.files() {
+                if f.stage == 0 && (f.path == ".gitattributes" || f.path.ends_with("/.gitattributes")) { out[f.path.slice(0, f.path.len() - 14)] = had(f.id).to_str() }
+            }
+        }
+        known.set(Some(out))
+        out
+    }
+}
+
+// The same once some files are gone from the index too.
+pub fn without(self: Attributes, gone: List[Str]) -> Attributes {
+    let some = gone.filter(|p| p.ends_with(".gitattributes"))
+    if some.is_empty() { return self }
+    let mut left = (self.stored)()
+    for p in some { left.remove(p.slice(0, p.len() - 14)) }
+    { self with stored: || left }
 }
 
 // The same where the files of a commit are to be, whose `.gitattributes` are
-// given by folder.
-pub fn of_tree(r: repo.Repo, settings: List[config.Entry], own: Str, texts: Map[Str, Str]) -> Attributes {
+// given by folder. In a worktree that has files already, those git does not
+// know count too.
+pub fn of_tree(r: repo.Repo, settings: List[config.Entry], own: Str, texts: Map[Str, Str], fresh: Bool) -> Attributes {
     let a = open(r, settings, own)
     let mut folders: Map[Str, List[Line]] = map()
+    if !fresh {
+        for under in (a.stored)().keys() { folders[under] = [] }
+    }
     for (under, text) in texts.entries() { folders[under] = lines(text, under) }
-    { a with work: a.work.under(".git/none"), folders: folders }
+    { a with work: if fresh { a.work.under(".git/none") } else { a.work }, stored: || map(), folders: folders }
 }
 
 fn lines(text: Str, under: Str) -> List[Line] {
     let mut out: List[Line] = []
     for l in text.lines() {
         let l = l.trim()
-        if l == "" || l.starts_with("#") || l.starts_with("[attr]") { continue }
+        if l == "" || l.starts_with("#") { continue }
+        // a name for several at once
+        if l.starts_with("[attr]") {
+            let words = l.slice(6, l.len()).replace("\t", " ").split(" ").filter(|w| w != "")
+            if under == "" && !words.is_empty() { out.push(Line { rule: ignore.none(), name: words[0], says: words.skip(1) }) }
+            continue
+        }
         let mut pattern = ""
         let mut rest = ""
         if l.starts_with("\"") {
@@ -56,7 +113,7 @@ fn lines(text: Str, under: Str) -> List[Line] {
         }
         // here one that starts with these is no different from another
         if pattern.starts_with("#") || pattern.starts_with("!") { pattern = "\\" + pattern }
-        out.push(Line { rule: ignore.none().with_file(under, pattern), says: rest.replace("\t", " ").split(" ").filter(|w| w != "") })
+        out.push(Line { rule: ignore.none().with_file(under, pattern), name: "", says: rest.replace("\t", " ").split(" ").filter(|w| w != "") })
     }
     out
 }
@@ -67,100 +124,197 @@ fn of(mut self: Attributes, path: Str) -> Map[Str, Str] {
     let mut at = 0
     while true {
         let under = path.slice(0, at)
-        if !self.folders.contains(under) { self.folders[under] = lines(self.work.read("{under}.gitattributes") ?? "", under) }
+        if !self.folders.contains(under) { self.folders[under] = lines(self.work.read("{under}.gitattributes") ?? ((self.stored)().get(under) ?? ""), under) }
         all = all + (self.folders.get(under) ?? [])
         let Some(k) = path.slice(at, path.len()).index_of("/") else { break }
         at = at + k + 1
     }
     let mut out: Map[Str, Str] = map()
+    let mut names: Map[Str, List[Str]] = map([("binary", ["-diff", "-merge", "-text"])])
     for l in all + self.last {
-        if !l.rule.ignores(path, false) { continue }
-        for word in l.says {
-            if word == "binary" {
-                out["text"] = "-text"
-                continue
-            }
-            let name = word.slice(if word.starts_with("-") || word.starts_with("!") { 1 } else { 0 }, word.index_of("=") ?? word.len())
-            if word.starts_with("!") { out.remove(name) } else { out[name] = word }
-        }
+        if l.name != "" { names[l.name] = l.says } else if l.rule.ignores(path, false) { say(names, l.says, 0, mut out) }
     }
     out
 }
 
-// What git would have a file go through, "" for nothing.
-fn treated(all: Map[Str, Str]) -> Str {
-    if on(all, "filter") { return "goes through the filter `{(all.get("filter") ?? "").replace("filter=", "")}`" }
-    if on(all, "ident") { return "has `ident` set" }
-    if on(all, "working-tree-encoding") { return "is kept in another encoding" }
-    ""
+fn say(names: Map[Str, List[Str]], words: List[Str], deep: Int, mut out: Map[Str, Str]) {
+    for word in words {
+        let from = if word.starts_with("-") || word.starts_with("!") { 1 } else { 0 }
+        let name = word.slice(from, word.index_of("=") ?? word.len())
+        if word.starts_with("!") { out.remove(name) } else { out[name] = word }
+        if word == name && deep < 10 && let Some(more) = names.get(name) { say(names, more, deep + 1, mut out) }
+    }
 }
 
 fn on(all: Map[Str, Str], name: Str) -> Bool { !(all.get(name) ?? "-").starts_with("-") }
 
-// `text`, `-text` or `text=auto`.
-fn text_of(self: Attributes, all: Map[Str, Str]) -> Str {
-    all.get("text") ?? (if on(all, "eol") || on(all, "crlf") { "text" } else if all.contains("crlf") { "-text" } else if self.auto { "text=auto" } else { "-text" })
-}
-
-// Why git would not write a file as it is kept, "" when it would.
-pub fn against_writing(mut self: Attributes, path: Str) -> Str {
+// How git takes a file to the disk and back.
+pub fn way(mut self: Attributes, path: Str) -> Way {
     let all = self.of(path)
-    let why = treated(all)
-    if why != "" { return why }
+    let mut how = convert.plain()
+    // 0 to 2 as in `How`, 3 for `input`, -1 for no word on it
+    let word = |name: Str| match all.get(name) ?? "" {
+        "" => -1,
+        w if w == name => 1,
+        w if w == "-{name}" => 0,
+        w if w == "{name}=auto" => 2,
+        w if w == "{name}=input" => 3,
+        _ => -1,
+    }
+    let mut text = word("text")
+    if text < 0 { text = word("crlf") }
     let eol = all.get("eol") ?? ""
-    if self.text_of(all) != "-text" && (eol == "eol=crlf" || eol == "" && self.windows) { return "is to have Windows line ends" }
-    ""
-}
+    how.windows = self.windows
+    if text != 0 && (eol == "eol=lf" || eol == "eol=crlf") {
+        how.windows = eol == "eol=crlf"
+        if text < 0 { text = 1 }
+    } else if text == 3 { how.windows = false }
+    how.text = if text < 0 {
+        if self.auto { 2 } else { 0 }
+    } else if text == 3 { 1 } else { text }
+    if how.text == 0 { how.windows = false }
+    how.ident = all.get("ident") == Some("ident")
 
-// Why git would not keep a file as it is on the disk, "" when it would.
-pub fn against(mut self: Attributes, path: Str, b: Bytes) -> Str {
-    let all = self.of(path)
-    let why = treated(all)
-    if why != "" { return why }
-    let text = self.text_of(all)
-    if text == "-text" { return "" }
-    let (pairs, data) = look(b)
-    // with `auto`, what does not look like text is left as it is
-    if pairs && !(text == "text=auto" && data) { return "has Windows line ends, which this repository's settings have git change" }
-    ""
-}
-
-// Whether it has a carriage return before a line break, and whether git takes
-// it for something other than text.
-fn look(b: Bytes) -> (Bool, Bool) {
-    let mut pairs = false
-    let mut alone = false
-    let mut odd = 0
-    let mut plain = 0
-    for i in 0..<b.len() {
-        let c = b[i]
-        if c == 13 {
-            if i + 1 < b.len() && b[i + 1] == 10 { pairs = true } else { alone = true }
-        } else if c == 0 {
-            alone = true
-        } else if c == 10 {
-            continue
-        } else if c == 127 || c < 32 && c != 8 && c != 9 && c != 27 && c != 12 {
-            odd = odd + 1
-        } else {
-            plain = plain + 1
+    let mut why = ""
+    let filter = all.get("filter") ?? ""
+    if filter.starts_with("filter=") {
+        let name = filter.slice(7, filter.len())
+        let (clean, process) = (config.get(self.settings, "filter", name, "clean"), config.get(self.settings, "filter", name, "process"))
+        if process.starts_with("git-lfs filter-process") || process == "" && clean.starts_with("git-lfs clean") {
+            how.lfs = true
+            if self.settings.any(|e| e.section == "lfs" && (e.key == "storage" || e.key == "clean" || e.name.starts_with("extension."))) { why = "is kept by Git LFS, with settings of its own that are not known here" }
+        } else if clean + process + config.get(self.settings, "filter", name, "smudge") != "" { why = "goes through the filter `{name}`" }
+    }
+    let coded = all.get("working-tree-encoding") ?? ""
+    if coded.starts_with("working-tree-encoding=") && coded.to_lower() != "working-tree-encoding=utf-8" { why = "is kept in another encoding" }
+    let mut shows = 2
+    let diff = all.get("diff") ?? ""
+    if diff == "diff" { shows = 1 } else if diff == "-diff" { shows = 0 } else if diff != "" {
+        let set = config.get(self.settings, "diff", diff.slice(5, diff.len()), "binary")
+        if set != "" && set != "auto" {
+            shows = if config.yes(set) { 0 } else { 1 }
         }
     }
-    if !b.is_empty() && b[b.len() - 1] == 26 { odd = odd - 1 }
-    (pairs, alone || plain >> 7 < odd)
+    Way { how: how, why_not: why, shows: shows }
+}
+
+// The same for many files, by several tasks: what one has read is there for
+// the others. To add to a map copies it, so there are many small ones.
+pub fn ways(self: Attributes) -> fn(Str) -> Way {
+    let none: Map[Str, List[Line]] = map()
+    let known = (0..<64).map(|_| shared(none))
+    |path| {
+        let mut near: Map[Str, List[Line]] = map()
+        let mut unread: List[Str] = []
+        let mut at = 0
+        while true {
+            let under = path.slice(0, at)
+            if let Some(l) = if self.folders.contains(under) { self.folders.get(under) } else { known[part(under)].get().get(under) } { near[under] = l } else { unread.push(under) }
+            let Some(k) = path.slice(at, path.len()).index_of("/") else { break }
+            at = at + k + 1
+        }
+        let mut mine = { self with folders: near }
+        let w = mine.way(path)
+        for under in unread {
+            let mut all = known[part(under)].get()
+            all[under] = mine.folders[under]
+            known[part(under)].set(all)
+        }
+        w
+    }
+}
+
+fn part(under: Str) -> Int {
+    let mut sum = 0
+    let b = under.to_bytes()
+    for i in 0..<b.len() { sum = (sum * 31 + b[i]) % 1048576 }
+    sum % 64
+}
+
+// Reads what is in the index now, once for all.
+pub fn look(self: Attributes) {
+    let _ = (self.stored)()
+}
+
+// Gives a file of the disk as git would keep it. One that goes through what is
+// not done here stays as it is.
+pub fn keeper(self: Attributes, r: repo.Repo) -> fn(Str, Bytes, Bytes) -> Bytes {
+    let (way, had) = (self.ways(), kept(r))
+    |path, b, id| {
+        let h = way(path).how
+        if h.is_plain() { b } else { convert.to_git(h, b, || had(id)) }
+    }
+}
+
+// Gives what git has of a file, nothing for none.
+pub fn kept(r: repo.Repo) -> fn(Bytes) -> Bytes {
+    let store = r.store
+    |id| {
+        let mut s = store.fork()
+        if id.is_empty() { id } else { s.read(id).map(|o| o.data) ?? bytes([]) }
+    }
+}
+
+// What writes the files of a commit: why one cannot be, from its path and its
+// object, or "", and how it is to be on the disk.
+pub struct Writer {
+    pub why_not: fn(Str, Bytes) -> Str,
+    pub smudge: fn(Str, Bytes) -> Result[Bytes, Str],
+}
+
+pub fn writer(self: Attributes, r: repo.Repo) -> Writer {
+    let (way, had) = (self.ways(), kept(r))
+    let (shared, wide) = (r.at.shared, r.wide)
+    Writer {
+        why_not: |path, id| {
+            let w = way(path)
+            if w.why_not != "" { return "{w.why_not}, which is not done here: use git for it" }
+            if w.how.lfs && let Some(p) = convert.points(had(id)) && p.size > 0 && !shared.exists("lfs/{convert.place(p)}") { return "is kept by Git LFS and is not here yet: get it with `git lfs fetch`" }
+            ""
+        },
+        smudge: |path, b| {
+            let h = way(path).how
+            if h.is_plain() { return Ok(b) }
+            convert.to_disk(h, b, |b| store.name_of(b, wide), |p| {
+                let text = shared.read("lfs/{convert.place(p)}").map_error(|e| "{path}, which Git LFS keeps: {e.message()}")?
+                if text.len() == p.size { Ok(text.to_bytes()) } else { Err("{path} is damaged where Git LFS keeps it") }
+            })
+        },
+    }
+}
+
+// How a file is merged: "" as text, `-merge` not at all, else by the name of
+// the way to do it.
+pub fn merging(mut self: Attributes, path: Str) -> Str {
+    let all = self.of(path)
+    if all.contains("conflict-marker-size") { return "conflict-marker-size" }
+    let how = all.get("merge") ?? ""
+    if how == "merge=binary" { return "-merge" }
+    if !how.starts_with("merge=") {
+        return if how == "-merge" { how } else { "" }
+    }
+    // git takes a name it has no settings for as text
+    let name = how.slice(6, how.len())
+    if name == "union" || config.get(self.settings, "merge", name, "driver") != "" { name } else { "" }
 }
 
 test "attributes" (fs: virtual Fs) {
     let _ = fs.make_dir("a")
-    let _ = fs.write(".gitattributes", "* text=auto\n*.bin filter=lfs diff=lfs -text\n*.png binary\n\"with space\" ident\n")
-    let _ = fs.write("a/.gitattributes", "*.bin -filter\n/x eol=lf\n")
-    let mut a = Attributes { work: fs, first: [], last: [], folders: map(), auto: false, windows: false }
-    let dos = "a\r\nb\r\n".to_bytes()
-    assert(a.against("x.bin", dos).contains("lfs"))
-    assert_eq(a.against("a/x.bin", dos), "")
-    assert(a.against("with space", dos).contains("ident"))
-    assert(a.against("a.txt", dos).contains("line ends"))
-    assert_eq(a.against("a.txt", "a\nb".to_bytes()), "")
-    assert_eq(a.against("a.txt", "a\r\nb\0".to_bytes()), "")
-    assert_eq(a.against("a.png", dos), "")
+    let _ = fs.write(".gitattributes", "[attr]both text eol=crlf\n* text=auto\n*.bin filter=lfs diff=lfs merge=lfs -text\n*.png binary\n\"with space\" ident\n*.odd filter=odd\n*.none filter=none\n*.two both\n")
+    let _ = fs.write("a/.gitattributes", "*.bin -filter\n/x eol=lf\n/y !text\n")
+    let says = config.parse("[filter \"lfs\"]\n\tprocess = git-lfs filter-process\n[filter \"odd\"]\n\tsmudge = odd\n")
+    let mut a = Attributes { work: fs, stored: || map(), first: [], last: [], folders: map(), auto: false, windows: false, settings: says }
+    let guess = { convert.plain() with text: 2 }
+    assert_eq(a.way("x.bin").how, { convert.plain() with lfs: true })
+    assert_eq(a.way("a/x.bin").how, convert.plain())
+    assert_eq(a.way("with space").how, { guess with ident: true })
+    assert_eq(a.way("a.txt"), Way { how: guess, why_not: "", shows: 2 })
+    assert_eq(a.way("a.png").how, convert.plain())
+    assert_eq(a.way("a/x").how, guess)
+    assert_eq(a.way("a/y").how, convert.plain())
+    assert_eq(a.way("a.two").how, { convert.plain() with text: 1, windows: true })
+    assert(a.way("x.odd").why_not.contains("odd"))
+    assert_eq(a.way("x.none").why_not, "")
+    assert_eq(a.merging("x.bin"), "")
+    assert_eq(a.merging("a.png"), "-merge")
 }

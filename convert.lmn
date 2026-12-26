@@ -1,0 +1,258 @@
+// What git does to a file between the disk and its objects: the ends of lines,
+// `$Id$`, and the pointers that Git LFS keeps in place of large files. It uses
+// only Limen's library, so another program can take the file as it is. Which
+// of these a file goes through is for the caller to tell.
+use hash
+use hex
+
+pub struct How {
+    // whether it is text: 0 for no, 1 for yes, 2 for when it looks like it
+    pub text: Int,
+    // its lines end in CR LF on the disk
+    pub windows: Bool,
+    pub ident: Bool,
+    pub lfs: Bool,
+}
+
+pub fn plain() -> How { How { text: 0, windows: false, ident: false, lfs: false } }
+
+pub fn is_plain(self: How) -> Bool { self.text == 0 && !self.ident && !self.lfs }
+
+// What is in a text.
+struct Look {
+    pairs: Int,
+    lone_cr: Int,
+    lone_lf: Int,
+    // it is something other than text
+    data: Bool,
+}
+
+fn look(b: Bytes) -> Look {
+    let mut pairs = 0
+    let mut lone_cr = 0
+    let mut lone_lf = 0
+    let mut zeros = 0
+    let mut odd = 0
+    let mut plain = 0
+    let mut last = 0
+    for i in 0..<b.len() {
+        let c = b[i]
+        if c >= 32 {
+            if c == 127 { odd = odd + 1 } else { plain = plain + 1 }
+        } else if c == 10 {
+            if last == 13 { pairs = pairs + 1 } else { lone_lf = lone_lf + 1 }
+        } else if c == 13 {
+            lone_cr = lone_cr + 1
+        } else if c == 8 || c == 9 || c == 12 || c == 27 {
+            plain = plain + 1
+        } else {
+            if c == 0 { zeros = zeros + 1 }
+            odd = odd + 1
+        }
+        last = c
+    }
+    if last == 26 { odd = odd - 1 }
+    lone_cr = lone_cr - pairs
+    Look { pairs: pairs, lone_cr: lone_cr, lone_lf: lone_lf, data: lone_cr > 0 || zeros > 0 || plain >> 7 < odd }
+}
+
+// Whether git would write its lines with CR LF.
+fn gains(h: How, l: Look) -> Bool {
+    h.windows && h.text != 0 && l.lone_lf > 0 && !(h.text == 2 && (l.lone_cr > 0 || l.pairs > 0 || l.data))
+}
+
+// Whether git would take the CR from its lines. `had` gives what git has of
+// the file, for one that is there with them stays so.
+fn loses(h: How, l: Look, had: fn() -> Bytes) -> Bool {
+    if h.text == 0 || l.pairs == 0 { return false }
+    if h.text == 1 { return true }
+    if l.data { return false }
+    let before = look(had())
+    before.data || before.pairs == 0
+}
+
+// A file as git keeps it, from how it is on the disk.
+pub fn to_git(h: How, b: Bytes, had: fn() -> Bytes) -> Bytes {
+    if b.is_empty() { return b }
+    let mut b = if h.lfs { pointer(b) } else { b }
+    if h.text != 0 && loses(h, look(b), had) { b = without_cr(b) }
+    if h.ident { with_ident(b, "") } else { b }
+}
+
+// What of its lines would not come back as they are, "" for nothing. git
+// refuses these when `core.safecrlf` says so.
+pub fn unsafe_ends(h: How, b: Bytes, had: fn() -> Bytes) -> Str {
+    if h.text == 0 || b.is_empty() { return "" }
+    let l = look(b)
+    if h.text == 2 && l.data { return "" }
+    let mut l2 = l
+    if loses(h, l, had) { l2 = { l with lone_lf: l.lone_lf + l.pairs, pairs: 0 } }
+    if gains(h, l2) { l2 = { l2 with pairs: l2.pairs + l2.lone_lf, lone_lf: 0 } }
+    if l.pairs > 0 && l2.pairs == 0 { "CRLF would be replaced by LF" } else if l.lone_lf > 0 && l2.lone_lf == 0 { "LF would be replaced by CRLF" } else { "" }
+}
+
+// A file as it is to be on the disk, from how git keeps it. `name` gives the
+// name git has for it, and `large` a file that a pointer of Git LFS is for.
+pub fn to_disk(h: How, b: Bytes, name: fn(Bytes) -> Bytes, large: fn(Pointer) -> Result[Bytes, Str]) -> Result[Bytes, Str] {
+    if h.lfs && let Some(p) = points(b) {
+        return if p.size == 0 { Ok(bytes([])) } else { large(p) }
+    }
+    let mut b = b
+    if h.ident && has_ident(b) { b = with_ident(b, ": {hex.encode(name(b))} ") }
+    if h.windows && gains(h, look(b)) { b = with_cr(b) }
+    Ok(b)
+}
+
+fn without_cr(b: Bytes) -> Bytes {
+    let mut out = bytes([])
+    let mut from = 0
+    for i in 0..<b.len() - 1 {
+        if b[i] == 13 && b[i + 1] == 10 {
+            out.push_all(b.slice(from, i))
+            from = i + 1
+        }
+    }
+    out.push_all(b.slice(from, b.len()))
+    out
+}
+
+fn with_cr(b: Bytes) -> Bytes {
+    let mut out = bytes([])
+    let mut from = 0
+    for i in 0..<b.len() {
+        if b[i] == 10 && (i == 0 || b[i - 1] != 13) {
+            out.push_all(b.slice(from, i))
+            out.push(13)
+            from = i
+        }
+    }
+    out.push_all(b.slice(from, b.len()))
+    out
+}
+
+// ---------- $Id$ ----------
+
+// Where the `$` is that ends what begins at `at`, on the same line.
+fn closing(b: Bytes, at: Int) -> Int {
+    let mut i = at
+    while i < b.len() && b[i] != 10 {
+        if b[i] == 36 { return i }
+        i = i + 1
+    }
+    -1
+}
+
+fn has_ident(b: Bytes) -> Bool {
+    for i in 0..<b.len() - 3 {
+        if b[i] == 36 && b[i + 1] == 73 && b[i + 2] == 100 && (b[i + 3] == 36 || b[i + 3] == 58 && closing(b, i + 4) >= 0) { return true }
+    }
+    false
+}
+
+// Has each `$Id$` and `$Id: ... $` say something else.
+fn with_ident(b: Bytes, says: Str) -> Bytes {
+    let new = "Id{says}$".to_bytes()
+    let mut out = bytes([])
+    let mut from = 0
+    let mut i = 0
+    while i + 3 < b.len() {
+        if b[i] != 36 || b[i + 1] != 73 || b[i + 2] != 100 || b[i + 3] != 36 && b[i + 3] != 58 {
+            i = i + 1
+            continue
+        }
+        let end = if b[i + 3] == 36 { i + 3 } else { closing(b, i + 4) }
+        // one with more words in it is another program's
+        if end < 0 || says != "" && b[i + 3] == 58 && b.slice(i + 5, (end - 1).max(i + 5)).to_str().contains(" ") {
+            i = i + 1
+            continue
+        }
+        out.push_all(b.slice(from, i + 1))
+        out.push_all(new)
+        i = end + 1
+        from = i
+    }
+    out.push_all(b.slice(from, b.len()))
+    out
+}
+
+// ---------- Git LFS ----------
+
+pub struct Pointer {
+    // the SHA-256 of the file, in hexadecimal
+    pub sum: Str,
+    pub size: Int,
+}
+
+fn version() -> Str { "version https://git-lfs.github.com/spec/v1\n" }
+
+pub fn points(b: Bytes) -> Option[Pointer] {
+    if b.len() >= 1024 || b.len() < 100 || b[0] != 118 { return None }
+    let text = b.to_str()
+    if !text.starts_with(version()) { return None }
+    let mut sum = ""
+    let mut size = -1
+    for l in text.slice(version().len(), text.len()).lines() {
+        if l.starts_with("oid sha256:") && sum == "" {
+            sum = l.slice(11, l.len()).trim()
+        } else if l.starts_with("size ") && sum != "" && size < 0 {
+            size = l.slice(5, l.len()).trim().parse_int() ?? -1
+        } else {
+            return None
+        }
+    }
+    if size < 0 || sum.len() != 64 || hex.decode(sum).is_err() || sum != sum.to_lower() { return None }
+    Some(Pointer { sum: sum, size: size })
+}
+
+// What git keeps of a large file. One that is a pointer already stays.
+pub fn pointer(b: Bytes) -> Bytes {
+    if b.is_empty() || points(b).is_some() { return b }
+    "{version()}oid sha256:{hex.encode(hash.sha256(b))}\nsize {b.len()}\n".to_bytes()
+}
+
+// Where Git LFS keeps a file, in its folder.
+pub fn place(p: Pointer) -> Str { "objects/{p.sum.slice(0, 2)}/{p.sum.slice(2, 4)}/{p.sum}" }
+
+test "the ends of lines" {
+    let none = || bytes([])
+    let dos = "a\r\nb\r\n".to_bytes()
+    let unix = "a\nb\n".to_bytes()
+    let mixed = "a\r\nb\n".to_bytes()
+    let as_text = { plain() with text: 1 }
+    let guess = { plain() with text: 2 }
+    let out = |h: How, b: Bytes| to_disk({ h with windows: true }, b, |b| b, |_| Err("")) ?? none()
+    assert_eq(to_git(plain(), dos, none), dos)
+    assert_eq(to_git(as_text, dos, none), unix)
+    assert_eq(to_git(guess, dos, none), unix)
+    assert_eq(to_git(guess, dos, || dos), dos)
+    assert_eq(to_git(as_text, dos, || dos), unix)
+    assert_eq(to_git(guess, "a\r\nb\0".to_bytes(), none), "a\r\nb\0".to_bytes())
+    assert_eq(out(as_text, unix), dos)
+    assert_eq(out(as_text, mixed), dos)
+    assert_eq(out(guess, mixed), mixed)
+    assert_eq(out(guess, unix), dos)
+    assert_eq(unsafe_ends(as_text, dos, none), "CRLF would be replaced by LF")
+    assert_eq(unsafe_ends({ as_text with windows: true }, dos, none), "")
+}
+
+test "ident" {
+    let h = { plain() with ident: true }
+    let name = |_: Bytes| bytes([1, 255])
+    let out = |t: Str| (to_disk(h, t.to_bytes(), name, |_| Err("")) ?? bytes([])).to_str()
+    assert_eq(out("x $Id$ y"), "x $Id: 01ff $ y")
+    assert_eq(out("$Id: 77 $"), "$Id: 01ff $")
+    assert_eq(out("$Id: a b c $"), "$Id: a b c $")
+    assert_eq(out("$Id: a\n$"), "$Id: a\n$")
+    assert_eq(to_git(h, "x $Id: 01ff $ y$Id: a b c $".to_bytes(), || bytes([])).to_str(), "x $Id$ y$Id$")
+}
+
+test "pointers" {
+    let h = { plain() with lfs: true }
+    let p = to_git(h, "large\n".to_bytes(), || bytes([]))
+    assert_eq(p.to_str(), "version https://git-lfs.github.com/spec/v1\noid sha256:cfde4c2c1f3eb1de5b0a2a9cb1ee8f7d5ff1e4a8c5f51ddbf5a8a8d0b5ae6c4d\nsize 6\n".replace("cfde4c2c1f3eb1de5b0a2a9cb1ee8f7d5ff1e4a8c5f51ddbf5a8a8d0b5ae6c4d", hex.encode(hash.sha256("large\n".to_bytes()))))
+    assert_eq(to_git(h, p, || bytes([])), p)
+    assert_eq(points(p).map(|x| x.size), Some(6))
+    assert_eq(points("version x".to_bytes()).is_none(), true)
+    assert_eq(to_disk(h, p, |b| b, |_| Ok("large\n".to_bytes())), Ok("large\n".to_bytes()))
+    assert_eq(to_disk(h, "not one".to_bytes(), |b| b, |_| Err("")), Ok("not one".to_bytes()))
+}

@@ -122,6 +122,41 @@ fn tab(b: Bytes, from: Int, to: Int) -> Option[Int] {
     None
 }
 
+// Who wrote a commit, and when: `2026-01-31 12:00:00 +0100`.
+pub fn author(b: Bytes) -> (Str, Str) {
+    let end = head_end(b)
+    let mut i = 0
+    while i < end {
+        let stop = repo.line_end(b, i)
+        if b.slice(i, i + 7).to_str() == "author " {
+            let mut at = stop
+            while at > i && b[at - 1] != 62 { at = at - 1 }
+            let mut close = at
+            while close > i + 7 && b[close] != 60 { close = close - 1 }
+            let zone = b.slice(stop - 5, stop).to_str()
+            let z = zone.slice(1, 5).parse_int() ?? 0
+            return (b.slice(i + 7, close).to_str().trim(), iso(repo.digits_at(b, at + 1), (z / 100 * 60 + z % 100) * if zone.starts_with("-") { -1 } else { 1 }))
+        }
+        i = stop + 1
+    }
+    ("", "")
+}
+
+// `2026-01-31 12:00:00 +0100`, from seconds and how many minutes the clock is
+// ahead of UTC.
+pub fn iso(time: Int, ahead: Int) -> Str {
+    let t = time + ahead * 60
+    let mut days = t / 86400
+    let mut s = t % 86400
+    if s < 0 {
+        s = s + 86400
+        days = days - 1
+    }
+    let (y, m, d) = civil(days)
+    let far = ahead.abs()
+    "{y}-{two(m)}-{two(d)} {two(s / 3600)}:{two(s / 60 % 60)}:{two(s % 60)} {if ahead < 0 { "-" } else { "+" }}{two(far / 60)}{two(far % 60)}"
+}
+
 // `Thu Jan 1 01:00:00 1970 +0100`, from seconds and text that ends in a zone.
 fn date(time: Int, text: Str) -> Str {
     let zone = text.slice(text.len() - 5, text.len())

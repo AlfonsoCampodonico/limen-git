@@ -59,6 +59,7 @@ jobs:
 
       - name: Write as git does
         run: |
-          for seed in 1 2 3 4 5 6; do python3 dev/writes.py build/limen-git $seed 50; done
+          for seed in 1 2 3 4 5 6 100 101 102 103; do python3 dev/writes.py build/limen-git $seed 50; done
+          for seed in 1 2 3 4 5 6 100 101; do python3 dev/merges.py build/limen-git $seed 40; done
           for kind in sha1 sha256; do python3 dev/worktree_writes.py build/limen-git $kind; done
           sh dev/choices_repo.sh build/limen-git

@@ -1,10 +1,13 @@
 // Some of git's commands, in Limen. dev/build.sh builds it with what it needs:
 // the folder it is started in, the rest of the disk for a repository that is
 // not all there, and the few variables that tell git who a person is.
+use blames
+use branches
 use changes
 use hex
 use index
 use log
+use merges
 use patch
 use places
 use renames
@@ -19,13 +22,13 @@ fn main(root: Root) -> Result[(), Str] {
     // all but the commands that write have only this
     let reach = places.reach(here.read_only(), disk.read_only())
     let mut r = repo.open(reach, reach.find(reach.path)?)?
-    if let Ok(all) = settings.read(r, root.env) { r.reach = r.reach.ignoring(settings.ignores(r, root.env, all)) }
     let rest = args.skip(1)
-    let desk = || stage.desk(r, places.reach(here, disk), root.env, root.clock)
+    let few = args.get(0) != Some("worktree") && rest.len() <= 8 && !rest.any(|a| a.starts_with("-"))
+    let desk = || stage.desk(r, places.reach(here, disk), root.env, root.clock, few: few)
     match args.get(0) ?? "" {
-        "log" => show_log(root.stdout, mut r, rest),
-        "status" => show_status(root.stdout, mut r, rest),
-        "diff" => show_diff(root.stdout, mut r, rest),
+        "log" => show_log(root.stdout, if rest.contains("-p") { own(r, root.env, soon: true) } else { r }, rest),
+        "status" => show_status(root.stdout, own(r, root.env), rest),
+        "diff" => show_diff(root.stdout, own(r, root.env), rest),
         "worktree" => match rest.get(0) ?? "" {
             "add" => make_tree(root.stdout, desk()?, places.reach(here, disk), rest.skip(1)),
             "remove" => remove_tree(desk()?, places.reach(here, disk), rest.skip(1)),
@@ -33,9 +36,22 @@ fn main(root: Root) -> Result[(), Str] {
         },
         "add" => add(desk()?, rest),
         "restore" => restore(desk()?, rest),
+        "blame" => show_blame(root.stdout, stage.desk(r, reach, root.env, root.clock)?, rest),
+        "branch" => {
+            let plain = rest.filter(|a| a != "--list" && a != "-l")
+            if plain.is_empty() { show_branches(root.stdout, r) } else { branch(root.stdout, desk()?, plain) }
+        },
+        "switch" => switch(root.stdout, desk()?, places.reach(here, disk), rest),
+        "merge" => merge_in(root.stdout, desk()?, places.reach(here, disk), rest),
         "commit" => commit(root.stdout, desk()?, rest),
         _ => Err(usage()),
     }
+}
+
+// The repository with a person's own settings.
+fn own(r: repo.Repo, env: Env, soon: Bool = false) -> repo.Repo {
+    let Ok(all) = settings.read(r, env) else { return r }
+    stage.dressed(r, env, all, soon: soon)
 }
 
 fn usage() -> Str {
@@ -46,6 +62,10 @@ fn usage() -> Str {
         "       limen-git add PATH... | -A | -u",
         "       limen-git restore --staged PATH...",
         "       limen-git commit -m MESSAGE [-a] [--amend] [--allow-empty] [--no-verify] [--no-gpg-sign]",
+        "       limen-git branch [NAME [COMMIT]] | -d NAME | -D NAME | -m [OLD] NEW",
+        "       limen-git switch BRANCH | - | -c NEW [COMMIT] | --detach COMMIT",
+        "       limen-git merge [-m MESSAGE] [--no-ff | --ff-only] BRANCH | --abort",
+        "       limen-git blame [-L FIRST,LAST] [COMMIT] [--] FILE",
         "       limen-git worktree list [--porcelain]",
         "       limen-git worktree add [-b BRANCH | --detach] [--no-verify] PATH [COMMIT]",
         "       limen-git worktree remove [--force] PATH",
@@ -77,6 +97,110 @@ fn restore(d: stage.Desk, args: List[Str]) -> Result[(), Str] {
     d.unstage(paths)
 }
 
+fn show_blame(out: Stdout, d: stage.Desk, args: List[Str]) -> Result[(), Str] {
+    let mut lines = (0, 0)
+    let mut names: List[Str] = []
+    let mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        i = i + 1
+        if a.starts_with("-L") {
+            let said = if a == "-L" { args.get(i) ?? "" } else { a.slice(2, a.len()) }
+            if a == "-L" { i = i + 1 }
+            let parts = said.split(",")
+            let first = if parts[0] == "" { Some(1) } else { parts[0].parse_int() }
+            let last = if parts.len() < 2 || parts[1] == "" { Some(0) } else if parts[1].starts_with("+") { parts[1].slice(1, parts[1].len()).parse_int().map(|n| (first ?? 1) + n - 1) } else { parts[1].parse_int() }
+            let (Some(x), Some(y)) = (first, last) else { return Err("-L takes two numbers of lines, as 10,20 or 10,+5") }
+            if x < 1 || y != 0 && y < x { return Err("-L takes the first line and one after it") }
+            lines = (x, y)
+        } else if a.starts_with("-") && a != "--" { return Err("blame does not know {a}") } else if a != "--" { names.push(a) }
+    }
+    if names.is_empty() || names.len() > 2 { return Err("blame takes a file, and a commit before it if you want one") }
+    let path = d.path_of(names[names.len() - 1])?
+    out.write((blames.write(d, path, if names.len() == 2 { names[0] } else { "" }, lines)?).to_str())
+    Ok(())
+}
+
+fn show_branches(out: Stdout, r: repo.Repo) -> Result[(), Str] {
+    let mut on: Map[Str, Bool] = map()
+    for t in r.at.trees(r.reach) {
+        let (branch, _) = r.head_of(t.git)
+        if !t.bare { on[branch] = true }
+    }
+    out.write(branches.list(r, on))
+    Ok(())
+}
+
+fn branch(out: Stdout, d: stage.Desk, args: List[Str]) -> Result[(), Str] {
+    let how = if args[0].starts_with("-") { args[0] } else { "" }
+    let names = if how == "" { args } else { args.skip(1) }
+    if let Some(a) = names.find(|a| a.starts_with("-")) { return Err("branch does not know {a} here") }
+    match how {
+        "" if names.len() < 3 => {
+            let said = branches.make(d, names[0], names.get(1) ?? "")?
+            if said != "" { out.print(said) }
+        },
+        "-d" | "-D" if !names.is_empty() => {
+            for name in names { out.print(branches.drop(d, name, how == "-D")?) }
+        },
+        "-m" if names.len() == 1 => { return branches.rename(d, "", names[0]) },
+        "-m" if names.len() == 2 => { return branches.rename(d, names[0], names[1]) },
+        _ => { return Err(usage()) },
+    }
+    Ok(())
+}
+
+fn switch(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Result[(), Str] {
+    let mut wish = branches.Wish { name: "", fresh: false, from: "", loose: false, no_hooks: false }
+    let mut rest: List[Str] = []
+    for a in args {
+        match a {
+            "-c" | "--create" => { wish.fresh = true },
+            "-d" | "--detach" => { wish.loose = true },
+            "--no-verify" => { wish.no_hooks = true },
+            _ if a.starts_with("-") && a != "-" => { return Err("switch does not know {a}") },
+            _ => rest.push(a),
+        }
+    }
+    if wish.loose && rest.is_empty() { rest.push("") }
+    if rest.is_empty() || rest.len() > (if wish.fresh { 2 } else { 1 }) || wish.fresh && wish.loose { return Err("switch takes a branch, -c and a new one, or --detach and a commit") }
+    wish.name = rest[0]
+    wish.from = rest.get(1) ?? ""
+    out.print(branches.switch(d, reach.folder(d.r.at.root), wish)?)
+    Ok(())
+}
+
+fn merge_in(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Result[(), Str] {
+    let mut wish = merges.Wish { name: "", message: "", ff: "", no_hooks: false, no_sign: false }
+    let work = reach.folder(d.r.at.root)
+    let mut i = 0
+    while i < args.len() {
+        match args[i] {
+            "--abort" => {
+                return if args.len() == 1 { merges.stop(d, work) } else { Err("merge takes --abort alone") }
+            },
+            "--no-ff" => { wish.ff = "no" },
+            "--ff" => { wish.ff = "yes" },
+            "--ff-only" => { wish.ff = "only" },
+            "--no-verify" => { wish.no_hooks = true },
+            "--no-gpg-sign" => { wish.no_sign = true },
+            "--no-edit" => {},
+            "-m" if i + 1 < args.len() => {
+                i = i + 1
+                wish.message = if wish.message == "" { args[i] } else { "{wish.message}\n\n{args[i]}" }
+            },
+            a if a.starts_with("-") => { return Err("merge does not know {a}") },
+            a if wish.name != "" => { return Err("merge takes one branch at a time, and there is {a} too") },
+            a => { wish.name = a },
+        }
+        i = i + 1
+    }
+    if wish.name == "" { return Err("merge takes a branch or a commit") }
+    let (said, done) = merges.run(d, work, wish)?
+    out.print(said)
+    if done { Ok(()) } else { Err("there are conflicts") }
+}
+
 fn commit(out: Stdout, d: stage.Desk, args: List[Str]) -> Result[(), Str] {
     let mut wish = stage.Wish { message: "", all: false, amend: false, empty: false, no_hooks: false, no_sign: false }
     let mut parts: List[Str] = []
@@ -105,7 +229,8 @@ fn commit(out: Stdout, d: stage.Desk, args: List[Str]) -> Result[(), Str] {
     Ok(())
 }
 
-fn show_log(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+fn show_log(out: Stdout, r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+    let mut r = r
     let mut most = 0x7fff_ffff_ffff
     let mut short = false
     let mut patches = false
@@ -140,7 +265,7 @@ fn show_log(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
         from.push(h)
     }
     let ends = r.shallow()
-    if patches || short { r.store.warm() }
+    if (patches || short) && most > 16 { r.store.warm() }
     let mut w = r.walk(from)?
     // commits are written by several tasks at once, a batch at a time: small
     // ones first, for whoever reads only the start
@@ -157,6 +282,13 @@ fn show_log(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
         n = n + batch.len()
         let shared = r
         let start = first
+        if batch.len() <= if patches { 1 } else { 64 } {
+            // not worth starting tasks for
+            out.write((write_commits(shared, batch, short, patches, moves, start)?).to_str())
+            first = false
+            size = 512
+            continue
+        }
         let texts = group g {
             for (k, piece) in batch.chunks(((batch.len() + 15) / 16).max(16)).with_index() {
                 g.go(|| write_commits(shared, piece, short, patches, moves, start && k == 0))
@@ -196,7 +328,8 @@ fn write_commits(shared: repo.Repo, commits: List[repo.Commit], short: Bool, pat
 }
 
 // As `git status --porcelain`.
-fn show_status(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+fn show_status(out: Stdout, r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+    let mut r = r
     for a in args {
         if a != "--no-renames" { return Err("status does not know {a}") }
     }
@@ -204,7 +337,7 @@ fn show_status(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str
     let known = index.read(r.git, r.wide)?
     let last = head_tree(mut r)?
     let mut staged = changes.staged(mut r, last, known)?
-    let disk = changes.disk(r, known, true)?
+    let disk = changes.disk(r, known, true, by_size: true)?
     let mut changed = disk.changed
     if args.is_empty() {
         staged = renames.find(mut r, staged, false)?
@@ -250,7 +383,8 @@ fn head_tree(mut r: repo.Repo) -> Result[Bytes, Str] {
 
 // As `git diff`: the files against the index, the index against
 // a commit, or a commit against another.
-fn show_diff(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+fn show_diff(out: Stdout, r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+    let mut r = r
     let cached = args.contains("--cached") || args.contains("--staged")
     let mut of: List[Bytes] = []
     let mut moves = true
@@ -288,6 +422,11 @@ fn show_diff(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] 
     // a batch of files at a time, by several tasks at once
     for batch in all.chunks(1024) {
         let shared = r
+        if batch.len() <= 4 {
+            // not worth starting a task for
+            out.write((write_changes(shared, batch, disk)?).to_str())
+            continue
+        }
         let texts = group g {
             for piece in batch.chunks(((batch.len() + 15) / 16).max(4)) {
                 g.go(|| write_changes(shared, piece, disk))
