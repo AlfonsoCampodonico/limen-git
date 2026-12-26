@@ -9,6 +9,9 @@ with git in one and limen-git in the other, and after each command compares
 the files, the index, the status, every commit with its message, the branches,
 their history and the settings, and has git check all of it.
 Nothing outside that folder is touched.
+
+With a seed of 100 and more the files are ones that git changes on the way in
+and out: line ends, `$Id$`, and Git LFS where that is installed.
 """
 import difflib, hashlib, os, random, shutil, subprocess, sys, tempfile
 
@@ -29,6 +32,14 @@ with open(os.path.join(home, "more"), "w") as f:
     f.write("[user]\n\temail = ann@example.com\n")
 base = {"PATH": os.environ["PATH"], "HOME": home, "GIT_CONFIG_NOSYSTEM": "1", "TZ": "UTC", "LC_ALL": "C"}
 clock = 1700000000
+changing = seed >= 100
+touched = 1600000000
+lfs = changing and seed % 2 == 0 and shutil.which("git-lfs")
+if changing:
+    with open(os.path.join(home, "more"), "a") as f:
+        f.write(["", "[core]\n\tautocrlf = true\n", "[core]\n\tautocrlf = input\n", "[core]\n\teol = crlf\n", "[core]\n\tsafecrlf = true\n"][seed % 5])
+        if lfs:
+            f.write('[filter "lfs"]\n\tprocess = git-lfs filter-process\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\trequired = true\n')
 mine, theirs = os.path.join(top, "mine"), os.path.join(top, "theirs")
 
 
@@ -77,6 +88,8 @@ def state(where):
             out["log " + os.path.relpath(p, logs)] = open(p, "rb").read()
     out["settings"] = open(os.path.join(where, ".git/config"), "rb").read()
     out["files"] = "\n".join(sorted(look(where))).encode()
+    if lfs:
+        out["large"] = "\n".join(sorted(n for d, ds, fs in os.walk(os.path.join(where, ".git/lfs/objects")) for n in fs)).encode()
     out["left"] = b"".join(os.fsencode(os.path.join(d, n)) for d, ds, fs in os.walk(os.path.join(where, ".git")) for n in ds + fs if ".lock" in n or n.startswith("tmp_obj"))
     return out
 
@@ -133,7 +146,16 @@ def stir():
     for _ in range(rng.randint(1, 6)):
         there = files()
         what = rng.random()
-        if what < 0.45 or not there:
+        if changing and what < 0.12:
+            says = ["* text=auto", "*.x text", "a* text eol=crlf", "lines eol=lf", "Z -text", "* ident", "[attr]w text eol=crlf\nb w", "deep/** crlf", "*.sh crlf=input", "* !text", "* text=auto eol=crlf", "a binary", "*.x filter=none"]
+            if lfs:
+                says += ["Z filter=lfs diff=lfs merge=lfs -text", "deep/* filter=lfs -text", "a filter=lfs"]
+            put(rng.choice([".gitattributes", ".gitattributes", "deep/.gitattributes"]), "".join(l + "\n" for l in rng.sample(says, rng.randint(0, 4))).encode())
+        elif changing and what < 0.5:
+            words = [b"one", b"two", b"$Id$", b"$Id: 0123 $", b"$Id: a b $", b"$Id", b"", b"\r", b"x" * 30]
+            ends = rng.choice([[b"\n"], [b"\r\n"], [b"\n", b"\r\n"], [b"\n", b"\r\n", b"\r", b"\0"]])
+            put(some_path(), b"".join(rng.choice(words) + rng.choice(ends) for _ in range(rng.choice([0, 1, 5, 40]))))
+        elif what < 0.45 or not there:
             put(some_path(), bytes(rng.choice(b"ab\n\0\r") for _ in range(rng.choice([0, 1, 5, 300, 70000]))), mode=rng.choice([0o644, 0o644, 0o755]))
         elif what < 0.55:
             # none that leads to itself: git stops at those
@@ -156,6 +178,17 @@ def stir():
                     with open(os.path.join(w, p), "ab") as f:
                         f.write(b"more\n")
             both(more)
+
+
+def touch():
+    """Has all files look changed. git takes one for as it was by the second,
+    and this by less, so either could pass over one that the other looks at."""
+    global touched
+    touched += 1
+    for w in mine, theirs:
+        for p in files():
+            if os.path.lexists(os.path.join(w, p)):
+                os.utime(os.path.join(w, p), (touched, touched), follow_symlinks=False)
 
 
 def known():
@@ -218,6 +251,8 @@ for where in mine, theirs:
 counts = {}
 for n in range(rounds):
     stir()
+    if changing:
+        touch()
     if n % 9 == 4:
         # git's own work in between: a pack, packed branches, or no branch
         what = rng.choice([["gc", "-q"], ["pack-refs", "--all"], ["checkout", "-q", "--detach"], ["checkout", "-q", "-f", "-B", "main"]])
@@ -242,6 +277,10 @@ for n in range(rounds):
         for w in mine, theirs:
             if not any(p.startswith(k + "/") for k in known()):
                 run(w, "git", "add", "-N", p)
+    if changing and seed % 5 != 4:
+        # with core.safecrlf git minds the ends of lines of files that are as
+        # they were, if they look changed, and this does not
+        touch()
     c = command()
     sub = rng.choice(["", "", "deep"])
     if not all(os.path.isdir(os.path.join(w, sub)) for w in (mine, theirs)):
@@ -255,6 +294,24 @@ for n in range(rounds):
     if c == ["branch"] and a.stdout != b.stdout:
         a.returncode, a.stderr = 99, a.stdout + b"rather than\n" + b.stdout
     counts[c[0], b.returncode == 0] = counts.get((c[0], b.returncode == 0), 0) + 1
+    if changing:
+        # what each makes of the same files
+        touch()
+        for asks, same in (["status"], ["status", "--porcelain"]), (["diff"], ["diff"]):
+            if asks == ["diff"] and git(mine, "ls-files", "-u"):
+                continue
+            p, q = run(mine, tool, *asks), run(mine, "git", "--no-optional-locks", *same)
+            # this has Git LFS keep what it reads
+            run(theirs, "git", "--no-optional-locks", *same)
+            if p.stdout != q.stdout:
+                print(f"seed {seed}, round {n}: {asks} is not the same: - is git's, + is here {p.stderr.decode()}")
+                print("\n".join(difflib.unified_diff(q.stdout.decode("utf8", "replace").splitlines(), p.stdout.decode("utf8", "replace").splitlines(), n=0, lineterm=""))[:1500])
+                sys.exit(f"left in {top}")
+    # git minds the ends of lines in a file that is as it was, and stages a
+    # file in what the index has as a file, though the rules leave it out
+    if changing and a.returncode != b.returncode and (b"would be replaced by" in b.stderr or b"unable to stat" in b.stderr or b"commit checked out" in b.stderr or b"left out, as the rules" in a.stderr and b.returncode == 0):
+        rounds = n
+        break
     x, y = state(mine), state(theirs)
     wrong = [k for k in y if x.get(k) != y[k]]
     # git stages a file that it knows in an ignored folder, and complains of it

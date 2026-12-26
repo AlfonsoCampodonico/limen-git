@@ -8,9 +8,12 @@ them: files edited, moved, removed and made executable, some of it the same on
 two branches. Then merges them with git in one and limen-git in the other, ends
 the merges that have conflicts or stops them, and compares the files, the
 index, every commit, the branches and what git is told of an unfinished merge.
-Who changed the lines of some files
-is compared as well. What limen-git leaves to git is done with git, once it is sure that nothing was
-touched. Nothing outside that folder is written.
+Who changed the lines of some files is compared as well. What limen-git leaves
+to git is done with git, once it is sure that nothing was touched. Nothing
+outside that folder is written.
+
+With a seed of 100 and more git changes the files on the way in and out: line
+ends, `$Id$`, and Git LFS where that is installed.
 """
 import difflib, hashlib, os, random, re, shutil, subprocess, sys, tempfile
 
@@ -27,6 +30,10 @@ with open(os.path.join(home, ".gitconfig"), "w") as f:
         f.write("[merge]\n\tconflictStyle = diff3\n")
     if seed % 5 == 1:
         f.write("[merge]\n\tdirectoryRenames = false\n")
+    if seed >= 100:
+        f.write(["", "[core]\n\tautocrlf = true\n", "[core]\n\teol = crlf\n"][seed % 3])
+        if shutil.which("git-lfs"):
+            f.write('[filter "lfs"]\n\tprocess = git-lfs filter-process\n\trequired = true\n')
 base = {"PATH": os.environ["PATH"], "HOME": home, "GIT_CONFIG_NOSYSTEM": "1", "TZ": "UTC", "LC_ALL": "C", "GIT_EDITOR": "true"}
 clock = 1700000000
 mine, theirs = os.path.join(top, "mine"), os.path.join(top, "theirs")
@@ -103,6 +110,9 @@ def edit(text):
 
 def grow():
     """Some changes and a commit, the same in both."""
+    if seed >= 100 and rng.random() < 0.2:
+        says = ["* text=auto", "f1* text eol=crlf", "* ident", "a/** -text", "f2* text", "g* eol=lf", "f3 filter=lfs merge=lfs -text"]
+        write(rng.choice([".gitattributes", "a/.gitattributes"]), "".join(l + "\n" for l in rng.sample(says, rng.randint(0, 4))))
     for _ in range(rng.choice([1, 1, 2, 3, 6])):
         there = files()
         there = [p for p in there if os.path.isfile(os.path.join(theirs, p))]
@@ -131,7 +141,10 @@ def grow():
                 os.chmod(os.path.join(w, p), mode)
         else:
             p = rng.choice(there)
-            write(p, edit(read(p)))
+            text = edit(read(p))
+            if seed >= 100 and rng.random() < 0.3:
+                text = rng.choice([text.replace("\r\n", "\n"), text.replace("\r\n", "\n").replace("\n", "\r\n"), text + "$Id$\n"])
+            write(p, text)
     both("add", "-A")
     both("commit", "-qm", f"change {rng.randint(0, 99)}", "--allow-empty")
 
@@ -160,7 +173,8 @@ for n in names[1:]:
 for n in range(rounds):
     clock += 60
     here = rng.choice(names)
-    both("switch", "-q", here)
+    # some files are never as git would have them, whoever wrote them
+    both("switch", "-q", *(["-f"] if seed >= 100 else []), here)
     if rng.random() < 0.8:
         for _ in range(rng.choice([1, 1, 2, 3])):
             grow()
@@ -198,6 +212,9 @@ for n in range(rounds):
             p = os.path.join(theirs, ".git/logs", name)
             kept = [l for l in open(p) if not l.endswith(": updating HEAD\n")]
             open(p, "w").writelines(kept)
+    if seed >= 100 and how == "refused" and a.returncode:
+        # git has put the changes away and back, which can change line ends
+        both("reset", "-q", "--hard")
     held(what, a, b)
     if os.environ.get("WHY") and why:
         print(why.pop())
@@ -205,6 +222,8 @@ for n in range(rounds):
         if rng.random() < 0.4:
             was = b.stdout
             a, b = run(mine, tool, "merge", "--abort"), run(theirs, "git", "merge", "--abort")
+            if seed >= 100 and b"not uptodate" in b.stderr:
+                both("reset", "-q", "--hard")
             held("merge --abort of\n" + was.decode(), a, b)
         else:
             for p in set(files()):

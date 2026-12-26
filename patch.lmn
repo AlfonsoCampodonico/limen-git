@@ -51,7 +51,7 @@ pub fn write(mut out: Bytes, mut r: repo.Repo, c: changes.Change, disk: Bool) ->
     if old == new { return Ok(()) }
     let a = if c.old_mode == 0 { "/dev/null" } else { a }
     let b = if c.new_mode == 0 { "/dev/null" } else { b }
-    if is_binary(old) || is_binary(new) {
+    if !is_text(r, if c.how == "R" { c.from } else { c.path }, c.old_mode, old) || !is_text(r, c.path, c.new_mode, new) {
         text(mut out, "Binary files {a} and {b} differ\n")
         return Ok(())
     }
@@ -75,12 +75,21 @@ fn tab(name: Str) -> Str {
 // The new side of a change as it is among the files.
 pub fn on_disk(r: repo.Repo, c: changes.Change) -> Result[Bytes, Str] {
     if changes.is_link(c.new_mode) { return Ok((r.work.read_link(c.path).map_error(|e| e.message())?).to_bytes()) }
-    Ok((r.work.read(c.path).map_error(|e| e.message())?).to_bytes())
+    Ok((r.keeps)(c.path, (r.work.read(c.path).map_error(|e| e.message())?).to_bytes(), c.old))
 }
 
 pub fn side(mut r: repo.Repo, id: Bytes, mode: Int) -> Result[Bytes, Str] {
     if changes.is_module(mode) { return Ok("Subproject commit {hex.encode(id)}\n".to_bytes()) }
     r.store.read_as(id, 3)
+}
+
+// Whether git takes a file for text, as `.gitattributes` or else its bytes say.
+pub fn is_text(r: repo.Repo, path: Str, mode: Int, b: Bytes) -> Bool {
+    match if mode >> 12 == 8 { (r.shows)(path) } else { 2 } {
+        0 => false,
+        1 => true,
+        _ => !is_binary(b),
+    }
 }
 
 // As git has it: a zero byte near the start.

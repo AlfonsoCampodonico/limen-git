@@ -145,10 +145,15 @@ unsaid, it refuses and says so:
 - Hooks, unless `--no-verify`, and signing, unless `--no-gpg-sign`.
 - A cherry-pick or revert that is not finished: git has to commit it. Its
   conflicts can be staged.
-- Files that git would change on the way in or out: filters such as Git LFS,
-  `ident`, other encodings, and Windows line ends where the settings have git
-  change them.
+- Files that go through a filter other than Git LFS or are kept in another
+  encoding, and files in Git LFS that are not here yet: `git lfs fetch` gets
+  them.
 - Split and sparse indexes, sparse worktrees, and branches in a reftable.
+
+Line ends and `$Id$` are changed on the way in and out as `.gitattributes`,
+`core.autocrlf` and `core.eol` say, in `status`, `diff` and `blame` too. Files
+in Git LFS are kept where `git lfs` keeps them. Its hooks are passed over, for
+they have nothing to do unless files are `lockable`.
 
 Who makes a commit is read as git reads it: the `GIT_AUTHOR_*` and
 `GIT_COMMITTER_*` variables, the repository's settings and your own, with
@@ -178,13 +183,14 @@ history of the branches have to be the same, and `git fsck --strict` has to
 find nothing.
 `dev/merges.py` grows branches at random and merges them in both, conflicts and
 all, and asks both who changed the lines. The two differ only where several equal files could be the one that moved,
-and each takes another of them. `dev/worktree_writes.py` does so with worktrees, and `dev/choices_repo.sh` with
+and each takes another of them. With a seed of 100 and more both have files
+whose line ends, `$Id$` or place in Git LFS change on the way. `dev/worktree_writes.py` does so with worktrees, and `dev/choices_repo.sh` with
 a person's settings, hooks and attributes.
 
 What it does not do:
 
-- Read mailmaps, or go by `.gitattributes` and `core.autocrlf` in `status` and
-  `diff`.
+- Read mailmaps, or put the name of a function after `@@` as the `diff` of a
+  language in `.gitattributes` would.
 - Show both sides of a conflict in `diff`.
 - Open reftables, split or sparse indexes, or repositories
   that borrow objects from others. It says so and stops.
@@ -206,7 +212,8 @@ What it does not do:
 | `merge.lmn` | two changes to one file put together; to copy with `lines.lmn` |
 | `blame.lmn` | who last changed each line; to copy with `lines.lmn` |
 | `stage.lmn`, `branches.lmn`, `merges.lmn`, `worktrees.lmn` | the commands that write |
-| `settings.lmn`, `attributes.lmn` | who you are, and what git would do to a file |
+| `settings.lmn`, `attributes.lmn` | who you are, and what is to be done to a file |
+| `convert.lmn` | line ends, `$Id$` and Git LFS; it uses only Limen's library |
 | `lines.lmn`, `patch.lmn`, `log.lmn` | lines compared, and what is printed |
 
 `ignore.lmn` and the search in `lines.lmn` come from

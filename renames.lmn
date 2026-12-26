@@ -201,14 +201,13 @@ fn prints_of(shared: repo.Repo, all: List[changes.Change], some: List[Int], disk
     for i in some {
         let c = all[i]
         let text = if c.how == "D" { patch.side(mut r, c.old, c.old_mode)? } else if disk { patch.on_disk(r, c)? } else { patch.side(mut r, c.new, c.new_mode)? }
-        out.push((i, Print { size: text.len(), marks: marks(text) }))
+        out.push((i, Print { size: text.len(), marks: marks(text, if c.how == "D" { patch.is_text(r, c.path, c.old_mode, text) } else { patch.is_text(r, c.path, c.new_mode, text) }) }))
     }
     Ok(out)
 }
 
 // A line, or 64 bytes of a long one, comes to a number under 107927.
-fn marks(b: Bytes) -> List[Int] {
-    let text = !patch.is_binary(b)
+fn marks(b: Bytes, text: Bool) -> List[Int] {
     let mut found: List[Int] = []
     let mut x = 0
     let mut y = 0

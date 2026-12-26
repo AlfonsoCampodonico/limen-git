@@ -21,10 +21,11 @@ pub struct Tree {
     pub modes: Bool,
     // the folder it is done from, which stays though it be empty
     pub here: Str,
-    // why a file cannot be written here, or ""
-    pub why_not: fn(Str) -> Str,
-    // a file as git keeps it from how it is on the disk, and the other way
-    pub clean: fn(Str, Bytes) -> Result[Bytes, Str],
+    // why a file cannot be written here, from its path and its object, or ""
+    pub why_not: fn(Str, Bytes) -> Str,
+    // a file as git keeps it, from its path, how it is on the disk and what the
+    // index has of it, and the other way
+    pub clean: fn(Str, Bytes, Bytes) -> Result[Bytes, Str],
     pub smudge: fn(Str, Bytes) -> Result[Bytes, Str],
 }
 
@@ -170,7 +171,7 @@ fn look_at(s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -> Result
         out.steps.push(x)
         if x.is_there() && (t.here == x.path || t.here.starts_with("{x.path}/")) && x.new.map(|f| f.mode != write.module_mode()) ?? true { out.refused.push((x.path, "is to be a file, and is the folder this was started in")) }
         if x.torn.is_none() && let Some(f) = x.new && f.mode >> 12 == 8 {
-            let why = (t.why_not)(x.path)
+            let why = (t.why_not)(x.path, f.id)
             if why != "" { out.refused.push((x.path, why)) }
         }
         if let Some(f) = x.new && f.mode == write.link_mode() && t.link.is_none() { out.refused.push((x.path, "is a symbolic link, which cannot be made here")) }
@@ -216,9 +217,9 @@ fn is_changed(w: write.Where, t: Tree, k: write.Kept, item: path.Item) -> Bool {
     if !item.is_file || k.mode == write.link_mode() || t.modes && item.is_executable != (k.mode == write.file_mode(true)) { return true }
     if k.size != 0 && k.size == item.size & 0xffff_ffff && k.modified_ms == item.modified_ms.value() { return false }
     let Ok(text) = t.to.read(k.path) else { return true }
-    let raw = text.to_bytes()
-    if write.blob_name(w, raw) == k.id { return false }
-    (t.clean)(k.path, raw).map(|b| write.blob_name(w, b) != k.id) ?? true
+    // git does not look further than another size
+    if k.size != 0 && k.size != item.size & 0xffff_ffff { return true }
+    (t.clean)(k.path, text.to_bytes(), k.id).map(|b| write.blob_name(w, b) != k.id) ?? true
 }
 
 // Adds what is not in git where a new file is to be.
@@ -399,9 +400,10 @@ fn fill(t: Tree, all: List[(write.File, Option[Bytes])]) -> Result[List[write.Pu
             Some(b) => b,
             None => {
                 k = k + 1
-                (t.smudge)(f.path, data[k - 1])?
+                data[k - 1]
             },
         }
+        let text = (t.smudge)(f.path, text)?
         write.told(t.to.write(f.path, text.to_str()), f.path)?
         if f.mode == write.file_mode(true) { write.told(t.to.set_executable(f.path, true), f.path)? }
         let info = write.told(t.to.info(f.path), f.path)?

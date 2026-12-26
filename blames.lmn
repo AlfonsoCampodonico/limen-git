@@ -100,7 +100,11 @@ pub fn write(d: stage.Desk, path: Str, name: Str, lines: (Int, Int)) -> Result[B
     let mut disk: Option[Bytes] = None
     if name == "" {
         if r.at.root == "" { return Err("this repository has no files beside it, only their history: say of which commit") }
-        disk = Some((r.work.read(path).map_error(|e| "{path}: {e.message()}")?).to_bytes())
+        let raw = (r.work.read(path).map_error(|e| "{path}: {e.message()}")?).to_bytes()
+        // as git would keep it, which hangs on what the index has of it
+        let mut text = (r.keeps)(path, raw, bytes([]))
+        if text != raw && let Some(f) = (d.index_of()?).files().find(|f| f.path == path && f.stage % 2 == 0) { text = (r.keeps)(path, raw, f.id) }
+        disk = Some(text)
     }
     let more: Chan[List[Ahead]] = channel(4)
     let mut mine = Files { r: r, more: || more.recv() ?? [], got: map(), past: map(), next: from }

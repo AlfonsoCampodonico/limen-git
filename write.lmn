@@ -77,6 +77,14 @@ fn keep(w: Where, id: Bytes, whole: Bytes) -> Result[(), Str] {
     put_file(w.shared, beside, path, small)
 }
 
+// Has a file of another program's, such as Git LFS, in the git data, unless it
+// is there.
+pub fn beside(w: Where, path: Str, data: Bytes) -> Result[(), Str] {
+    if w.shared.exists(path) { return Ok(()) }
+    make_folders(w.shared, path)?
+    put_file(w.shared, "{path}.{w.tag}", path, data.to_str())
+}
+
 // Writes a file under one name and moves it to another.
 fn put_file(fs: Fs, beside: Str, path: Str, text: Str) -> Result[(), Str] {
     if let Err(e) = fs.write(beside, text) {
@@ -1178,6 +1186,8 @@ pub struct Plan {
     pub files: List[File],
     // makes a symbolic link in a folder, if that can be done
     pub link: Option[fn(Fs, Str, Str) -> Result[(), Str]],
+    // a file as it is to be on the disk, from its path and its object
+    pub smudge: fn(Str, Bytes) -> Result[Bytes, Str],
     pub who: Person,
 }
 
@@ -1264,7 +1274,7 @@ fn fill_tree(w: Where, p: Plan, read: fn(List[Bytes]) -> Result[List[Bytes], Str
         if f.mode == module_mode() { make_folders(p.to, "{f.path}/x")? }
     }
     let done = group g {
-        for piece in p.files.filter(|f| f.mode >> 12 == 8).chunks(256) { g.go(|| fill(p.to, piece, read)) }
+        for piece in p.files.filter(|f| f.mode >> 12 == 8).chunks(256) { g.go(|| fill(p, piece, read)) }
     }
     let mut puts: List[Put] = []
     for part in done { puts = puts + part? }
@@ -1293,11 +1303,12 @@ fn fill_tree(w: Where, p: Plan, read: fn(List[Bytes]) -> Result[List[Bytes], Str
     told(git.remove("locked"), "locked")
 }
 
-fn fill(to: Fs, files: List[File], read: fn(List[Bytes]) -> Result[List[Bytes], Str]) -> Result[List[Put], Str] {
+fn fill(p: Plan, files: List[File], read: fn(List[Bytes]) -> Result[List[Bytes], Str]) -> Result[List[Put], Str] {
+    let to = p.to
     let data = read(files.map(|f| f.id))?
     let mut out: List[Put] = []
     for (k, f) in files.with_index() {
-        told(to.write(f.path, data[k].to_str()), f.path)?
+        told(to.write(f.path, ((p.smudge)(f.path, data[k])?).to_str()), f.path)?
         if f.mode == file_mode(true) { told(to.set_executable(f.path, true), f.path)? }
         let info = told(to.info(f.path), f.path)?
         out.push(Put { path: f.path, mode: f.mode, id: f.id, seen: Seen { size: info.size, modified_ms: info.modified_ms.value(), fresh: false } })

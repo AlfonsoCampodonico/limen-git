@@ -3,6 +3,7 @@
 use attributes
 use changes
 use config
+use convert
 use hex
 use index
 use patch
@@ -24,12 +25,30 @@ pub struct Desk {
     now: Int,
 }
 
+// The repository with what a person ignores everywhere, and what their
+// settings have git do to files.
+// `soon` is for when several tasks are about to ask for that.
+pub fn dressed(r: repo.Repo, env: Env, all: List[config.Entry], soon: Bool = false) -> repo.Repo {
+    let r = { r with reach: r.reach.ignoring(settings.ignores(r, env, all)) }
+    let says = attributes.open(r, all, settings.attributes(r, env, all))
+    if soon { says.look() }
+    let way = says.ways()
+    { r with
+        keeps: says.keeper(r),
+        shows: |path| way(path).shows,
+        dress: |other| match settings.read(other, env) {
+            Ok(all) => dressed(other, env, all),
+            Err(_) => other,
+        },
+    }
+}
+
 // `reach` may write; only the folders of the repository's git data are taken
 // from it.
 // `few` is for what will ask for few objects.
 pub fn desk(r: repo.Repo, reach: places.Reach, env: Env, clock: Clock, few: Bool = false) -> Result[Desk, Str] {
     let all = settings.read(r, env)?
-    let r = { r with reach: r.reach.ignoring(settings.ignores(r, env, all)) }
+    let r = dressed(r, env, all)
     let mut store = r.store.fork()
     if !few { store.warm() }
     let has = |id: Bytes| {
@@ -47,6 +66,16 @@ pub fn desk(r: repo.Repo, reach: places.Reach, env: Env, clock: Clock, few: Bool
         log: if keep == "" { r.at.root != "" } else { config.yes(keep) || keep.to_lower() == "always" },
     }
     Ok(Desk { r: r, w: w, settings: all, env: env, clock: clock, now: clock.now_ms().value() })
+}
+
+// Whether git would run a hook that has something to do. Those that Git LFS
+// puts in have not, but for files that are to be locked.
+pub fn runs(self: Desk, hook: Str) -> Bool {
+    let Ok(text) = self.r.at.shared.read("hooks/{hook}") else { return self.r.at.shared.exists("hooks/{hook}") }
+    let does = text.lines().filter(|l| l.trim() != "" && !l.starts_with("#") && !(l.starts_with("command -v git-lfs ") && l.ends_with("; exit 2; \}")))
+    if does != ["git lfs {hook} \"$@\""] { return true }
+    let Ok(all) = self.index_of() else { return true }
+    all.files().any(|f| (f.path == ".gitattributes" || f.path.ends_with("/.gitattributes")) && (self.r.work.read(f.path) ?? "").contains("lockable"))
 }
 
 pub fn index_of(self: Desk) -> Result[index.Index, Str] { index.read(self.r.git, self.r.wide) }
@@ -142,7 +171,13 @@ fn gather(self: Desk, given: List[Str], known_only: Bool) -> Result[Gathered, St
     // for files that are there and named, the others need no look
     if !known_only && let Some(g) = self.named(given)? { return Ok(g) }
     let known = index.read(r.git, r.wide)?
-    let disk = changes.disk(r, known, !known_only)?
+    let mut disk = changes.disk(r, known, !known_only, by_size: true)?
+    // where a `.gitattributes` goes, git looks at the rest without it
+    let without = disk.changed.filter(|c| c.how == "D" && c.path.ends_with(".gitattributes"))
+    if !without.is_empty() {
+        let rules = attributes.open(r, self.settings, settings.attributes(r, self.env, self.settings)).without(without.map(|c| c.path))
+        disk = changes.disk({ r with keeps: rules.keeper(r) }, known, !known_only, by_size: true)?
+    }
     let mut take: Map[Str, changes.Change] = map()
     let mut new: Map[Str, Bool] = map()
     let mut drops: List[Str] = []
@@ -188,8 +223,11 @@ fn gather(self: Desk, given: List[Str], known_only: Bool) -> Result[Gathered, St
         let there = (r.work.read_link(c.path).is_ok() || r.work.exists(c.path) && !r.work.is_dir(c.path)) && link_above(r.work, c.path).is_none()
         if c.how == "D" || c.how.len() == 2 && !there { drops.push(c.path) } else { todo.push((c.path, Some(c))) }
     }
-    for path in new.keys() { todo.push((path, None)) }
-    Ok(Gathered { puts: self.keep_all(todo)?, drops: drops, ignored: ignored })
+    // of a folder where there was a file, some can be known
+    for path in new.keys() {
+        if !take.contains(path) && known.find(path).is_none() { todo.push((path, None)) }
+    }
+    Ok(Gathered { puts: self.keep_all(todo, drops)?, drops: drops, ignored: ignored })
 }
 
 // The same when each of what is given is a file or a link on the disk, `None`
@@ -217,18 +255,21 @@ fn named(self: Desk, given: List[Str]) -> Result[Option[Gathered], Str] {
             None => ignored.push(path),
         }
     }
-    Ok(Some(Gathered { puts: self.keep_all(todo)?, drops: [], ignored: ignored }))
+    Ok(Some(Gathered { puts: self.keep_all(todo, [])?, drops: [], ignored: ignored }))
 }
 
-fn keep_all(self: Desk, todo: List[(Str, Option[changes.Change])]) -> Result[List[write.Put], Str] {
+// `gone` are files that leave the index first.
+fn keep_all(self: Desk, todo: List[(Str, Option[changes.Change])], gone: List[Str]) -> Result[List[write.Put], Str] {
     let r = self.r
-    let rules = attributes.open(r, self.settings, settings.attributes(r, self.env, self.settings))
-    if todo.len() <= 8 { return keep(r, self.w, rules, todo, self.now) }
+    let rules = attributes.open(r, self.settings, settings.attributes(r, self.env, self.settings)).without(gone)
+    let strict = config.yes(config.get(self.settings, "core", "", "safecrlf"))
+    let how = Keeping { way: rules.ways(), had: attributes.kept(r), strict: strict }
+    if todo.len() <= 8 { return keep(r, self.w, how, todo, self.now) }
     let found = group g {
         for (k, piece) in todo.chunks((todo.len() / 32).max(8)).with_index() {
             let w = { self.w with tag: "{self.w.tag}-{k}" }
             let now = self.now
-            g.go(|| keep(r, w, rules, piece, now))
+            g.go(|| keep(r, w, how, piece, now))
         }
     }
     let mut puts: List[write.Put] = []
@@ -236,9 +277,15 @@ fn keep_all(self: Desk, todo: List[(Str, Option[changes.Change])]) -> Result[Lis
     Ok(puts)
 }
 
+struct Keeping {
+    way: fn(Str) -> attributes.Way,
+    had: fn(Bytes) -> Bytes,
+    // `core.safecrlf`
+    strict: Bool,
+}
+
 // Keeps what is in some files.
-fn keep(r: repo.Repo, w: write.Where, rules: attributes.Attributes, todo: List[(Str, Option[changes.Change])], now: Int) -> Result[List[write.Put], Str] {
-    let mut rules = rules
+fn keep(r: repo.Repo, w: write.Where, k: Keeping, todo: List[(Str, Option[changes.Change])], now: Int) -> Result[List[write.Put], Str] {
     let mut out: List[write.Put] = []
     for (at, before) in todo {
         if let Some(c) = before && changes.is_module(c.new_mode) && !c.new.is_empty() {
@@ -255,8 +302,19 @@ fn keep(r: repo.Repo, w: write.Where, rules: attributes.Attributes, todo: List[(
             data = (r.work.read_link(at).map_error(|e| "{at}: {e.message()}")?).to_bytes()
         } else {
             data = (r.work.read(at).map_error(|e| "{at}: {e.message()}")?).to_bytes()
-            let why = rules.against(at, data)
-            if why != "" { return Err("{at} {why}, which is not done here: use git for it") }
+            let way = (k.way)(at)
+            if way.why_not != "" { return Err("{at} {way.why_not}, which is not done here: use git for it") }
+            if !way.how.is_plain() {
+                let id = before.map(|c| c.old) ?? bytes([])
+                let had = || (k.had)(id)
+                if k.strict && !way.how.lfs {
+                    let why = convert.unsafe_ends(way.how, data, had)
+                    if why != "" { return Err("{why} in {at}, which core.safecrlf does not allow") }
+                }
+                let raw = data
+                data = convert.to_git(way.how, raw, had)
+                if way.how.lfs && data != raw && let Some(p) = convert.points(data) { write.beside(w, "lfs/{convert.place(p)}", raw)? }
+            }
             mode = write.file_mode(item.is_executable)
             if !r.modes {
                 mode = if let Some(c) = before && c.old_mode >> 12 == 8 { c.old_mode } else { write.file_mode(false) }
@@ -322,7 +380,7 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
     let mut r = self.r
     if r.at.root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
     for s in write.stops(self.w, config.get(self.settings, "core", "", "hookspath"), config.yes(config.get(self.settings, "commit", "", "gpgsign"))) {
-        if s.kind == "hook" && !wish.no_hooks && s.what != "reference-transaction" { return Err("git would run the hook {s.what} now, and this does not: use git, or --no-verify to go without it") }
+        if s.kind == "hook" && !wish.no_hooks && s.what != "reference-transaction" && !(s.what == "post-commit" && !self.runs(s.what)) { return Err("git would run the hook {s.what} now, and this does not: use git, or --no-verify to go without it") }
         if s.kind == "sign" && !wish.no_sign { return Err("git would sign this commit, and this does not: use git, or --no-gpg-sign to go without") }
         if s.kind == "unfinished" && (s.what != "merge" || wish.amend) { return Err("a {s.what} is not finished, which is for git to do") }
     }

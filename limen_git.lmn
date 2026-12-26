@@ -26,9 +26,9 @@ fn main(root: Root) -> Result[(), Str] {
     let few = args.get(0) != Some("worktree") && rest.len() <= 8 && !rest.any(|a| a.starts_with("-"))
     let desk = || stage.desk(r, places.reach(here, disk), root.env, root.clock, few: few)
     match args.get(0) ?? "" {
-        "log" => show_log(root.stdout, mut r, rest),
+        "log" => show_log(root.stdout, if rest.contains("-p") { own(r, root.env, soon: true) } else { r }, rest),
         "status" => show_status(root.stdout, own(r, root.env), rest),
-        "diff" => show_diff(root.stdout, mut r, rest),
+        "diff" => show_diff(root.stdout, own(r, root.env), rest),
         "worktree" => match rest.get(0) ?? "" {
             "add" => make_tree(root.stdout, desk()?, places.reach(here, disk), rest.skip(1)),
             "remove" => remove_tree(desk()?, places.reach(here, disk), rest.skip(1)),
@@ -48,10 +48,10 @@ fn main(root: Root) -> Result[(), Str] {
     }
 }
 
-// The repository with what a person ignores everywhere.
-fn own(r: repo.Repo, env: Env) -> repo.Repo {
+// The repository with a person's own settings.
+fn own(r: repo.Repo, env: Env, soon: Bool = false) -> repo.Repo {
     let Ok(all) = settings.read(r, env) else { return r }
-    { r with reach: r.reach.ignoring(settings.ignores(r, env, all)) }
+    stage.dressed(r, env, all, soon: soon)
 }
 
 fn usage() -> Str {
@@ -229,7 +229,8 @@ fn commit(out: Stdout, d: stage.Desk, args: List[Str]) -> Result[(), Str] {
     Ok(())
 }
 
-fn show_log(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+fn show_log(out: Stdout, r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+    let mut r = r
     let mut most = 0x7fff_ffff_ffff
     let mut short = false
     let mut patches = false
@@ -336,7 +337,7 @@ fn show_status(out: Stdout, r: repo.Repo, args: List[Str]) -> Result[(), Str] {
     let known = index.read(r.git, r.wide)?
     let last = head_tree(mut r)?
     let mut staged = changes.staged(mut r, last, known)?
-    let disk = changes.disk(r, known, true)?
+    let disk = changes.disk(r, known, true, by_size: true)?
     let mut changed = disk.changed
     if args.is_empty() {
         staged = renames.find(mut r, staged, false)?
@@ -382,7 +383,8 @@ fn head_tree(mut r: repo.Repo) -> Result[Bytes, Str] {
 
 // As `git diff`: the files against the index, the index against
 // a commit, or a commit against another.
-fn show_diff(out: Stdout, mut r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+fn show_diff(out: Stdout, r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+    let mut r = r
     let cached = args.contains("--cached") || args.contains("--staged")
     let mut of: List[Bytes] = []
     let mut moves = true

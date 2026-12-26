@@ -15,6 +15,14 @@ pub struct Repo {
     pub wide: Int,
     // whether to look at which files can be run
     pub modes: Bool,
+    // a file of the disk as git would keep it: its path, what is in it, and
+    // the object the index has of it, or none
+    pub keeps: fn(Str, Bytes, Bytes) -> Bytes,
+    // whether a file is shown as text: 0 for no, 1 for yes, 2 for when it looks
+    // like it
+    pub shows: fn(Str) -> Int,
+    // has another repository know what this one was told from outside
+    pub dress: fn(Repo) -> Repo,
     ahead: Ahead,
 }
 
@@ -39,7 +47,7 @@ pub fn open(reach: places.Reach, at: places.Places) -> Result[Repo, Str] {
     if config.get(at.config, "extensions", "", "refstorage").to_lower() == "reftable" { return Err("this repository keeps its branches in a reftable, which is not read yet") }
     if at.shared.exists("objects/info/alternates") { return Err("this repository borrows objects from another one, which is not read yet") }
     let wide = if config.get(at.config, "extensions", "", "objectformat").to_lower() == "sha256" { 32 } else { 20 }
-    Ok(Repo { work: at.work, git: at.git, at: at, reach: reach, store: store.open(at.shared, wide), wide: wide, modes: config.get(at.config, "core", "", "filemode").to_lower() != "false", ahead: Ahead { asked: 0, hits: 0, pack: -1, starts: bytes([]), got: map(), size: 256, wait: 40 } })
+    Ok(Repo { work: at.work, git: at.git, at: at, reach: reach, store: store.open(at.shared, wide), wide: wide, modes: config.get(at.config, "core", "", "filemode").to_lower() != "false", keeps: |_, b, _| b, shows: |_| 2, dress: |r| r, ahead: Ahead { asked: 0, hits: 0, pack: -1, starts: bytes([]), got: map(), size: 256, wait: 40 } })
 }
 
 // The same repository for another task.

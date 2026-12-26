@@ -263,7 +263,7 @@ fn base_of(d: stage.Desk, mut r: repo.Repo, a: Bytes, b: Bytes, how: Rules, deep
     let (base, _) = base_of(d, mut r, all[0], all[1], how, deep + 1)?
     let (x, y) = ((r.commit(all[0])?).tree, (r.commit(all[1])?).tree)
     let list = fates(mut r, base, x, y, how.moves, how.folders)?
-    let h = How { names: merge.Names { ours: "", theirs: "", base: "", all: false }, rules: attributes.of_tree(r, d.settings, "", map()), read: d.reader() }
+    let h = How { names: merge.Names { ours: "", theirs: "", base: "", all: false }, rules: attributes.of_tree(r, d.settings, "", map(), true), read: d.reader() }
     let texts = list.filter(|f| f.text)
     let made = make_all(h, texts)?
     if list.any(|f| f.torn != "") || made.any(|m| !m.clean) { return Err(too_much("the two were merged with each other before, and what they come from is in conflict itself")) }
@@ -302,7 +302,7 @@ pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
     }
     let hooks = |names: List[Str]| {
         let folder = config.get(d.settings, "core", "", "hookspath")
-        let Some(h) = names.find(|h| folder != "" || r.at.shared.exists("hooks/{h}")) else { return Ok(()) }
+        let Some(h) = names.find(|h| folder != "" || d.runs(h)) else { return Ok(()) }
         if wish.no_hooks { Ok(()) } else { Err("git would run the hook {if folder == "" { h } else { folder }} now, and this does not: use git, or --no-verify to go without it") }
     }
     let mut ff = wish.ff
@@ -316,7 +316,7 @@ pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
         hooks(["post-merge"])?
         write.keep_head(d.w, ours)?
         let steps = turn.steps(d.w, from.tree, to.tree, d.reader())?
-        turn.turn(d.w, branches.tree_of(d, work, to.tree, steps.map(|s| s.path))?, steps)?
+        turn.turn(d.w, branches.tree_of(d, work, branches.rules_of(d, to.tree, steps.map(|s| s.path))?), steps)?
         write.advance(d.w, was, theirs, who, "merge {wish.name}: Fast-forward{if wish.message == "" { "" } else { " (no commit created; -m option ignored)" }}")?
         return Ok(("Updating {r.store.brief(ours)}..{r.store.brief(theirs)}\nFast-forward", true))
     }
@@ -339,11 +339,9 @@ pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
     let (base, base_name) = base_of(d, mut r, ours, theirs, how, 0)?
     let list = fates(mut r, base, from.tree, to.tree, how.moves, how.folders)?
     let paths = list.map(|f| f.path)
-    let t = branches.tree_of(d, work, from.tree, paths)?
-    let after = branches.tree_of(d, work, to.tree, paths)?
     let rules = branches.rules_of(d, from.tree, paths)?
     let names = merge.Names { ours: "HEAD", theirs: wish.name, base: base_name, all: style == "diff3" }
-    let made = make_all(How { names: names, rules: rules, read: t.read }, list.filter(|f| f.text))?
+    let made = make_all(How { names: names, rules: rules, read: d.reader() }, list.filter(|f| f.text))?
 
     // from our files to what it comes to
     let mut steps: Map[Str, turn.Step] = map()
@@ -379,7 +377,7 @@ pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
             let ours_id = f.ours.map(|k| k.id) ?? bytes([])
             // ours is there already, under this name and mode
             let stays = here.map(|o| o.mode == f.mode) ?? false && (if let Some(b) = text { write.blob_name(d.w, b) == ours_id } else { id == ours_id })
-            if text.is_none() { text = Some((t.read)([id])?[0]) }
+            if text.is_none() { text = Some(d.reader()([id])?[0]) }
             steps[f.path] = turn.Step { path: f.path, old: here, new: None, torn: Some(turn.Torn { sides: sides, text: text, mode: f.mode, stays: stays }) }
             continue
         }
@@ -388,13 +386,21 @@ pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
         if here.is_none() && new.is_none() { continue }
         steps[f.path] = turn.Step { path: f.path, old: here, new: new, torn: None }
     }
-    let both = { t with why_not: |p| {
-        let why = (t.why_not)(p)
-        if why == "" { (after.why_not)(p) } else { why }
-    } }
+    // the attributes that the merge comes to are the ones for its files
+    let mut over: Map[Str, Str] = map()
+    for x in steps.values() {
+        if x.path != ".gitattributes" && !x.path.ends_with("/.gitattributes") { continue }
+        let text = match (x.torn, x.new) {
+            (Some(t), _) => t.text ?? bytes([]),
+            (_, Some(f)) => d.reader()([f.id])?[0],
+            _ => bytes([]),
+        }
+        over[x.path.slice(0, x.path.len() - 14)] = text.to_str()
+    }
+    let after = if over.is_empty() { rules } else { branches.rules_of(d, from.tree, paths, over.entries())? }
     let message = if wish.message != "" { write.tidy(wish.message) } else { "Merge {said}{into(d, on)}\n" }
     write.keep_head(d.w, ours)?
-    turn.turn(d.w, both, steps.values().sort_by(|s| s.path))?
+    turn.turn(d.w, branches.tree_of(d, work, after), steps.values().sort_by(|s| s.path))?
     if !torn.is_empty() {
         write.begin_merge(d.w, [theirs], "{if wish.message == "" { message } else { "{wish.message}\n" }}\n# Conflicts:\n{torn.map(|p| "#\t{p}\n").join("")}", ff == "no")?
         notes.push("Automatic merge failed; fix conflicts and then commit the result.")
@@ -438,7 +444,11 @@ pub fn stop(d: stage.Desk, work: Fs) -> Result[(), Str] {
     let was = write.head(d.w)?
     let Some(id) = was.id else { return Err("there is no commit to go back to") }
     let tree = (r.commit(id)?).tree
-    turn.back(d.w, branches.tree_of(d, work, tree, (write.files(d.w, tree, d.reader())?).map(|f| f.path))?, tree)?
+    let paths = (write.files(d.w, tree, d.reader())?).map(|f| f.path)
+    // attributes that only the other side has go before the files are written
+    let torn = (d.index_of()?).files().filter(|f| f.stage > 0 && f.path.ends_with(".gitattributes") && !paths.contains(f.path))
+    let rules = branches.rules_of(d, tree, paths, torn.map(|f| (f.path.slice(0, f.path.len() - 14), "")))?
+    turn.back(d.w, branches.tree_of(d, work, rules), tree)?
     // git does this with a reset, and tells of that
     write.keep_head(d.w, id)?
     write.end_merge(d.w)
