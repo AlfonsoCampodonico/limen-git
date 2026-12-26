@@ -9,7 +9,7 @@ commits (200 unless given) the patch must be git's to the byte or, when it is
 not, lead from the old file to the new one with `git apply`. How many are not
 git's own, and how many more or fewer lines they change, is printed.
 """
-import os, subprocess, sys, tempfile
+import os, re, subprocess, sys, tempfile
 
 tool, repo = os.path.abspath(sys.argv[1]), sys.argv[2]
 commits = sys.argv[3] if len(sys.argv) > 3 else "200"
@@ -95,7 +95,20 @@ head = subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=repo, 
 if head:
     same("log", run(tool, "log"), run("git", "log"))
     same("log --oneline", run(tool, "log", "--oneline"), run("git", "log", "--oneline"))
+for how in ([], ["--porcelain"]):
+    # how far apart its columns are has changed from one git to another
+    mine, git = (re.sub(rb" +", b" ", run(t, "worktree", "list", *how)) for t in (tool, "git"))
+    same(" ".join(["worktree list", *how]), mine, git)
+bare = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=repo, capture_output=True).stdout != b"true\n"
+if bare and head:
+    patches("diff HEAD~1 HEAD", run(tool, "diff", "HEAD~1", "HEAD"), run("git", "diff", "HEAD~1", "HEAD"), None, None)
 for how in ([], ["--no-renames"]):
+    if bare:
+        # there are no files to tell of, and both say so
+        for a in (tool, "status"), ("git", "status"):
+            if subprocess.run(a, cwd=repo, capture_output=True).returncode == 0:
+                sys.exit(f"{a} should have failed")
+        break
     also = "".join(" " + h for h in how)
     same("status" + also, run(tool, "status", *how), run("git", "status", "--porcelain", *how))
     patches("diff" + also, run(tool, "diff", *how), run("git", "diff", *how), None, None)

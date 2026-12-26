@@ -1,0 +1,152 @@
+// Where a repository is. A folder has its git data in `.git`, or a file there
+// says where: linked worktrees and submodules. A linked worktree has only its
+// own branch and index in its place and shares the rest with the others.
+use config
+
+// What may be looked at: the folder the program was started in and, when it
+// was given that too, everything else on the disk.
+pub struct Reach {
+    here: Fs,
+    // where that folder is, "" when it cannot be told
+    pub path: Str,
+    disk: Fs,
+}
+
+pub struct Places {
+    // where the files are, "" when it has none, as a bare repository
+    pub root: Str,
+    pub work: Fs,
+    // where the git data is: this worktree's own, and what all of them share
+    pub git_path: Str,
+    pub git: Fs,
+    pub shared_path: Str,
+    pub shared: Fs,
+    pub config: List[config.Entry],
+}
+
+pub fn reach(here: Fs, disk: Fs) -> Reach { Reach { here: here, path: here.full_path("") ?? "", disk: disk } }
+
+// A folder by its whole path. What is not allowed is refused when it is read.
+pub fn folder(self: Reach, path: Str) -> Fs {
+    if path == self.path { return self.here }
+    let own = if self.path == "/" { "/" } else { "{self.path}/" }
+    if path.starts_with(own) { return self.here.under(path.slice(own.len(), path.len())) }
+    if path == "/" { self.disk } else { self.disk.under(path.slice(1, path.len())) }
+}
+
+// Whether what is at a path can be known.
+fn open_to(self: Reach, path: Str) -> Bool { path == self.path || path.starts_with("{self.path}/") || self.disk.is_dir("") }
+
+pub fn parent(path: Str) -> Str {
+    let at = path.last_index_of("/") ?? 0
+    if at == 0 { "/" } else { path.slice(0, at) }
+}
+
+// A path as seen from a folder, without `.` and `..`.
+pub fn join(from: Str, path: Str) -> Str {
+    let mut out: List[Str] = []
+    for p in if path.starts_with("/") { path } else { "{from}/{path}" }.split("/") {
+        if p == "" || p == "." { continue }
+        if p != ".." { out.push(p) } else if !out.is_empty() { out.truncate(out.len() - 1) }
+    }
+    "/{out.join("/")}"
+}
+
+// The repository a folder is in, looking in the folders above it as well.
+pub fn find(self: Reach, from: Str) -> Result[Places, Str] {
+    let mut at = from
+    while true {
+        if let Some(p) = self.open(at)? { return Ok(p) }
+        if at == "/" || !self.open_to(parent(at)) { break }
+        at = parent(at)
+    }
+    if self.disk.is_dir("") { return Err("not in a git repository") }
+    Err("not a git repository: start it in the folder that holds `.git`")
+}
+
+// The repository whose files are in this very folder, or that is this folder.
+pub fn open(self: Reach, root: Str) -> Result[Option[Places], Str] {
+    let work = self.folder(root)
+    if work.is_dir(".git") {
+        let path = join(root, ".git")
+        if is_git(self.folder(path)) { return self.places(root, path) }
+    } else if let Ok(text) = work.read(".git") && text.starts_with("gitdir:") {
+        let path = join(root, text.slice(7, text.len()).trim())
+        if !self.open_to(path) { return Err("this folder's git data is in {path}, which limen-git was not given to read") }
+        if !self.folder(path).exists("HEAD") { return Err("this folder's git data should be in {path}, but is not there") }
+        return self.places(root, path)
+    }
+    if is_git(work) { self.places("", root) } else { Ok(None) }
+}
+
+fn is_git(git: Fs) -> Bool { git.exists("HEAD") && (git.exists("commondir") || git.is_dir("objects") && git.is_dir("refs")) }
+
+fn places(self: Reach, root: Str, git_path: Str) -> Result[Option[Places], Str] {
+    let git = self.folder(git_path)
+    let mut shared_path = git_path
+    let mut linked = false
+    if let Ok(text) = git.read("commondir") {
+        shared_path = join(git_path, text.trim())
+        linked = true
+        if !self.open_to(shared_path) { return Err("this worktree belongs to the repository in {shared_path}, which limen-git was not given to read") }
+    }
+    let shared = self.folder(shared_path)
+    let mut all = config.parse(shared.read("config") ?? "")
+    if config.yes(config.get(all, "extensions", "", "worktreeconfig")) { all = all + config.parse(git.read("config.worktree") ?? "") }
+    // `core.bare` is about the repository itself, not the worktrees it has
+    let bare = !linked && config.yes(config.get(all, "core", "", "bare"))
+    let root = if bare { "" } else { root }
+    Ok(Some(Places {
+        root: root,
+        work: if root == "" { git } else { self.folder(root) },
+        git_path: git_path,
+        git: git,
+        shared_path: shared_path,
+        shared: shared,
+        config: all,
+    }))
+}
+
+// ---------- the worktrees of a repository ----------
+
+pub struct Tree {
+    pub path: Str,
+    // where its own git data is
+    pub git: Fs,
+    pub bare: Bool,
+    pub locked: Bool,
+    // why it is locked, "" when nobody said
+    pub why: Str,
+    // why git would forget it, "" when it would not
+    pub gone: Str,
+}
+
+// The first is the repository's own, then the linked ones by path.
+pub fn trees(self: Places, reach: Reach) -> List[Tree] {
+    let own = config.parse(self.shared.read("config") ?? "")
+    let more = if config.yes(config.get(own, "extensions", "", "worktreeconfig")) { config.parse(self.shared.read("config.worktree") ?? "") } else { [] }
+    let bare = config.yes(config.get(own + more, "core", "", "bare"))
+    let top = if self.shared_path.ends_with("/.git") { parent(self.shared_path) } else { self.shared_path }
+    let first = Tree { path: top, git: self.shared, bare: bare, locked: false, why: "", gone: "" }
+    let mut out: List[Tree] = []
+    for name in self.shared.list("worktrees") ?? [] {
+        let at = "{self.shared_path}/worktrees/{name}"
+        let git = self.shared.under("worktrees/{name}")
+        let Ok(to) = git.read("gitdir") else { continue }
+        let file = join(at, to.trim())
+        let why = git.read("locked").map(|t| t.trim())
+        let there = reach.folder(parent(file)).exists(".git")
+        // where it cannot be looked, nothing is said of it
+        let gone = if there || why.is_ok() || !reach.open_to(file) { "" } else { "gitdir file points to non-existent location" }
+        out.push(Tree { path: if file.ends_with("/.git") { parent(file) } else { file }, git: git, bare: false, locked: why.is_ok(), why: why ?? "", gone: gone })
+    }
+    [first] + out.sort_by(|t| t.path)
+}
+
+test "paths" {
+    assert(join("/a/b", "../c/./d") == "/a/c/d")
+    assert(join("/a/b", "/x//y/") == "/x/y")
+    assert(join("/a", "../../..") == "/")
+    assert(parent("/a") == "/")
+    assert(parent("/a/b") == "/a")
+}

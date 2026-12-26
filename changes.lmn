@@ -1,8 +1,10 @@
 // Which files differ: between two commits, a commit and the index, and the
 // index and the files on the disk.
 use arena
+use config
 use ignore
 use index
+use places
 use repo
 use store
 
@@ -20,6 +22,8 @@ pub struct Change {
     // where a renamed file was, and how much of it is the same, in percent
     pub from: Str,
     pub score: Int,
+    // of a submodule on the disk: whether its own files are changed
+    pub dirty: Bool,
 }
 
 // A file of a tree, or a folder that is as it was.
@@ -37,7 +41,7 @@ pub fn is_module(mode: Int) -> Bool { mode == 57344 }
 
 fn change(path: Str, old: Bytes, old_mode: Int, new: Bytes, new_mode: Int) -> Change {
     let how = if old_mode == 0 { "A" } else if new_mode == 0 { "D" } else if old_mode >> 12 != new_mode >> 12 { "T" } else { "M" }
-    Change { path: path, how: how, old: old, new: new, old_mode: old_mode, new_mode: new_mode, from: "", score: 0 }
+    Change { path: path, how: how, old: old, new: new, old_mode: old_mode, new_mode: new_mode, from: "", score: 0, dirty: false }
 }
 
 // ---------- two trees ----------
@@ -215,6 +219,18 @@ struct Found {
     changed: List[Change],
     // by folder: what git does not know of there, before ignore rules
     strange: List[(Str, List[Str])],
+    // what kept it from looking, "" for nothing
+    fault: Str,
+}
+
+// What it takes to look into submodules.
+struct Modules {
+    reach: places.Reach,
+    root: Str,
+    // by path, what of each does not count: `all`, `dirty` or `untracked`
+    skip: Map[Str, Str],
+    // what of the others does not
+    others: Str,
 }
 
 pub struct Disk {
@@ -223,7 +239,7 @@ pub struct Disk {
     pub untracked: List[Str],
 }
 
-pub fn disk(r: repo.Repo, known: index.Index, untracked: Bool) -> Disk {
+pub fn disk(r: repo.Repo, known: index.Index, untracked: Bool) -> Result[Disk, Str] {
     // read by every task: counting who holds it would have them wait
     let index = arena.forever(known)
     let folders = arena.forever(folders_of(index.files))
@@ -231,27 +247,79 @@ pub fn disk(r: repo.Repo, known: index.Index, untracked: Bool) -> Disk {
     let size = (folders.len() / 64).max(1)
     let work = r.work
     let wide = r.wide
+    let modules = modules_of(r, known)
     let found = group g {
         for piece in folders.chunks(size) {
-            g.go(|| look(work, wide, index, piece, untracked))
+            g.go(|| look(work, wide, index, piece, untracked, modules))
         }
     }
     let mut changed: List[Change] = []
     let mut strange: Map[Str, List[Str]] = map()
     for f in found {
+        if f.fault != "" { return Err(f.fault) }
         changed = changed + f.changed
         for (under, names) in f.strange { strange[under] = names }
     }
     let mut fresh: List[Str] = []
     if untracked {
         let mut rules: Map[Str, ignore.Rules] = map()
-        rules[""] = with_own(ignore.none().with_file("", r.git.read("info/exclude") ?? ""), work, "")
+        rules[""] = with_own(ignore.none().with_file("", r.at.shared.read("info/exclude") ?? ""), work, "")
         for (under, names) in strange.entries() {
             let own = rules_of(work, under, mut rules)
             for name in names { judge(work, "{under}{name}", own, mut fresh) }
         }
     }
-    Disk { changed: changed.sort_by(|c| c.path), untracked: fresh.sort() }
+    Ok(Disk { changed: changed.sort_by(|c| c.path), untracked: fresh.sort() })
+}
+
+fn modules_of(r: repo.Repo, known: index.Index) -> Modules {
+    let skip = if known.files.any(|f| is_module(f.mode)) { skipped(r) } else { map() }
+    Modules { reach: r.reach, root: r.at.root, skip: skip, others: config.get(r.at.config, "diff", "", "ignoresubmodules") }
+}
+
+// What `.gitmodules` and the config say to overlook in submodules, by path.
+fn skipped(r: repo.Repo) -> Map[Str, Str] {
+    let mut skip: Map[Str, Str] = map()
+    if r.at.root == "" { return skip }
+    let all = config.parse(r.work.read(".gitmodules") ?? "")
+    for e in all {
+        if e.section != "submodule" || e.key != "path" { continue }
+        let own = config.get(r.at.config, "submodule", e.name, "ignore")
+        let how = if own == "" { config.get(all, "submodule", e.name, "ignore") } else { own }
+        if how != "" { skip[e.value] = how }
+    }
+    skip
+}
+
+// Without the submodules that are to be overlooked altogether, which git
+// leaves out of every patch.
+pub fn shown(r: repo.Repo, all: List[Change]) -> List[Change] {
+    if !all.any(|c| is_module(c.old_mode) || is_module(c.new_mode)) { return all }
+    let skip = skipped(r)
+    let others = config.get(r.at.config, "diff", "", "ignoresubmodules")
+    all.filter(|c| !(is_module(c.old_mode) || is_module(c.new_mode)) || (skip.get(c.path) ?? others) != "all")
+}
+
+// A submodule whose commit is not the one in the index, or with changes of
+// its own. One that was never fetched is as it should be.
+fn module(m: Modules, f: index.Known, untracked: Bool) -> Result[Option[Change], Str] {
+    let how = m.skip.get(f.path) ?? m.others
+    if how == "all" { return Ok(None) }
+    let Some(at) = m.reach.open(places.join(m.root, f.path))? else { return Ok(None) }
+    let mut r = repo.open(m.reach, at).map_error(|e| "{f.path}: {e}")?
+    let Some(head) = r.head() else { return Ok(None) }
+    let mut dirty = false
+    if how != "dirty" {
+        let known = index.read(r.git, r.wide)?
+        let tree = (r.commit(head)?).tree
+        dirty = !(staged(mut r, tree, known)?).is_empty()
+        if !dirty {
+            let d = disk(r, known, untracked && how != "untracked")?
+            dirty = !d.changed.is_empty() || !d.untracked.is_empty()
+        }
+    }
+    if head == f.id && !dirty { return Ok(None) }
+    Ok(Some({ change(f.path, f.id, f.mode, head, f.mode) with dirty: dirty }))
 }
 
 fn with_own(rules: ignore.Rules, work: Fs, under: Str) -> ignore.Rules {
@@ -324,9 +392,10 @@ fn folder(path: Str, mut out: List[Folder], mut at: Map[Str, Int]) -> Int {
     k
 }
 
-fn look(work: Fs, wide: Int, index: index.Index, folders: List[Folder], untracked: Bool) -> Found {
+fn look(work: Fs, wide: Int, index: index.Index, folders: List[Folder], untracked: Bool, modules: Modules) -> Found {
     let mut changed: List[Change] = []
     let mut strange: List[(Str, List[Str])] = []
+    let mut fault = ""
     for f in folders {
         let mut torn = ""
         for i in f.files {
@@ -334,7 +403,15 @@ fn look(work: Fs, wide: Int, index: index.Index, folders: List[Folder], untracke
             if k.stage > 0 {
                 if k.path != torn { changed.push(unmerged(index.files, i)) }
                 torn = k.path
-            } else if !k.away && !is_module(k.mode) {
+            } else if k.away {
+                continue
+            } else if is_module(k.mode) && is_folder(work, k.path) {
+                match module(modules, k, untracked) {
+                    Ok(Some(c)) => changed.push(c),
+                    Ok(None) => {},
+                    Err(e) => { fault = e },
+                }
+            } else {
                 if let Some(c) = touched(work, wide, k, index.written) { changed.push(c) }
             }
         }
@@ -355,7 +432,7 @@ fn look(work: Fs, wide: Int, index: index.Index, folders: List[Folder], untracke
             if !others.is_empty() { strange.push((f.path, others)) }
         }
     }
-    Found { changed: changed, strange: strange }
+    Found { changed: changed, strange: strange, fault: fault }
 }
 
 fn unmerged(files: List[index.Known], from: Int) -> Change {
@@ -367,7 +444,7 @@ fn unmerged(files: List[index.Known], from: Int) -> Change {
         i = i + 1
     }
     let how = ["", "DD", "AU", "UD", "UA", "DU", "AA", "UU"][sides]
-    Change { path: f.path, how: how, old: f.id, new: bytes([]), old_mode: f.mode, new_mode: f.mode, from: "", score: 0 }
+    Change { path: f.path, how: how, old: f.id, new: bytes([]), old_mode: f.mode, new_mode: f.mode, from: "", score: 0, dirty: false }
 }
 
 // A known file that is not as git last saw it.
@@ -385,6 +462,7 @@ fn touched(work: Fs, wide: Int, f: index.Known, written: Int) -> Option[Change] 
         return if work.read_link(f.path).is_ok() { Some(change(f.path, f.id, f.mode, none, 40960)) } else { gone }
     }
     if !info.is_file { return gone }
+    if is_module(f.mode) { return Some(change(f.path, f.id, f.mode, none, 33188)) }
     if f.coming { return Some(change(f.path, none, 0, none, f.mode)) }
     let when = info.modified_ms.value()
     // one changed in the moment the index was written can look as it was
