@@ -37,7 +37,7 @@ pub fn dressed(r: repo.Repo, env: Env, all: List[config.Entry], soon: Bool = fal
         keeps: says.keeper(r),
         shows: |path| way(path).shows,
         dress: |other| match settings.read(other, env) {
-            Ok(all) => dressed(other, env, all),
+            Ok(theirs) => dressed(other, env, theirs),
             Err(_) => other,
         },
     }

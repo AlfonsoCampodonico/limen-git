@@ -8,8 +8,8 @@ compression are all done in Limen, with no C library, and it never starts
 `git`.
 
 It is as fast as git on many of these and up to 2.6 times as fast where work
-can be shared out over the processor's cores. Staging, a
-short `log` and patches of small commits still take git less time.
+can be shared out over the processor's cores. `switch`,
+a short `log` and patches of small commits still take git less time.
 
 ## How fast
 
@@ -21,33 +21,33 @@ limen-lang's own repository: 9,447 files, 989 commits
 
 | | limen-git | on one thread | git | git / limen-git | processor time |
 |---|---|---|---|---|---|
-| `log` | 19.4 | 18.7 | 13.9 | 0.7x | 21 / 13 |
-| `log --oneline` | 19.2 | 17.4 | 12.8 | 0.7x | 21 / 12 |
-| `log -n 10` | 3.3 | - | 1.9 | 0.6x | 3 / 2 |
-| `log -p -n 500` | 794.0 | 2023.3 | 2040.6 | **2.6x** | 2810 / 1967 |
-| `diff HEAD~500 HEAD` | 356.5 | 614.2 | 508.4 | **1.4x** | 846 / 490 |
-| `status`, nothing changed | 23.8 | 40.6 | 27.8 | 1.2x | 55 / 37 |
-| `status`, 200 files changed | 25.4 | 43.9 | 30.6 | 1.2x | 60 / 41 |
-| `diff`, 200 files changed | 19.0 | 34.1 | 19.6 | 1.0x | 51 / 29 |
+| `log` | 18.1 | 18.4 | 13.8 | 0.8x | 21 / 13 |
+| `log --oneline` | 17.8 | 17.1 | 12.8 | 0.7x | 20 / 12 |
+| `log -n 10` | 2.4 | - | 2.3 | 0.9x | 2 / 2 |
+| `log -p -n 500` | 845.5 | 2421.4 | 2191.7 | **2.6x** | 2701 / 2184 |
+| `diff HEAD~500 HEAD` | 417.4 | 687.2 | 515.6 | 1.2x | 1010 / 513 |
+| `status`, nothing changed | 36.2 | 70.3 | 40.9 | 1.1x | 83 / 61 |
+| `status`, 200 files changed | 36.0 | 73.3 | 43.1 | 1.2x | 83 / 64 |
+| `diff`, 200 files changed | 26.9 | 52.9 | 26.2 | 1.0x | 75 / 46 |
 
 A made-up large one (`dev/big_repo.py`): 50,000 files, 40,000 commits
 
 | | limen-git | on one thread | git | git / limen-git | processor time |
 |---|---|---|---|---|---|
-| `log` | 242.9 | 422.1 | 295.7 | 1.2x | 500 / 289 |
-| `log --oneline` | 230.4 | 378.8 | 267.6 | 1.2x | 469 / 256 |
-| `log -n 10` | 3.5 | - | 2.0 | 0.6x | 4 / 2 |
-| `log -p -n 500` | 90.8 | 191.2 | 76.6 | 0.8x | 243 / 75 |
-| `diff HEAD~500 HEAD` | 80.4 | 106.7 | 64.5 | 0.8x | 133 / 61 |
-| `status`, nothing changed | 38.7 | 95.9 | 60.7 | **1.6x** | 110 / 94 |
-| `status`, 200 files changed | 42.9 | 94.2 | 64.8 | **1.5x** | 124 / 103 |
-| `diff`, 200 files changed | 37.9 | 86.3 | 39.6 | 1.0x | 111 / 75 |
+| `log` | 230.7 | 407.9 | 287.0 | 1.2x | 449 / 286 |
+| `log --oneline` | 220.2 | 403.1 | 264.2 | 1.2x | 438 / 264 |
+| `log -n 10` | 2.2 | - | 1.8 | 0.8x | 2 / 1 |
+| `log -p -n 500` | 93.6 | 178.5 | 79.2 | 0.8x | 262 / 78 |
+| `diff HEAD~500 HEAD` | 65.4 | 107.4 | 64.4 | 1.0x | 147 / 63 |
+| `status`, nothing changed | 52.3 | 154.7 | 88.1 | **1.7x** | 173 / 166 |
+| `status`, 200 files changed | 55.6 | 161.3 | 95.9 | **1.7x** | 182 / 177 |
+| `diff`, 200 files changed | 57.0 | 153.2 | 59.4 | 1.0x | 190 / 133 |
 
 What to make of it:
 
 - git's `log` and `diff` of commits use one core, and these use all of them.
-  That is where the wins come from: on one thread `log` is a little slower than
-  git, though patches of limen-lang's history are still a little faster.
+  That is where the wins come from: on one thread these are a little slower than
+  git.
 - `status` and `diff` of the files on the disk look at every file. git asks the
   system once for each, and so does this, a whole folder at a time and with
   several folders at once.
@@ -62,11 +62,13 @@ Writing, in the same two repositories:
 | | limen-git | git | limen-git | git |
 |---|---|---|---|---|
 | | 9,447 files | | 50,000 files | |
-| `add` of one file | 18 | 11 | 54 | 32 |
-| `add -A`, 1,000 files changed | 150 | 145 | 231 | 175 |
-| `commit` of 1,000 files | 74 | 88 | 134 | 186 |
-| `worktree add` | 253 | 294 | 1,572 | 1,265 |
-| `worktree remove` | 315 | 325 | 559 | 672 |
+| `add` of one file | 9 | 10 | 33 | 32 |
+| `add -A`, 1,000 files changed | 107 | 119 | 202 | 179 |
+| `commit` of 1,000 files | 62 | 91 | 135 | 179 |
+| `switch` to 50 commits back | 205 | 149 | 236 | 167 |
+| `merge`, 50 files on each side | 50 | 67 | 111 | 185 |
+| `worktree add` | 329 | 324 | 1,445 | 1,448 |
+| `worktree remove` | 289 | 352 | 655 | 721 |
 
 To time it yourself: `python3 dev/bench.py build/limen-git REPO` and
 `python3 dev/bench_writes.py build/limen-git REPO`.

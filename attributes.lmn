@@ -199,16 +199,36 @@ pub fn way(mut self: Attributes, path: Str) -> Way {
 }
 
 // The same for many files, by several tasks: what one has read is there for
-// the others.
+// the others. To add to a map copies it, so there are many small ones.
 pub fn ways(self: Attributes) -> fn(Str) -> Way {
-    let known = shared(self.folders)
+    let none: Map[Str, List[Line]] = map()
+    let known = (0..<64).map(|_| shared(none))
     |path| {
-        let mut mine = { self with folders: known.get() }
-        let had = mine.folders.len()
+        let mut near: Map[Str, List[Line]] = map()
+        let mut unread: List[Str] = []
+        let mut at = 0
+        while true {
+            let under = path.slice(0, at)
+            if let Some(l) = if self.folders.contains(under) { self.folders.get(under) } else { known[part(under)].get().get(under) } { near[under] = l } else { unread.push(under) }
+            let Some(k) = path.slice(at, path.len()).index_of("/") else { break }
+            at = at + k + 1
+        }
+        let mut mine = { self with folders: near }
         let w = mine.way(path)
-        if mine.folders.len() > had { known.set(mine.folders) }
+        for under in unread {
+            let mut all = known[part(under)].get()
+            all[under] = mine.folders[under]
+            known[part(under)].set(all)
+        }
         w
     }
+}
+
+fn part(under: Str) -> Int {
+    let mut sum = 0
+    let b = under.to_bytes()
+    for i in 0..<b.len() { sum = (sum * 31 + b[i]) % 1048576 }
+    sum % 64
 }
 
 // Reads what is in the index now, once for all.

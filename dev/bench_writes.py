@@ -77,5 +77,19 @@ for source in sys.argv[2:]:
         row("`add` one file", edit(1), ["add", plain[0]], ["add", plain[0]], 7)
         row("`add -A`, 1,000 files changed", edit(1000), ["add", "-A"], ["add", "-A"], 5)
         row("`commit`, 1,000 files staged", staged(1000), ["commit", "--no-gpg-sign", "-m", "x"], ["commit", "-q", "-m", "x"], 5)
+        git("branch", "back", "HEAD~50")
+        git("branch", "front")
+        git("switch", "-q", "back")
+        for name in "one", "two":
+            git("switch", "-q", "-c", name, "HEAD" if name == "one" else "back")
+            for p in plain[:: max(1, len(plain) // 50)][:50] if name == "one" else plain[1 :: max(1, len(plain) // 50)][:50]:
+                if os.path.isfile(f"{repo}/{p}"):
+                    with open(f"{repo}/{p}", "ab") as f:
+                        f.write(b"a line of " + name.encode() + b"\n")
+            git("commit", "-q", "--no-gpg-sign", "-am", name)
+        one = subprocess.run([real, "rev-parse", "one"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+        row("`switch`, 50 commits back", lambda: git("switch", "-q", "front"), ["switch", "back"], ["switch", "-q", "back"], 7)
+        row("`merge`, 50 files on each side", lambda: (git("reset", "-q", "--hard"), git("switch", "-q", "one"), git("reset", "-q", "--hard", one)), ["merge", "--no-gpg-sign", "two"], ["merge", "-q", "--no-edit", "two"], 7)
+        git("switch", "-q", "front")
         row("`worktree add`", no_tree, ["worktree", "add", "--detach", side], ["worktree", "add", "-q", "--detach", side], 3)
         row("`worktree remove`", tree, ["worktree", "remove", side], ["worktree", "remove", side], 3)
