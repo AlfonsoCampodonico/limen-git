@@ -63,26 +63,30 @@ Writing, in the same two repositories:
 | | limen-git | git | limen-git | git |
 |---|---|---|---|---|
 | | 9,447 files | | 50,000 files | |
-| `add` one file | 11 | 9 | 33 | 27 |
-| `add -A`, 1,000 files changed | 119 | 116 | 128 | 154 |
-| `commit`, 1,000 files staged | 64 | 87 | 109 | 155 |
-| `restore` one file | 11 | 9 | 35 | 26 |
-| `restore .`, 1,000 files changed | 48 | 52 | 86 | 110 |
-| `restore --staged .`, 1,000 files | 22 | 21 | 65 | 62 |
-| `reset --soft HEAD~1` | 6 | 5 | 12 | 7 |
-| `reset HEAD~50` | 36 | 138 | 80 | 55 |
-| `reset --hard HEAD~50` | 67 | 77 | 83 | 95 |
-| `stash`, 1 file changed | 39 | 69 | 200 | 220 |
-| `stash`, 1,000 files changed | 193 | 257 | 409 | 452 |
-| `stash pop`, 1 file | 19 | 45 | 66 | 137 |
-| `stash pop`, 1,000 files | 79 | 138 | 167 | 268 |
-| `switch`, 50 commits back | 47 | 86 | 55 | 64 |
-| `merge`, 50 files on each side | 34 | 54 | 69 | 144 |
-| `worktree add` | 198 | 233 | 846 | 1,096 |
-| `worktree remove` | 265 | 360 | 462 | 740 |
+| `add` one file | 9 | 9 | 28 | 27 |
+| `add -A`, 1,000 files changed | 106 | 114 | 128 | 153 |
+| `commit`, 1,000 files staged | 46 | 79 | 93 | 159 |
+| `restore` one file | 9 | 9 | 30 | 25 |
+| `restore .`, 1,000 files changed | 41 | 49 | 75 | 108 |
+| `restore --staged .`, 1,000 files | 20 | 19 | 57 | 61 |
+| `reset --soft HEAD~1` | 6 | 4 | 11 | 7 |
+| `reset HEAD~50` | 31 | 134 | 69 | 53 |
+| `reset --hard HEAD~50` | 56 | 71 | 78 | 95 |
+| `stash`, 1 file changed | 33 | 62 | 183 | 214 |
+| `stash`, 1,000 files changed | 176 | 241 | 361 | 453 |
+| `stash pop`, 1 file | 16 | 47 | 51 | 128 |
+| `stash pop`, 1,000 files | 81 | 141 | 141 | 255 |
+| `switch`, 50 commits back | 49 | 85 | 54 | 67 |
+| `merge`, 50 files on each side | 31 | 53 | 62 | 144 |
+| `cherry-pick` of one commit | 22 | 22 | 49 | 58 |
+| `cherry-pick` of 20 | 83 | 233 | 128 | 573 |
+| `revert` of one commit | 19 | 19 | 47 | 57 |
+| `rebase` of 20 commits over 50 | 133 | 408 | 191 | 774 |
+| `worktree add` | 192 | 222 | 853 | 1,139 |
+| `worktree remove` | 235 | 346 | 448 | 662 |
 
-What is still slower than git is what touches one file or none: there the whole index is
-read, its checksum checked and written again, and git does not check it.
+What is still slower than git, or no faster, is what touches one file or none: there most
+of the time goes into reading the whole index and writing it again.
 
 Cloning, fetching and pushing limen-lang (26,500 objects), in milliseconds, with git at
 the other end in a folder of the same machine, unless it says GitHub:
@@ -134,12 +138,16 @@ limen-git branch [NAME [COMMIT]] | -d NAME | -D NAME | -m [OLD] NEW
 limen-git switch BRANCH | - | -c NEW [COMMIT] | --detach COMMIT
 limen-git merge [-m MESSAGE] [--no-ff | --ff-only] BRANCH
 limen-git merge --abort              # or resolve, add, and commit
+limen-git cherry-pick [-n] [-x] [-m PARENT] [--ff] [--allow-empty] COMMIT... | FROM..TO
+limen-git revert [-n] [-m PARENT] COMMIT... | FROM..TO
+limen-git rebase [--onto COMMIT] [--force-rebase] [UPSTREAM [BRANCH]]
+limen-git cherry-pick | revert | rebase --continue | --skip | --abort | --quit
 limen-git worktree add [-b BRANCH | --detach] [--no-verify] PATH [COMMIT]
 limen-git worktree remove [--force] PATH
 
 limen-git-remote clone URL [FOLDER] [--branch NAME] [--single-branch] [--depth N] [--no-tags]
                        [--origin NAME] [--bare] [--no-checkout]
-limen-git-remote pull [REMOTE [REFSPEC...]] [--ff-only | --no-ff | --ff] [--no-rebase]
+limen-git-remote pull [REMOTE [REFSPEC...]] [--ff-only | --no-ff | --ff] [--rebase | --no-rebase]
                       [--prune] [--tags | --no-tags] [--force] [--no-verify] [--no-gpg-sign]
 limen-git-remote fetch [--all | REMOTE [REFSPEC...]] [--prune] [--tags | --no-tags] [--force]
 limen-git-remote push [-u] [REMOTE [REFSPEC...]] [--force | --force-with-lease[=REF[:ID]]]
@@ -198,10 +206,11 @@ written the history stays, and it says so. The sample hooks that git puts in a
 new repository are left out. Names that some disk would take for `.git` are
 refused.
 
-`pull` is a fetch, and then a merge as `limen-git merge` does it. It reads
-`pull.ff`, `pull.rebase` and `branch.NAME.rebase`, and like git wants to be told
-what to do when the two sides went different ways. A rebase of your own commits
-is for git to do: `pull` says so once it has fetched, and changes nothing.
+`pull` is a fetch, and then a merge as `limen-git merge` does it, or a rebase as
+`limen-git rebase` does it. It reads `pull.ff`, `pull.rebase` and
+`branch.NAME.rebase`, and like git wants to be told what to do when the two
+sides went different ways. When the other side was rewritten since the last
+fetch, a rebase leaves out what it no longer has, as git does.
 
 It leaves to git: repositories cloned without some of their objects or that are
 mirrors, submodules along with their repository, signed pushes, refspecs that
@@ -233,12 +242,20 @@ links changed on both sides, `merge` drivers in `.gitattributes`, and branches
 that were merged with each other before in ways that are in conflict
 themselves.
 
+`cherry-pick`, `revert` and `rebase` work out all of their commits in memory and
+then change the files once, from what is there to what comes of it, or to the
+first conflict. Files that you changed and that are the same at both ends are
+left alone. When they stop, what they keep in `.git` is as git keeps it, so
+either can go on with what the other began. git's own `--skip` and `--abort`
+may say that files are "not uptodate" after limen-git wrote them: `git status`
+once, and they work. Left to git are `rebase -i`, `--autosquash`,
+`--rebase-merges`, `--update-refs`, `--autostash` and `--exec`, picks with `-e`
+or a strategy, and what is left to it in a merge.
+
 Some of what git does at a commit is not done here. Rather than leave it out
 unsaid, it refuses and says so:
 
 - Hooks, unless `--no-verify`, and signing, unless `--no-gpg-sign`.
-- A cherry-pick or revert that is not finished: git has to commit it. Its
-  conflicts can be staged.
 - Files that go through a filter other than Git LFS or are kept in another
   encoding, and files in Git LFS that are not here yet: `git lfs fetch` gets
   them.
@@ -281,6 +298,12 @@ and each takes another of them. With a seed of 100 and more both have files
 whose line ends, `$Id$` or place in Git LFS change on the way. `dev/worktree_writes.py` does so with worktrees, and `dev/choices_repo.sh` with
 a person's settings, hooks and attributes.
 
+`dev/picks.py` picks, takes back and rebases commits at random, and goes on,
+skips, stops or gives up at conflicts, with what is kept for a later `--continue`
+held against git's as well. Where git loses its place, because a file of yours
+is in the way halfway through several commits, limen-git either sees that before
+it begins or does not need to touch that file.
+
 `dev/remotes.py` and `dev/pushes.py` do the same to a repository and its
 remote, with changes on both sides, over a folder or a made-up ssh, and
 `dev/clones.py` makes clones of random repositories, and `dev/pulls.py` pulls
@@ -314,6 +337,7 @@ What it does not do:
 | `merge.lmn` | two changes to one file put together; to copy with `lines.lmn` |
 | `blame.lmn` | who last changed each line; to copy with `lines.lmn` |
 | `stage.lmn`, `branches.lmn`, `merges.lmn`, `worktrees.lmn` | the commands that write |
+| `picks.lmn` | `cherry-pick`, `revert` and `rebase` |
 | `undo.lmn`, `stashes.lmn`, `cleans.lmn` | `reset` and `restore`, `stash`, and what git does not know cleared away |
 | `limen_git_remote.lmn`, `remotes.lmn`, `push.lmn` | `fetch` and `push` |
 | `clones.lmn`, `pulls.lmn` | `clone` and `pull` |

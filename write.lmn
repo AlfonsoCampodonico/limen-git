@@ -317,14 +317,8 @@ fn read_index(w: Where) -> Result[Stage, Str] {
     let bad = "the index is damaged"
     if b.len() < 12 + wide || b.u32_be(0).to_int() != 0x44495243 { return Err(bad) }
     let end = b.len() - wide
-    let sum = b.slice(end, b.len())
-    // it may have been told to go without one
-    let done = group g {
-        g.go(|| if sum == bytes_of(0, wide) || sum == name_of(w, b.slice(0, end)) { Ok(None) } else { Err(bad) })
-        g.go(|| parse(w, b, end, info.modified_ms.value()).map(|s| Some(s)))
-    }
-    let _ = done[0]?
-    Ok(done[1]? ?? s)
+    // like git, which leaves the checksum at the end to `git fsck`
+    parse(w, b, end, info.modified_ms.value())
 }
 
 fn parse(w: Where, b: Bytes, end: Int, written: Int) -> Result[Stage, Str] {
@@ -807,7 +801,7 @@ pub struct Person {
 }
 
 // As it is written in a commit: `Name <mail> 1700000000 +0100`.
-fn line(self: Person) -> Str {
+pub fn line(self: Person) -> Str {
     let far = self.zone.abs()
     let hours = "{far / 60}"
     let minutes = "{far % 60}"
@@ -1042,6 +1036,37 @@ pub fn advance(w: Where, was: Head, to: Bytes, who: Person, note: Str) -> Result
     add_log(w, w.git, "HEAD", was.id, to, who, note)
 }
 
+// The same through some commits at once, each with its own line in the history.
+pub fn advance_all(w: Where, was: Head, to: List[(Bytes, Str)], who: Person) -> Result[(), Str] {
+    let Some((last, _)) = to.last() else { return Ok(()) }
+    if (head(w)?).branch != was.branch { return Err("HEAD was moved by someone else meanwhile") }
+    let quiet = { w with log: false }
+    let (fs, name) = if was.branch == "" { (w.git, "HEAD") } else { (w.shared, was.branch) }
+    lock(fs, name)?
+    let done = move_locked(quiet, fs, name, was.id, last)
+    unlock(fs, name)
+    done?
+    tell_all(w, was.branch, was.id, to, who)?
+    if was.branch == "" { Ok(()) } else { tell_all(w, "HEAD", was.id, to, who) }
+}
+
+// Lines in the history of HEAD or a branch, which is moved by something else.
+pub fn tell_all(w: Where, name: Str, was: Option[Bytes], to: List[(Bytes, Str)], who: Person) -> Result[(), Str] {
+    let full = if name == "" { "HEAD" } else { name }
+    let mut old = was
+    for (id, note) in to {
+        add_log(w, if full == "HEAD" { w.git } else { w.shared }, full, old, id, who, note)?
+        old = Some(id)
+    }
+    Ok(())
+}
+
+// A file that says how far something is that takes several steps.
+pub fn state(w: Where, path: Str, text: Str) -> Result[(), Str] {
+    make_folders(w.git, path)?
+    put_file(w.git, "{path}.lock{w.tag}", path, text)
+}
+
 // Says that a merge with these commits is on its way, for `git status` and for
 // the commit that ends it.
 pub fn begin_merge(w: Where, others: List[Bytes], message: Str, no_ff: Bool) -> Result[(), Str] {
@@ -1060,6 +1085,7 @@ pub fn end_merge(w: Where) { forget(w, ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG",
 // Ends whatever was begun and is one commit long: a merge, a pick, a revert.
 pub fn end_all(w: Where) {
     end_merge(w)
+    if !w.git.exists("CHERRY_PICK_HEAD") && !w.git.exists("REVERT_HEAD") { return }
     forget(w, ["CHERRY_PICK_HEAD", "REVERT_HEAD"])
     // of many it was the last
     if (w.git.read("sequencer/todo") ?? "").lines().filter(|l| l.trim() != "" && !l.starts_with("#")).len() == 1 {
@@ -1067,7 +1093,7 @@ pub fn end_all(w: Where) {
     }
 }
 
-fn forget(w: Where, names: List[Str]) {
+pub fn forget(w: Where, names: List[Str]) {
     // the one that says there is something goes first
     for name in names {
         if w.git.exists(name) {

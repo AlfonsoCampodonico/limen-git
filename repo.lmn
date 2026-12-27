@@ -444,7 +444,7 @@ pub fn bases(mut self: Repo, a: Bytes, b: Bytes) -> Result[List[Bytes], Str] {
 }
 
 // Puts one in a list by its time, the newest last.
-fn placed(all: List[(Int, Bytes)], one: (Int, Bytes)) -> List[(Int, Bytes)] {
+pub fn placed(all: List[(Int, Bytes)], one: (Int, Bytes)) -> List[(Int, Bytes)] {
     let mut out = all
     out.push(one)
     let mut i = out.len() - 1

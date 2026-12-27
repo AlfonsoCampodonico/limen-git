@@ -412,7 +412,7 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
     for s in write.stops(self.w, config.get(self.settings, "core", "", "hookspath"), config.yes(config.get(self.settings, "commit", "", "gpgsign"))) {
         if s.kind == "hook" && !wish.no_hooks && s.what != "reference-transaction" && !(s.what == "post-commit" && !self.runs(s.what)) { return Err("git would run the hook {s.what} now, and this does not: use git, or --no-verify to go without it") }
         if s.kind == "sign" && !wish.no_sign { return Err("git would sign this commit, and this does not: use git, or --no-gpg-sign to go without") }
-        if s.kind == "unfinished" && (s.what != "merge" || wish.amend) { return Err("a {s.what} is not finished, which is for git to do") }
+        if s.kind == "unfinished" && wish.amend { return Err("a {s.what} is not finished: there is no last commit of it to amend") }
     }
     let tidies = config.get(self.settings, "commit", "", "cleanup")
     if tidies != "" && tidies != "default" && tidies != "whitespace" { return Err("commit.cleanup is `{tidies}`, which is not done here") }
@@ -441,29 +441,35 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
     }
     // the commit that ends a merge
     let others = write.merging(self.w)
-    if !others.is_empty() {
+    let picked = (self.w.git.read("CHERRY_PICK_HEAD") ?? "").trim()
+    if !others.is_empty() || picked != "" || self.w.git.exists("REVERT_HEAD") {
         parents = parents + others
         if message == "" { message = (self.w.git.read("MERGE_MSG") ?? "").lines().filter(|l| !l.starts_with("#")).join("\n") }
     }
-    if !wish.amend { author = settings.person(self.settings, self.env, self.clock, "author")? }
+    if picked != "" && !wish.amend {
+        // it stays with who wrote it
+        let at = r.resolve(picked)?
+        let (who, _) = parts_of(r.commit(at)?)?
+        author = who
+    } else if !wish.amend { author = settings.person(self.settings, self.env, self.clock, "author")? }
     let message = write.tidy(message)
     if message == "" { return Err("a commit needs a message: give one with -m") }
 
     let g = if wish.all { self.gather([r.at.root], true)? } else { Gathered { puts: [], drops: [], ignored: [] } }
     let mut s = write.open(self.w)?
-    let made = self.make(mut s, g.puts, g.drops, wish, last, parents, author, committer, message, was)
+    let made = self.make(mut s, g.puts, g.drops, wish, last, parents, author, committer, message, was, if picked != "" && others.is_empty() { "commit (cherry-pick): {message.lines().get(0) ?? ""}" } else { "" })
     let Ok(id) = made else {
         s.abandon()
         return made.map(|_| "")
     }
     s.save().map_error(|e| "the commit {hex.encode(id)} was made, but the index was not written: {e}")?
-    write.end_merge(self.w)
+    write.end_all(self.w)
     let mut store = store.open(self.r.at.shared, self.r.wide)
     let place = if was.branch == "" { "detached HEAD" } else { was.branch.slice(11, was.branch.len()) }
     Ok("[{place}{if parents.is_empty() { " (root-commit)" } else { "" }} {store.brief(id)}] {message.lines().get(0) ?? ""}")
 }
 
-fn make(self: Desk, mut s: write.Stage, puts: List[write.Put], drops: List[Str], wish: Wish, last: Bytes, parents: List[Bytes], author: write.Person, committer: write.Person, message: Str, was: write.Head) -> Result[Bytes, Str] {
+fn make(self: Desk, mut s: write.Stage, puts: List[write.Put], drops: List[Str], wish: Wish, last: Bytes, parents: List[Bytes], author: write.Person, committer: write.Person, message: Str, was: write.Head, note: Str) -> Result[Bytes, Str] {
     if s.torn() {
         // git takes them with their marks when told -a
         for k in s.below("") {
@@ -478,11 +484,11 @@ fn make(self: Desk, mut s: write.Stage, puts: List[write.Put], drops: List[Str],
     if nothing && !wish.empty {
         return Err(if wish.amend { "nothing would be left in this commit; use --allow-empty to have it so" } else { "nothing is staged to commit" })
     }
-    write.commit(self.w, tree, parents, author, committer, message, was)
+    write.commit(self.w, tree, parents, author, committer, message, was, note: note)
 }
 
 // Who wrote a commit, and its message.
-fn parts_of(c: repo.Commit) -> Result[(write.Person, Str), Str] {
+pub fn parts_of(c: repo.Commit) -> Result[(write.Person, Str), Str] {
     let mut author: Option[write.Person] = None
     let mut at = 0
     while at < c.text.len() {
@@ -490,7 +496,7 @@ fn parts_of(c: repo.Commit) -> Result[(write.Person, Str), Str] {
         let line = c.text.slice(at, end).to_str()
         at = end + 1
         if line == "" { break }
-        if line.starts_with("encoding ") || line.starts_with("mergetag ") { return Err("the last commit has `{line.slice(0, 8)}` in it, which is for git to amend") }
+        if line.starts_with("encoding ") || line.starts_with("mergetag ") { return Err("the commit {hex.encode(c.id)} has `{line.slice(0, 8)}` in it, which is for git to make another of") }
         if line.starts_with("author ") {
             let open = line.last_index_of(" <") ?? 6
             let close = line.last_index_of(">") ?? (line.len() - 1)
@@ -498,6 +504,6 @@ fn parts_of(c: repo.Commit) -> Result[(write.Person, Str), Str] {
             author = Some(write.Person { name: line.slice(7, open.max(7)), mail: line.slice((open + 2).min(close), close), at: when, zone: zone })
         }
     }
-    let Some(who) = author else { return Err("the last commit does not say who made it") }
+    let Some(who) = author else { return Err("the commit {hex.encode(c.id)} does not say who made it") }
     Ok((who, c.text.slice(at.min(c.text.len()), c.text.len()).to_str()))
 }

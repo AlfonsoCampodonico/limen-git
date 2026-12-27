@@ -173,6 +173,34 @@ pub fn folder_in(mut r: repo.Repo, root: Bytes, path: Str) -> Result[Option[Byte
     Ok(Some(at))
 }
 
+// What a tree has at some paths, as mode and id: a folder too, and only what is
+// there.
+pub fn at_paths(mut r: repo.Repo, root: Bytes, paths: List[Str]) -> Result[Map[Str, (Int, Bytes)], Str] {
+    let mut out: Map[Str, (Int, Bytes)] = map()
+    if !root.is_empty() { find_in(mut r, root, "", paths, mut out)? }
+    Ok(out)
+}
+
+fn find_in(mut r: repo.Repo, id: Bytes, under: Str, paths: List[Str], mut out: Map[Str, (Int, Bytes)]) -> Result[(), Str] {
+    let mut below: Map[Str, List[Str]] = map()
+    for p in paths {
+        let rest = p.slice(under.len(), p.len())
+        let name = rest.slice(0, rest.index_of("/") ?? rest.len())
+        below[name] = (below.get(name) ?? []) + [p]
+    }
+    let mut c = cursor(mut r, id)?
+    while c.mode != 0 {
+        if let Some(some) = below.get(c.name()) {
+            let path = "{under}{c.name()}"
+            if some.contains(path) { out[path] = (c.mode, c.id()) }
+            let more = some.filter(|p| p.len() > path.len())
+            if is_tree(c.mode) && !more.is_empty() { find_in(mut r, c.id(), "{path}/", more, mut out)? }
+        }
+        c.next(r.wide)
+    }
+    Ok(())
+}
+
 // ---------- a tree and the index ----------
 
 // One left to look into says so by its mode.

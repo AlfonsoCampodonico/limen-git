@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Times what limen-git writes against git, by turns, in a copy of a repository:
 
-    GIT=/usr/bin/git python3 dev/bench_writes.py LIMEN_GIT REPO...
+    GIT=/usr/bin/git [ROWS=WORD] python3 dev/bench_writes.py LIMEN_GIT REPO...
 
 Prints a table of medians in milliseconds, from starting the program to its
-end. The repository given is only copied, into a temporary folder.
+end, or only of the rows with that word. The repository given is only copied, into a temporary folder.
 """
 import os, shutil, statistics, subprocess, sys, tempfile, time
 
@@ -25,6 +25,8 @@ def time_of(cmd):
 
 
 def row(what, before, mine, theirs, n):
+    if os.environ.get("ROWS", "") not in what:
+        return
     got = [], []
     for _ in range(n):
         for g, cmd in zip(got, ([tool, *mine], [*quiet, *theirs])):
@@ -103,6 +105,19 @@ for source in sys.argv[2:]:
         one = subprocess.run([real, "rev-parse", "one"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
         row("`switch`, 50 commits back", lambda: git("switch", "-q", "front"), ["switch", "back"], ["switch", "-q", "back"], 7)
         row("`merge`, 50 files on each side", lambda: (git("reset", "-q", "--hard"), git("switch", "-q", "one"), git("reset", "-q", "--hard", one)), ["merge", "--no-gpg-sign", "two"], ["merge", "-q", "--no-edit", "two"], 7)
+        git("switch", "-q", "-c", "many", "back")
+        for k, p in enumerate((p for p in plain[2 :: max(1, len(plain) // 40)] if os.path.isfile(f"{repo}/{p}")), 1):
+            with open(f"{repo}/{p}", "ab") as f:
+                f.write(b"one of many\n")
+            git("commit", "-q", "--no-gpg-sign", "-am", f"change {k}")
+            if k == 20:
+                break
+        git("branch", "all")
+        front = lambda: (git("switch", "-q", "front"), git("reset", "-q", "--hard", "origin/HEAD"), git("status"))
+        row("`cherry-pick` of one commit", front, ["cherry-pick", "--no-gpg-sign", "all"], ["cherry-pick", "all"], 7)
+        row("`cherry-pick` of 20", front, ["cherry-pick", "--no-gpg-sign", "back..all"], ["cherry-pick", "back..all"], 5)
+        row("`revert` of one commit", front, ["revert", "--no-gpg-sign", "HEAD~3"], ["revert", "--no-edit", "HEAD~3"], 7)
+        row("`rebase` of 20 commits over 50", lambda: (front(), git("switch", "-q", "many"), git("reset", "-q", "--hard", "all"), git("status")), ["rebase", "--no-gpg-sign", "front"], ["rebase", "-q", "front"], 5)
         git("switch", "-q", "front")
         row("`worktree add`", no_tree, ["worktree", "add", "--detach", side], ["worktree", "add", "-q", "--detach", side], 3)
         row("`worktree remove`", tree, ["worktree", "remove", side], ["worktree", "remove", side], 3)
