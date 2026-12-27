@@ -627,6 +627,7 @@ fn touched(work: Fs, modes: Bool, keeps: fn(Str, Bytes, Bytes) -> Bytes, by_size
     let gone = Some(change(f.path, f.id, f.mode, none, 0))
     let Some(item) = there else { return gone }
     if item.is_link {
+        if f.coming { return Some(change(f.path, none, 0, none, 40960)) }
         if !is_link(f.mode) { return Some(change(f.path, f.id, f.mode, none, 40960)) }
         let Ok(to) = work.read_link(f.path) else { return gone }
         return if store.name_of(to.to_bytes(), wide) == f.id { None } else { Some(change(f.path, f.id, f.mode, none, f.mode)) }

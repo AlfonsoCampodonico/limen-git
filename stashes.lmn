@@ -62,6 +62,11 @@ pub fn push(d: stage.Desk, work: Fs, wish: Push) -> Result[Str, Str] {
     for (k, t) in targets.with_index() {
         if !wish.all && t != "" && !known.files().any(|f| stage.covers(t, f.path)) { return Err("`{wish.paths[k]}` matches no files that git knows") }
     }
+    // git stops half way, once it is set aside
+    for c in if targets.is_empty() { [] } else { changed } {
+        if c.how != "D" { continue }
+        if let Some((k, _)) = write.ends(c.path).find(|e| r.work.exists(c.path.slice(0, e.0)) && !r.work.is_dir(c.path.slice(0, e.0))) { return Err("{c.path.slice(0, k)} is a file now, where {c.path} has to go: move it away first") }
+    }
     if changed.is_empty() && strange.is_empty() && !staged.any(|c| ours(c.path)) { return Ok("No local changes to save") }
 
     let (author, committer) = (someone(d, "author"), someone(d, "committer"))

@@ -329,6 +329,11 @@ for n in range(rounds):
     if not all(os.path.isdir(os.path.join(w, sub)) for w in (mine, theirs)):
         sub = ""
     knew = known()
+    coming = b"flags: 2000" in subprocess.run(["git", "ls-files", "--debug"], cwd=theirs, stdout=subprocess.PIPE).stdout
+    if changing and c[0] in ("stash", "reset", "restore"):
+        # git keeps what it sees on the way, and what it saw decides which
+        # files get other ends of lines
+        both(lambda w: run(w, "git", "update-index", "-q", "--refresh"))
     a, b = run(mine, tool, *c, sub=sub), run(theirs, "git", *c, sub=sub)
     if c[0] == "restore" and "--staged" in c and (b"could not resolve HEAD" in b.stderr.replace(b"'", b"") or b"is unmerged" in b.stderr):
         # this unstages before the first commit too, and what is in conflict
@@ -358,7 +363,7 @@ for n in range(rounds):
                 sys.exit(f"left in {top}")
     # git minds the ends of lines in a file that is as it was, and stages a
     # file in what the index has as a file, though the rules leave it out
-    if changing and a.returncode != b.returncode and (b"would be replaced by" in b.stderr or b"unable to stat" in b.stderr or b"commit checked out" in b.stderr or b"left out, as the rules" in a.stderr and b.returncode == 0):
+    if b"unable to stat" in b.stderr and a.returncode == 0 or changing and a.returncode != b.returncode and (b"would be replaced by" in b.stderr or b"commit checked out" in b.stderr or b"left out, as the rules" in a.stderr and b.returncode == 0):
         rounds = n
         break
     # git takes a folder it has just written away again, for a file that was there
@@ -375,6 +380,14 @@ for n in range(rounds):
         both(lambda w: [os.path.isdir(d) and not os.listdir(d) and os.rmdir(d) for d in sorted((d for d, _, _ in os.walk(w) if ".git" not in d.split("/") and d != os.path.join(w, "deep")), reverse=True)])
     # git stays off the folder it is in, though it need not go
     if c[0] == "reset" and b"Refusing to remove" in b.stderr:
+        rounds = n
+        break
+    # it finds out half way that a file is where a folder has to be
+    if c[0] == "stash" and b"Not a directory" in b.stderr and a.returncode:
+        rounds = n
+        break
+    # nor does it bring anything back over what is only coming
+    if c[:2] in (["stash", "pop"], ["stash", "apply"]) and b"would be overwritten" in b.stderr and a.returncode == 0 and coming:
         rounds = n
         break
     # git sets nothing aside from behind a link, nor with `add -N`
