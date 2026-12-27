@@ -301,7 +301,7 @@ pub fn disk(r: repo.Repo, index: index.Index, untracked: Bool, by_size: Bool = f
     let mut fresh: List[Str] = []
     if untracked {
         let mut rules: Map[Str, ignore.Rules] = map()
-        rules[""] = with_own(ignore.none().with_file("", r.reach.ignores).with_file("", r.at.shared.read("info/exclude") ?? ""), work, "")
+        rules[""] = outer(r)
         for (under, names) in strange.entries() {
             if names.is_empty() || is_out(work, under, mut rules) { continue }
             let own = rules_of(work, under, mut rules)
@@ -361,7 +361,10 @@ fn module(m: Modules, f: index.Known, untracked: Bool) -> Result[Option[Change],
     Ok(Some({ change(f.path, f.id, f.mode, head, f.mode) with dirty: dirty }))
 }
 
-fn with_own(rules: ignore.Rules, work: Fs, under: Str) -> ignore.Rules {
+// The rules that stand in the folder of a worktree.
+pub fn outer(r: repo.Repo) -> ignore.Rules { with_own(ignore.none().with_file("", r.reach.ignores).with_file("", r.at.shared.read("info/exclude") ?? ""), r.work, "") }
+
+pub fn with_own(rules: ignore.Rules, work: Fs, under: Str) -> ignore.Rules {
     match work.read("{under}.gitignore") {
         Ok(text) => rules.with_file(under, text),
         Err(_) => rules,
@@ -404,7 +407,7 @@ fn is_folder(work: Fs, path: Str) -> Bool { work.is_dir(path) && work.read_link(
 // The files at or under a path that git does not know, without those to be
 // ignored: `None` when the path itself is. Another repository is an error.
 pub fn fresh(r: repo.Repo, path: Str) -> Result[Option[List[Str]], Str] {
-    let mut rules = with_own(ignore.none().with_file("", r.reach.ignores).with_file("", r.at.shared.read("info/exclude") ?? ""), r.work, "")
+    let mut rules = outer(r)
     let mut at = 0
     while let Some(k) = path.slice(at, path.len()).index_of("/") {
         let up = path.slice(0, at + k)
@@ -425,7 +428,7 @@ pub fn fresh(r: repo.Repo, path: Str) -> Result[Option[List[Str]], Str] {
 // Tells whether a path is to be ignored, itself or a folder it is in. A
 // folder's ends in a slash.
 pub fn ignoring(r: repo.Repo) -> fn(Str) -> Bool {
-    let first = with_own(ignore.none().with_file("", r.reach.ignores).with_file("", r.at.shared.read("info/exclude") ?? ""), r.work, "")
+    let first = outer(r)
     |path| {
         let mut rules = first
         let mut at = 0

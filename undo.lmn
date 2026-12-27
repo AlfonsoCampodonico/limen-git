@@ -126,19 +126,33 @@ pub struct Restore {
 // Has files, the index or both be as in a commit, or files as in the index.
 pub fn restore(d: stage.Desk, work: Fs, wish: Restore) -> Result[(), Str] {
     let mut r = d.r
+    let mut targets: List[Str] = []
+    for text in wish.paths { targets.push(d.path_of(text)?) }
     let of_tree = wish.source != "" || wish.index
     let tree = if of_tree { d.tree_at(mut r, wish.source)? } else { bytes([]) }
     // before the first commit this unstages everything, where git gives up
     if !wish.files { return d.unstage(wish.paths, tree) }
-    if wish.index && tree.is_empty() && wish.source == "" { return Err("there is no commit yet to restore from") }
+    if of_tree && tree.is_empty() && (wish.source == "" || wish.source == "HEAD") { return Err("there is no commit yet to restore from") }
     with_files(d)?
+    let missed = put_back(d, work, tree, of_tree, wish.index, targets)?
+    if missed < 0 { Ok(()) } else { Err("`{wish.paths[missed]}` matches no files that git knows") }
+}
+
+// Has the index and the files at some paths be as a tree has them.
+pub fn to_tree(d: stage.Desk, work: Fs, tree: Bytes, targets: List[Str]) -> Result[(), Str] {
+    let _ = put_back(d, work, tree, true, true, targets)?
+    Ok(())
+}
+
+// Gives which of the targets matches nothing, when nothing was done, or -1.
+fn put_back(d: stage.Desk, work: Fs, tree: Bytes, of_tree: Bool, staged: Bool, targets: List[Str]) -> Result[Int, Str] {
+    let mut r = d.r
     let known = index.read(r.git, r.wide)?
     let mut want: Map[Str, write.File] = map()
     let mut had: Map[Str, write.Kept] = map()
     let mut drops: List[Str] = []
     let mut all: Option[List[index.Known]] = None
-    for text in wish.paths {
-        let target = d.path_of(text)?
+    for (n, target) in targets.with_index() {
         let mut met = false
         if of_tree {
             for f in within(d, mut r, tree, target)? {
@@ -163,7 +177,7 @@ pub fn restore(d: stage.Desk, work: Fs, wish: Restore) -> Result[(), Str] {
                 had[f.path] = write.Kept { path: f.path, mode: f.mode, id: f.id, side: 0, size: if f.modified >= known.written { 0 } else { f.size }, modified_ms: f.modified }
             }
         }
-        if !met { return Err("`{text}` matches no files that git knows") }
+        if !met { return Ok(n) }
     }
     let paths = want.keys().sort()
     let t = branches.tree_of(d, work, d.rules())
@@ -182,13 +196,15 @@ pub fn restore(d: stage.Desk, work: Fs, wish: Restore) -> Result[(), Str] {
     }
     for path in drops.distinct() { steps.push(turn.Step { path: path, old: Some(old(path) ?? write.File { path: path, mode: write.file_mode(false), id: bytes([]) }), new: None, torn: None }) }
     let made = turn.force(t, steps.sort_by(|x| x.path))?
-    if wish.index {
+    if staged {
         let written: Map[Str, Bool] = map(made.map(|p| (p.path, true)))
         let puts = want.values().filter(|f| !written.contains(f.path) && had.get(f.path).map(|k| k.id != f.id || k.mode != f.mode) ?? true).map(|f| write.Put { path: f.path, mode: f.mode, id: f.id, seen: write.unseen() })
-        return d.save(made + puts, drops)
+        d.save(made + puts, drops)?
+    } else if !of_tree {
+        // only when they were last seen has changed
+        d.save(made.filter(|p| !(known.find(p.path).map(|f| f.coming) ?? true)), [])?
     }
-    // only when they were last seen has changed
-    if of_tree { Ok(()) } else { d.save(made.filter(|p| !(known.find(p.path).map(|f| f.coming) ?? true)), []) }
+    Ok(-1)
 }
 
 // The files of a tree at or under a path.

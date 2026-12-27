@@ -149,6 +149,7 @@ pub fn resolve(mut self: Repo, text: Str) -> Result[Bytes, Str] {
     while end < b.len() && b[end] != 126 && b[end] != 94 { end = end + 1 }
     let name = if end == 0 || text.slice(0, end) == "@" { "HEAD" } else { text.slice(0, end) }
     let mut found: Option[Bytes] = None
+    if let Some(k) = name.index_of("@\{") && name.ends_with("}") { found = Some(self.before(name.slice(0, k), name.slice(k + 2, name.len() - 1))?) }
     for under in ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
         if under == "" && !name.ends_with("HEAD") && !name.starts_with("refs/") && !name.starts_with("main-worktree/") && !name.starts_with("worktrees/") { continue }
         if found.is_none() { found = self.ref("{under}{name}") }
@@ -173,6 +174,38 @@ pub fn resolve(mut self: Repo, text: Str) -> Result[Bytes, Str] {
         }
         if i < b.len() && b[i] != 126 && b[i] != 94 { return Err("`{text}` names nothing in this repository") }
     }
+    Ok(id)
+}
+
+// What `NAME@{N}` is: where a ref was N moves ago, or for `u` what a branch
+// follows. Without a name it is of the branch HEAD is on.
+fn before(self: Repo, name: Str, how: Str) -> Result[Bytes, Str] {
+    let (on, _) = self.head_of(self.git)
+    let mut full = ""
+    if name == "" {
+        full = if on == "" { "HEAD" } else { on }
+    } else {
+        full = ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"].map(|p| "{p}{if name == "@" { "HEAD" } else { name }}").find(|n| (n == "HEAD" || n.starts_with("refs/")) && self.ref(n).is_some()) ?? ""
+    }
+    if full == "" { return Err("`{name}` names nothing in this repository") }
+    if how == "u" || how == "upstream" {
+        let branch = if full == "HEAD" { on } else { full }
+        let short = branch.slice(11.min(branch.len()), branch.len())
+        let remote = config.get(self.at.config, "branch", short, "remote")
+        let theirs = config.get(self.at.config, "branch", short, "merge")
+        let there = if remote == "." { theirs } else { "refs/remotes/{remote}/{theirs.slice(11.min(theirs.len()), theirs.len())}" }
+        let Some(id) = self.ref(there) else { return Err("{short} follows no branch that is known here") }
+        return Ok(id)
+    }
+    let Some(n) = how.parse_int() else { return Err("`@\{{how}}` is not known here: it takes a number, or u") }
+    let all = (if full == "HEAD" { self.git } else { self.at.shared }.read("logs/{full}") ?? "").lines()
+    if n == 0 && let Some(id) = self.ref(full) { return Ok(id) }
+    if n < 0 || n > all.len() || all.is_empty() { return Err("{full} was moved only {all.len()} times that are known of") }
+    // where it was before the first of them too
+    let line = if n == all.len() { all[0] } else { all[all.len() - 1 - n] }
+    let at = if n == all.len() { 0 } else { self.wide * 2 + 1 }
+    let id = hex.decode(line.slice(at.min(line.len()), (at + self.wide * 2).min(line.len()))) ?? bytes([])
+    if id.is_empty() || id.to_list().all(|b| b == 0) { return Err("{full} was moved only {all.len()} times that are known of") }
     Ok(id)
 }
 

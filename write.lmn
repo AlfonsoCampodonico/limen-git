@@ -863,10 +863,8 @@ pub fn value(w: Where, name: Str) -> Result[Option[Bytes], Str] {
     Ok(Some(hex.decode(all.slice(at - w.wide * 2, at)).map_error(|_| "packed-refs is damaged")?))
 }
 
-// Keeps a commit and moves the branch to it, or HEAD when it is on none.
-// `was` is what `head` gave when the work began: when the branch is somewhere
-// else by now nothing is moved. To replace the last commit give its parents.
-pub fn commit(w: Where, tree: Bytes, parents: List[Bytes], author: Person, committer: Person, message: Str, was: Head, note: Str = "") -> Result[Bytes, Str] {
+// Keeps a commit that nothing leads to yet.
+pub fn commit_object(w: Where, tree: Bytes, parents: List[Bytes], author: Person, committer: Person, message: Str) -> Result[Bytes, Str] {
     if message.contains(bytes([0]).to_str()) { return Err("a message cannot have a zero byte in it") }
     for p in [author, committer] {
         if bare(p.name) == "" { return Err("a commit needs the name of who makes it") }
@@ -874,7 +872,14 @@ pub fn commit(w: Where, tree: Bytes, parents: List[Bytes], author: Person, commi
     let mut text = "tree {hex.encode(tree)}\n"
     for p in parents { text = text + "parent {hex.encode(p)}\n" }
     text = text + "author {author.line()}\ncommitter {committer.line()}\n\n{message}"
-    let id = object(w, "commit", text.to_bytes())?
+    object(w, "commit", text.to_bytes())
+}
+
+// Keeps a commit and moves the branch to it, or HEAD when it is on none.
+// `was` is what `head` gave when the work began: when the branch is somewhere
+// else by now nothing is moved. To replace the last commit give its parents.
+pub fn commit(w: Where, tree: Bytes, parents: List[Bytes], author: Person, committer: Person, message: Str, was: Head, note: Str = "") -> Result[Bytes, Str] {
+    let id = commit_object(w, tree, parents, author, committer, message)?
     let what = if was.id.is_none() { "commit (initial)" } else if parents.get(0) != was.id { "commit (amend)" } else { "commit" }
     let what = if parents.len() > 1 && what == "commit" { "commit (merge)" } else { what }
     let note = if note != "" { note } else { "{what}: {message.lines().get(0) ?? ""}" }
@@ -931,6 +936,57 @@ pub fn unset_ref(w: Where, full: Str, was: Bytes) -> Result[(), Str] {
 fn top(full: Str) -> Str { full.split("/").take(2).join("/") }
 
 pub fn is_ref(full: Str) -> Bool { full.starts_with("refs/") && full.split("/").len() > 2 && is_branch(full) }
+
+// ---------- what was set aside ----------
+
+// The commits that were set aside, the last one first, and what is said of
+// each.
+pub fn stashes(w: Where) -> List[(Bytes, Str)] {
+    let mut out: List[(Bytes, Str)] = []
+    for l in (w.shared.read("logs/refs/stash") ?? "").lines().reverse() {
+        if l.len() <= w.wide * 4 + 1 { continue }
+        let id = hex.decode(l.slice(w.wide * 2 + 1, w.wide * 4 + 1)) ?? bytes([])
+        out.push((id, l.slice((l.index_of("\t") ?? (l.len() - 1)) + 1, l.len())))
+    }
+    out
+}
+
+pub fn add_stash(w: Where, id: Bytes, who: Person, note: Str) -> Result[(), Str] {
+    // its history is all there is to find the others by
+    make_folders(w.shared, "logs/refs/stash")?
+    if !w.shared.exists("logs/refs/stash") { told(w.shared.write("logs/refs/stash", ""), "logs/refs/stash")? }
+    move_ref(w, w.shared, "refs/stash", value(w, "refs/stash")?, id, who, note)
+}
+
+// Forgets one, by its place from the last.
+pub fn drop_stash(w: Where, n: Int) -> Result[(), Str] {
+    let path = "logs/refs/stash"
+    lock(w.shared, "refs/stash")?
+    let done = drop_stash_locked(w, n, path)
+    unlock(w.shared, "refs/stash")
+    done?
+    if w.shared.exists(path) { return Ok(()) }
+    let Some(id) = value(w, "refs/stash")? else { return Ok(()) }
+    drop_ref(w, "refs/stash", id)
+}
+
+// Forgets all of them.
+pub fn forget_stashes(w: Where, last: Bytes) -> Result[(), Str] {
+    drop_ref(w, "refs/stash", last)?
+    if w.shared.exists("logs/refs/stash") { told(w.shared.remove("logs/refs/stash"), "logs/refs/stash") } else { Ok(()) }
+}
+
+fn drop_stash_locked(w: Where, n: Int, path: Str) -> Result[(), Str] {
+    let mut lines = split_inclusive_lines(told(w.shared.read(path), path)?)
+    let at = lines.len() - 1 - n
+    if at < 0 { return Err("there are only {lines.len()} of them") }
+    if lines.len() == 1 { return told(w.shared.remove(path), path) }
+    // the next one now comes after the one before this
+    if at + 1 < lines.len() { lines[at + 1] = lines[at].slice(0, w.wide * 2) + lines[at + 1].slice(w.wide * 2, lines[at + 1].len()) }
+    lines = lines.take(at) + lines.skip(at + 1)
+    put_file(w.shared, "{path}.lock{w.tag}", path, lines.join(""))?
+    put_file(w.shared, "refs/stash.lock/new", "refs/stash", "{lines[lines.len() - 1].slice(w.wide * 2 + 1, w.wide * 4 + 1)}\n")
+}
 
 // Whether a ref can be made, as none can be a folder of others.
 fn room_for(w: Where, full: Str) -> Result[(), Str] {
@@ -1210,7 +1266,23 @@ fn add_log(w: Where, fs: Fs, name: Str, was: Option[Bytes], to: Bytes, who: Pers
         let _ = clear(fs, path)
     }
     let from = hex.encode(was ?? bytes_of(0, w.wide))
-    told(fs.append(path, "{from} {hex.encode(to)} {who.line()}\t{note.replace("\n", " ")}\n"), path)
+    told(fs.append(path, "{from} {hex.encode(to)} {who.line()}\t{on_a_line(note)}\n"), path)
+}
+
+// All blanks in a row as one, and none at the ends.
+fn on_a_line(text: Str) -> Str {
+    let mut out = bytes([])
+    let mut gap = false
+    for c in text.to_bytes().to_list() {
+        if c == 32 || c >= 9 && c <= 13 {
+            gap = true
+            continue
+        }
+        if gap && !out.is_empty() { out.push(32) }
+        gap = false
+        out.push(c)
+    }
+    out.to_str()
 }
 
 // ---------- worktrees ----------

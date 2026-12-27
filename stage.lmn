@@ -161,6 +161,12 @@ pub fn save(self: Desk, puts: List[write.Put], drops: List[Str]) -> Result[(), S
     write.put(self.w, puts, drops)
 }
 
+// Keeps what is in some files as it is on the disk, for an index.
+pub fn keep_files(self: Desk, paths: List[Str]) -> Result[List[write.Put], Str] {
+    let known = self.index_of()?
+    self.keep_all(paths.map(|p| (p, known.find(p).map(|f| changes.Change { path: p, how: "M", old: f.id, new: bytes([]), old_mode: f.mode, new_mode: if changes.is_module(f.mode) { f.mode } else { write.file_mode(false) }, from: "", score: 0, dirty: false }))), [])
+}
+
 // What is to be staged.
 struct Gathered {
     puts: List[write.Put],
@@ -377,7 +383,7 @@ pub fn unstage(self: Desk, given: List[Str], root: Bytes, strict: Bool = true) -
 // The tree of a commit by its name, or with "" of HEAD, which has none before
 // the first commit.
 pub fn tree_at(self: Desk, mut r: repo.Repo, name: Str) -> Result[Bytes, Str] {
-    if name == "" {
+    if name == "" || name == "HEAD" {
         let Some(h) = r.head() else { return Ok(bytes([])) }
         return Ok((r.commit(h)?).tree)
     }

@@ -25,7 +25,7 @@ pub struct Wish {
 fn no_files() -> Str { "this repository has no files beside it, only their history: start it in a worktree" }
 
 // The branch that a name on the command line is, "" for none.
-fn short(full: Str) -> Str {
+pub fn short(full: Str) -> Str {
     if full.starts_with("refs/heads/") { full.slice(11, full.len()) } else { full }
 }
 

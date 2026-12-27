@@ -21,6 +21,8 @@ rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 60
 rng = random.Random(seed)
 # in every other run most of it is about branches
 branchy = 0.15 if seed % 2 else 0.6
+# from 200 on it is mostly about what is set aside
+stashy = 0.75 if seed >= 200 else 0.2
 kind = "sha256" if seed % 3 == 0 else "sha1"
 version = str(2 + seed % 3)
 top = os.path.realpath(tempfile.mkdtemp(prefix="writes"))
@@ -32,7 +34,7 @@ with open(os.path.join(home, "more"), "w") as f:
     f.write("[user]\n\temail = ann@example.com\n")
 base = {"PATH": os.environ["PATH"], "HOME": home, "GIT_CONFIG_NOSYSTEM": "1", "TZ": "UTC", "LC_ALL": "C"}
 clock = 1700000000
-changing = seed >= 100
+changing = 200 > seed >= 100
 touched = 1600000000
 lfs = changing and seed % 2 == 0 and shutil.which("git-lfs")
 if changing:
@@ -160,7 +162,7 @@ def stir():
                 says += ["Z filter=lfs diff=lfs merge=lfs -text", "deep/* filter=lfs -text", "a filter=lfs"]
             put(rng.choice([".gitattributes", ".gitattributes", "deep/.gitattributes"]), "".join(l + "\n" for l in rng.sample(says, rng.randint(0, 4))).encode())
         elif changing and what < 0.5:
-            words = [b"one", b"two", b"$Id$", b"$Id: 0123 $", b"$Id: a b $", b"$Id", b"", b"\r", b"x" * 30]
+            words = [b"one", b"two", b"$Id$", b"$Id: 0123 $", b"$Id: a b $", b"$Id x", b"", b"\r", b"x" * 30]
             ends = rng.choice([[b"\n"], [b"\r\n"], [b"\n", b"\r\n"], [b"\n", b"\r\n", b"\r", b"\0"]])
             put(some_path(), b"".join(rng.choice(words) + rng.choice(ends) for _ in range(rng.choice([0, 1, 5, 40]))))
         elif what < 0.45 or not there:
@@ -231,8 +233,23 @@ def undoing():
         ["reset"], ["reset", "--soft", start], ["reset", "--hard"], ["reset", "--hard", start], ["reset", start], ["reset", "-q", start],
         ["reset", "--", *paths], ["reset", start, "--", *paths],
         ["restore", "--", *paths], ["restore", "--", *paths], ["restore", "--", *paths], ["restore", "-s", start, "--", *paths], ["restore", "-s", start, "-SW", "--", *paths],
-        ["restore", "-S", "-W", "--", *paths], ["restore", "-S", "--source=" + start, "--", *paths],
+        ["restore", "-S", "-W", "--", *paths], ["restore", "--staged", "--source=" + start, "--", *paths],
     ])
+
+
+def stashing():
+    # which attributes hold while they are changed themselves is for each to say
+    if changing and b".gitattributes" in git(theirs, "status", "--porcelain", "-uall", "--ignored"):
+        return ["add", "-A"]
+    n = rng.choice([[], [], ["0"], ["1"], ["stash@{1}"], ["stash@{0}"], ["stash"], ["HEAD"]])
+    paths = [rng.choice(files() + known() + ["deep"]) for _ in range(rng.randint(1, 2))]
+    if rng.random() < 0.5:
+        c = ["stash"] + rng.choice([[], ["push"], ["push", "-m", "a  note"], ["-u"], ["push", "-k"], ["push", "-u", "-m", "x"], ["push", "-u", "-k"], ["push", "-m", "some", "--", *paths], ["push", "-u", "--", *paths], ["push", "-k", "--", *paths]])
+        # git cannot do -u with SHA-256
+        return [x for x in c if x != "-u" or kind == "sha1"]
+    # a name that is no place cannot be dropped, which git finds out too late
+    p = [] if n in (["stash"], ["HEAD"]) else n
+    return ["stash"] + rng.choice([["list"], ["show"] + n, ["show", "-p"] + n, ["pop"], ["pop"], ["pop"] + p, ["pop", "--index"] + p, ["apply"] + n, ["apply", "--index"] + n, ["drop"] + n, ["clear"]])
 
 
 def command():
@@ -240,6 +257,8 @@ def command():
         return turning()
     if rng.random() < 0.35:
         return undoing()
+    if rng.random() < stashy:
+        return stashing()
     r = rng.random()
     paths = [rng.choice(files() + known() + [some_path(), "deep"]) for _ in range(rng.randint(1, 3))]
     if r < 0.25:
@@ -309,13 +328,15 @@ for n in range(rounds):
     sub = rng.choice(["", "", "deep"])
     if not all(os.path.isdir(os.path.join(w, sub)) for w in (mine, theirs)):
         sub = ""
+    knew = known()
     a, b = run(mine, tool, *c, sub=sub), run(theirs, "git", *c, sub=sub)
-    if c[:2] == ["restore", "--staged"] and (b"could not resolve HEAD" in b.stderr.replace(b"'", b"") or b"is unmerged" in b.stderr):
+    if c[0] == "restore" and "--staged" in c and (b"could not resolve HEAD" in b.stderr.replace(b"'", b"") or b"is unmerged" in b.stderr):
         # this unstages before the first commit too, and what is in conflict
-        b = run(theirs, "git", "reset", "-q", "--", *c[2:], sub=sub)
+        same = ["git", "reset", "-q", *[x[9:] for x in c if x.startswith("--source=")], "--", *[x for x in c[1:] if not x.startswith("--")]]
+        b = run(theirs, *same, sub=sub)
         if b"matches no files" in a.stderr:
-            a = run(mine, "git", "reset", "-q", "--", *c[2:], sub=sub)
-    if c[0] == "reset" and a.returncode == 0 and a.stdout != b.stdout:
+            a = run(mine, *same, sub=sub)
+    if (c[0] == "reset" or c[0] == "stash" and "pop" not in c and "apply" not in c) and a.returncode == b.returncode == 0 and a.stdout != b.stdout.replace(b"Refusing to remove current working directory\n", b""):
         a.returncode, a.stderr = 99, a.stdout + b"rather than\n" + b.stdout
     if c == ["branch"] and a.stdout != b.stdout:
         a.returncode, a.stderr = 99, a.stdout + b"rather than\n" + b.stdout
@@ -338,6 +359,26 @@ for n in range(rounds):
     # git minds the ends of lines in a file that is as it was, and stages a
     # file in what the index has as a file, though the rules leave it out
     if changing and a.returncode != b.returncode and (b"would be replaced by" in b.stderr or b"unable to stat" in b.stderr or b"commit checked out" in b.stderr or b"left out, as the rules" in a.stderr and b.returncode == 0):
+        rounds = n
+        break
+    # git takes a folder it has just written away again, for a file that was there
+    if c[:2] == ["restore", "-s"] and any(os.path.isdir(os.path.join(mine, p)) and not os.path.islink(os.path.join(mine, p)) for p in knew):
+        rounds = n
+        break
+    # and can have both a file and a folder of one name in the index
+    now = set(known())
+    if any(p[:i] in now for p in now for i, x in enumerate(p) if x == "/"):
+        rounds = n
+        break
+    if c[0] == "stash" and "-u" in c:
+        # it leaves some folders with nothing in them
+        both(lambda w: [os.path.isdir(d) and not os.listdir(d) and os.rmdir(d) for d in sorted((d for d, _, _ in os.walk(w) if ".git" not in d.split("/") and d != os.path.join(w, "deep")), reverse=True)])
+    # git stays off the folder it is in, though it need not go
+    if c[0] == "reset" and b"Refusing to remove" in b.stderr:
+        rounds = n
+        break
+    # git sets nothing aside from behind a link, nor with `add -N`
+    if c[0] == "stash" and (b"Cannot save the current" in b.stderr or b"No valid patches" in b.stderr) and a.returncode == 0:
         rounds = n
         break
     x, y = state(mine), state(theirs)

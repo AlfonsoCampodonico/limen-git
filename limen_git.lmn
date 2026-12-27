@@ -14,6 +14,8 @@ use renames
 use repo
 use settings
 use stage
+use stashes
+use stats
 use undo
 use worktrees
 
@@ -37,6 +39,7 @@ fn main(root: Root) -> Result[(), Str] {
         },
         "add" => add(desk()?, rest),
         "restore" => restore(desk()?, places.reach(here, disk), rest),
+        "stash" => stash(root.stdout, desk()?, places.reach(here, disk), rest),
         "reset" => reset(root.stdout, desk()?, places.reach(here, disk), rest),
         "blame" => show_blame(root.stdout, stage.desk(r, reach, root.env, root.clock)?, rest),
         "branch" => {
@@ -66,6 +69,8 @@ fn usage() -> Str {
         "       limen-git restore [--source COMMIT] [--staged] [--worktree] PATH...",
         "       limen-git reset [--soft | --mixed | --hard] [-q] [COMMIT]",
         "       limen-git reset [-q] [COMMIT] [--] PATH...",
+        "       limen-git stash [push] [-u] [-k] [-m MESSAGE] [--] [PATH...]",
+        "       limen-git stash list | show [-p] | pop [--index] | apply [--index] | drop | clear",
         "       limen-git commit -m MESSAGE [-a] [--amend] [--allow-empty] [--no-verify] [--no-gpg-sign]",
         "       limen-git branch [NAME [COMMIT]] | -d NAME | -D NAME | -m [OLD] NEW",
         "       limen-git switch BRANCH | - | -c NEW [COMMIT] | --detach COMMIT",
@@ -145,7 +150,7 @@ fn reset(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Re
     let mut name = ""
     if let Some(first) = names.get(0) {
         // a commit first, if it is one, and files after it
-        if r.resolve(first).is_ok() {
+        if first == "HEAD" || r.resolve(first).is_ok() {
             if !plain && let Ok(at) = d.path_of(first) && (d.r.work.exists(at) || (d.index_of()?).find(at).is_some()) { return Err("{first} is a commit and a file: put -- after it, or before it, to say which") }
             name = first
             names = names.skip(1)
@@ -169,6 +174,80 @@ fn reset(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Re
     d.unstage(paths, tree, strict: false)?
     let said = if quiet { "" } else { undo.left(d.r)? }
     if said != "" { out.print(said) }
+    Ok(())
+}
+
+fn stash(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Result[(), Str] {
+    let work = reach.folder(d.r.at.root)
+    let what = args.get(0) ?? ""
+    let rest = args.skip(1)
+    match what {
+        "list" if rest.is_empty() => {
+            out.write(stashes.list(d))
+            return Ok(())
+        },
+        "clear" if rest.is_empty() => { return stashes.clear(d) },
+        "drop" | "show" | "pop" | "apply" => {
+            let marks = rest.filter(|a| a.starts_with("-"))
+            let names = rest.filter(|a| !a.starts_with("-"))
+            let fine = if what == "show" { ["-p", "--patch", "--no-renames"] } else if what == "drop" { ["-q", "--quiet"] } else { ["--index", "-q", "--quiet"] }
+            if let Some(a) = marks.find(|a| !fine.contains(a)) { return Err("stash {what} does not know {a}") }
+            if names.len() > 1 { return Err("stash {what} takes one at a time") }
+            let name = names.get(0) ?? ""
+            let quiet = marks.contains("-q") || marks.contains("--quiet")
+            if what == "show" {
+                let (old, new) = stashes.between(d, name)?
+                return write_diff(out, d.r, old, new, !marks.contains("--no-renames"), if marks.contains("-p") || marks.contains("--patch") { "patch" } else { "stat" })
+            }
+            if what == "drop" {
+                let said = stashes.drop(d, name)?
+                if !quiet { out.print(said) }
+                return Ok(())
+            }
+            let (said, done) = stashes.apply(d, work, name, marks.contains("--index"), what == "pop")?
+            if !quiet || !done { out.write(said) }
+            return if done { Ok(()) } else { Err("not all of it came back as it was") }
+        },
+        _ => {},
+    }
+    let mut wish = stashes.Push { message: "", all: false, keep: false, paths: [] }
+    let mut quiet = false
+    let mut plain = false
+    let mut i = if what == "push" { 1 } else { 0 }
+    if what != "push" && what != "" && !what.starts_with("-") { return Err("stash takes push, list, show, pop, apply, drop or clear") }
+    while i < args.len() {
+        let a = args[i]
+        i = i + 1
+        match a {
+            _ if plain => wish.paths.push(a),
+            "--" => { plain = true },
+            "-u" | "--include-untracked" => { wish.all = true },
+            "-k" | "--keep-index" => { wish.keep = true },
+            "--no-keep-index" => { wish.keep = false },
+            "-q" | "--quiet" => { quiet = true },
+            "-m" | "--message" if i < args.len() => {
+                wish.message = args[i]
+                i = i + 1
+            },
+            _ if a.starts_with("-") => { return Err("stash push does not know {a}") },
+            _ => wish.paths.push(a),
+        }
+    }
+    let said = stashes.push(d, work, wish)?
+    if !quiet { out.print(said) }
+    Ok(())
+}
+
+fn write_diff(out: Stdout, r: repo.Repo, old: Bytes, new: Bytes, moves: Bool, how: Str) -> Result[(), Str] {
+    let mut r = r
+    let mut all = changes.shown(r, changes.trees(mut r, old, new)?)
+    if !all.is_empty() { r.store.warm() }
+    if moves { all = renames.find(mut r, all, false)? }
+    let mut text = bytes([])
+    if how == "stat" { text = (stats.write(r, all)?).to_bytes() } else {
+        for c in all { patch.write(mut text, mut r, c, false)? }
+    }
+    out.write(text.to_str())
     Ok(())
 }
 
