@@ -33,7 +33,9 @@ pub fn large(d: stage.Desk, line: wire.Line, remote: Str, commit: Bytes, tree: B
     // none is kept so but by a rule in a file
     if !d.settings.any(|e| e.section == "filter" && (e.value.starts_with("git-lfs ") || e.value.contains("/git-lfs "))) { return Ok(()) }
     let files = steps.filter(|s| s.new.map(|f| f.mode >> 12 == 8) ?? false)
-    let w: attributes.Writer = (branches.rules_of(d, tree, files.map(|s| s.path))?).writer(d.r)
+    let rules = branches.rules_of(d, tree, files.map(|s| s.path))?
+    if !rules.filters() { return Ok(()) }
+    let w: attributes.Writer = rules.writer(d.r)
     if !files.any(|s| s.new.map(|f| (w.lacks)(s.path, f.id)) ?? false) { return Ok(()) }
     let script = "{wire.finds()}cd \"$1\" || exit 1; {if new { "git-lfs update >&2 || exit 1; " } else { "" }}exec git-lfs fetch \"$2\" \"$3\" >&2"
     let done = line.run(script, [if d.r.at.root == "" { d.r.at.git_path } else { d.r.at.root }, remote, hex.encode(commit)])?

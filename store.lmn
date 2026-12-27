@@ -41,6 +41,8 @@ struct Pack {
     places: List[Bytes],
     size: Int,
     windows: List[Bytes],
+    // all of it, when that was read
+    all: Bytes,
 }
 
 fn window() -> Int { 16384 }
@@ -66,7 +68,7 @@ fn open_pack(git: Fs, path: Str) -> Option[Pack] {
     let Ok(info) = git.info("{path}.pack") else { return None }
     let none = (0..<256).map(|_| bytes([]))
     let windows = (0..<info.size / window() + 1).map(|_| bytes([]))
-    Some(Pack { path: path, fan: head, count: head.u32_be(1028).to_int(), parts: 0, names: none, places: none, size: info.size, windows: windows })
+    Some(Pack { path: path, fan: head, count: head.u32_be(1028).to_int(), parts: 0, names: none, places: none, size: info.size, windows: windows, all: bytes([]) })
 }
 
 fn range(self: Pack, first: Int) -> (Int, Int) {
@@ -168,6 +170,18 @@ pub fn warm(mut self: Store) {
     }
 }
 
+// Reads the packs that are not large whole, for when most of them is needed.
+pub fn read_ahead(mut self: Store) {
+    self.warm()
+    for i in 0..<self.packs.len() {
+        let p = self.packs[i]
+        if p.size > 128 << 20 { continue }
+        let all = (self.git.read("{p.path}.pack") ?? "").to_bytes()
+        if all.len() != p.size { continue }
+        self.packs[i].all = all
+    }
+}
+
 fn find_folders(mut self: Store) {
     self.folders = (0..<256).map(|_| false)
     for name in self.git.list("objects") ?? [] {
@@ -257,11 +271,12 @@ fn loose(mut self: Store, id: Bytes) -> Result[Object, Str] {
 
 // The window that holds a place of a pack, and where it is in it.
 fn near(mut self: Store, pack: Int, at: Int) -> (Bytes, Int) {
+    // so that an object's head can be read without looking for the end
+    if at + 128 < self.packs[pack].all.len() { return (self.packs[pack].all, at) }
     let w = at / window()
     let start = w * window()
     if self.packs[pack].windows[w].is_empty() {
         let read = self.git.read_at("{self.packs[pack].path}.pack", start, window() + overlap()) ?? bytes([])
-        // so that an object's head can be read without looking for the end
         self.packs[pack].windows[w] = read + bytes_of(0, 64)
     }
     (self.packs[pack].windows[w], at - start)
@@ -437,15 +452,18 @@ pub struct Raw {
 // does and what it is called.
 pub struct Layout {
     at: Map[Int, (Int, Bytes)],
+    // all of the pack, when most of it is asked for
+    whole: Bytes,
 }
 
-pub fn layout(self: Store, pack: Int) -> Result[Layout, Str] {
+pub fn layout(self: Store, pack: Int, wanted: Int) -> Result[Layout, Str] {
     let p = self.packs[pack]
     let wide = self.wide
     let b = (self.git.read("{p.path}.idx").map_error(|e| e.message())?).to_bytes()
     let places = 1032 + p.count * (wide + 4)
     if b.len() < places + p.count * 4 { return Err("{p.path}.idx is damaged") }
-    let mut all: List[(Int, Int)] = []
+    // a place and which name it is, in one number
+    let mut all: List[Int] = []
     for i in 0..<p.count {
         let mut at = b.u32_be(places + i * 4).to_int()
         if at >= 0x8000_0000 {
@@ -453,21 +471,46 @@ pub fn layout(self: Store, pack: Int) -> Result[Layout, Str] {
             if far + 8 > b.len() { return Err("{p.path}.idx is damaged") }
             at = b.i64_be(far)
         }
-        all.push((at, i))
+        all.push(at * p.count + i)
     }
     all = all.sort()
     let mut out: Map[Int, (Int, Bytes)] = map()
-    for (k, (at, i)) in all.with_index() {
-        out[at] = (if k + 1 < all.len() { all[k + 1].0 } else { p.size - wide }, b.slice(1032 + i * wide, 1032 + i * wide + wide))
+    for k in 0..<all.len() {
+        let at = all[k] / p.count
+        let i = all[k] % p.count
+        out[at] = (if k + 1 < all.len() { all[k + 1] / p.count } else { p.size - wide }, b.slice(1032 + i * wide, 1032 + i * wide + wide))
     }
-    Ok(Layout { at: out })
+    let all_of = if !p.all.is_empty() { p.all } else if wanted > p.count / 2 && p.size < 256 << 20 { (self.git.read("{p.path}.pack").map_error(|e| e.message())?).to_bytes() } else { bytes([]) }
+    Ok(Layout { at: out, whole: all_of })
+}
+
+// What the object there is a change to, nothing when it is there whole.
+pub fn base_of(self: Store, l: Layout, pack: Int, place: Int) -> Result[Bytes, Str] {
+    if l.whole.is_empty() { return Ok((self.raw(l, pack, place)?).base) }
+    let b = l.whole
+    let bad = "{self.packs[pack].path} is damaged"
+    if place >= b.len() { return Err(bad) }
+    let mut i = place
+    let kind = b[i] >> 4 & 7
+    if kind != 6 && kind != 7 { return Ok(bytes([])) }
+    while i < b.len() && b[i] >= 128 { i = i + 1 }
+    i = i + 1
+    if i + self.wide > b.len() { return Err(bad) }
+    if kind == 7 { return Ok(b.slice(i, i + self.wide)) }
+    let mut back = b[i] & 127
+    while b[i] >= 128 && back < 1 << 50 && i + 1 < b.len() {
+        i = i + 1
+        back = (back + 1) << 7 | b[i] & 127
+    }
+    let Some((_, id)) = l.at.get(place - back) else { return Err(bad) }
+    Ok(id)
 }
 
 pub fn raw(self: Store, l: Layout, pack: Int, place: Int) -> Result[Raw, Str] {
     let p = self.packs[pack]
     let bad = "{p.path} is damaged"
     let Some((end, _)) = l.at.get(place) else { return Err(bad) }
-    let b = self.git.read_at("{p.path}.pack", place, end - place).map_error(|e| e.message())?
+    let b = if l.whole.is_empty() { self.git.read_at("{p.path}.pack", place, end - place).map_error(|e| e.message())? } else { l.whole.slice(place, end.min(l.whole.len())) }
     if b.len() < end - place || b.is_empty() { return Err(bad) }
     let mut i = 1
     let mut c = b[0]

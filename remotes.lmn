@@ -564,13 +564,22 @@ pub fn get(d: stage.Desk, line: wire.Line, mut far: wire.Far, there: Answer, wan
         for id in haves { wire.say(mut q, "have {hex.encode(id)}\n") }
         wire.say(mut q, "done\n")
     }
-    let (pack, cuts) = pack_in(line.ask(mut far, "upload-pack", q, false, new)?, wide)?
+    // it is read while it still comes
+    let over = shared(false)
+    let ahead: Chan[packs.Reading] = channel(1)
+    let mut answer: Result[Bytes, Str] = Err("")
+    group g {
+        g.go(|| ahead.send(follow(line, d.clock, over, wide)))
+        answer = line.ask(mut far, "upload-pack", q, false, new)
+        over.set(true)
+    }
+    let (pack, cuts) = pack_in(answer?, wide)?
     if pack.is_empty() { return Err("the remote sent nothing") }
     let most = config.get(d.settings, "fetch", "", "unpacklimit").parse_int() ?? (config.get(d.settings, "transfer", "", "unpacklimit").parse_int() ?? 100)
     if whole {
         for id in cuts { ends[id] = true }
     }
-    let t = packs.take(pack, wide, if whole { -1 } else { most - 1 }, ends)?
+    let t = packs.take(pack, wide, if whole { -1 } else { most - 1 }, ends, before: ahead.recv())?
     let came = map(t.ids.map(|id| (id, true)))
     for id in t.needs {
         if !there_is(mut r, id) { return Err("the remote left out {hex.encode(id)}, which what it sent needs; nothing was changed") }
@@ -580,6 +589,43 @@ pub fn get(d: stage.Desk, line: wire.Line, mut far: wire.Far, there: Answer, wan
     }
     packs.keep(t, d.w)?
     Ok(cuts)
+}
+
+// Goes through the pack of an answer that is still being written, until that
+// is `over`. It is only ahead of `packs.take`, which has the last word: where
+// this makes nothing of the answer it stops.
+fn follow(line: wire.Line, clock: Clock, over: Shared[Bool], wide: Int) -> packs.Reading {
+    let mut out = packs.reading()
+    let mut rest = bytes([])
+    let mut at = 0
+    let mut inside = false
+    while true {
+        let last = over.get()
+        let part = line.so_far(at)
+        if part.is_empty() {
+            if last { return out }
+            clock.sleep(2ms)
+            continue
+        }
+        at = at + part.len()
+        rest.push_all(part)
+        let mut l = wire.lines(rest)
+        let mut pack = bytes([])
+        while let Ok(said) = l.next() {
+            match said {
+                Text(b) => {
+                    if b.is_empty() || b[0] != 1 { continue }
+                    inside = inside || b.len() > 4 && b.slice(1, 5).to_str() == "PACK"
+                    if inside { pack.push_all(b.slice(1, b.len())) }
+                },
+                End(_) => {},
+                Over => { break },
+            }
+        }
+        rest = rest.slice(l.at, rest.len())
+        if !pack.is_empty() { out.more(pack, wide) }
+    }
+    out
 }
 
 // The pack in an answer, and the commits it says to be cut off at.

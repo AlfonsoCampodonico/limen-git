@@ -115,6 +115,12 @@ pub fn after(r: repo.Repo, settings: List[config.Entry], own: Str, others: Map[S
     { a with stored: if disk { a.stored } else { || map() }, folders: folders }
 }
 
+// Whether some rule speaks of filters, which are what Git LFS goes by.
+pub fn filters(self: Attributes) -> Bool {
+    let of = |all: List[Line]| all.any(|l| l.says.any(|w| w.starts_with("filter=")))
+    of(self.first) || of(self.last) || self.folders.values().any(of)
+}
+
 fn lines(text: Str, under: Str) -> List[Line] {
     let mut out: List[Line] = []
     for l in text.lines() {

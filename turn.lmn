@@ -181,7 +181,7 @@ fn look_at(s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -> Result
     let near = out.steps.filter(|x| x.is_there() && !x.stays()).map(|x| x.path)
     let sight = see(t, near)
     for path in near {
-        let clear = if !sight.is_real(path) { false } else if let Some(i) = sight.items.get(path) { !i.is_dir && going.contains(path) } else { true }
+        let clear = if !sight.is_real(path) { sight.is_free(path) } else if let Some(i) = sight.items.get(path) { !i.is_dir && going.contains(path) } else { true }
         // most have nothing there, or what goes
         if !clear { in_the_way(s, t, going, path, mut met, mut folders) }
     }
@@ -202,6 +202,12 @@ fn refuse(t: Tree, x: Step, mut out: Turn, forced: Bool = false) {
 // Has the files be as the steps say, whatever is there now, and gives what the
 // index is to have of those that were written.
 pub fn force(t: Tree, steps: List[Step]) -> Result[List[write.Put], Str] {
+    fits(t, steps)?
+    pour(t, steps)
+}
+
+// Whether all of them can be made as git would.
+fn fits(t: Tree, steps: List[Step]) -> Result[(), Str] {
     let mut plan = Turn { steps: steps, changed: [], unknown: [], refused: [] }
     // which looks for `.gitattributes` in many folders
     let parts = group g {
@@ -214,8 +220,55 @@ pub fn force(t: Tree, steps: List[Step]) -> Result[List[write.Put], Str] {
         }
     }
     for part in parts { plan.refused = plan.refused + part }
-    if !plan.can_go() { return Err(plan.why()) }
-    pour(t, steps)
+    if plan.can_go() { Ok(()) } else { Err(plan.why()) }
+}
+
+// The files of a new repository, where nothing is to be lost yet.
+pub fn first(w: write.Where, t: Tree, steps: List[Step]) -> Result[(), Str] {
+    let mut s = write.open(w)?
+    let done = first_locked(mut s, t, steps)
+    if done.is_err() {
+        s.abandon()
+        return done
+    }
+    s.save()
+}
+
+fn first_locked(mut s: write.Stage, t: Tree, steps: List[Step]) -> Result[(), Str] {
+    fits(t, steps)?
+    let all = steps.flat_map(|x| x.new.map(|f| [f]) ?? [])
+    let plain = all.filter(|f| f.mode >> 12 == 8).map(|f| (f.path.slice(0, f.path.last_index_of("/") ?? 0), (f, None))).sort_by(|m| m.0)
+    let none = Sight { folders: map(), items: map() }
+    // small pieces: what one waits for on the disk is time for another
+    let parts = group g {
+        for piece in plain.chunks((plain.len() / 32).max(32)) {
+            g.go(|| {
+                let mut last = ""
+                for (up, (f, _)) in piece {
+                    if up != last { write.make_folders(t.to, f.path)? }
+                    last = up
+                }
+                fill(t, piece, none)
+            })
+        }
+    }
+    let mut puts: List[write.Put] = []
+    for part in parts { puts = puts + part? }
+    let rest = all.filter(|f| f.mode >> 12 != 8)
+    // all folders come before any link, so that nothing is written through one
+    for f in rest {
+        write.make_folders(t.to, if f.mode == write.module_mode() { "{f.path}/x" } else { f.path })?
+    }
+    for f in rest {
+        if f.mode == write.link_mode() {
+            let Some(link) = t.link else { return Err("{f.path} is a symbolic link, which cannot be made here") }
+            link(t.to, f.path, (t.read)([f.id])?[0].to_str())?
+        }
+        puts.push(write.Put { path: f.path, mode: f.mode, id: f.id, seen: write.unseen() })
+    }
+    s.change(puts, [])?
+    let _ = s.tree()?
+    Ok(())
 }
 
 // Those of some files that are not on the disk as the index has them, or are
@@ -286,6 +339,16 @@ struct Sight {
 
 // Whether the folder that a path is in is there, and is none behind a link.
 fn is_real(self: Sight, path: Str) -> Bool { self.folders.contains(path.slice(0, path.last_index_of("/") ?? 0)) }
+
+// Whether the first folder on the way to a path that is not there has nothing
+// in its place.
+fn is_free(self: Sight, path: Str) -> Bool {
+    for (k, _) in write.ends(path) {
+        let up = path.slice(0, k)
+        if !self.folders.contains(up) { return !self.items.contains(up) }
+    }
+    false
+}
 
 // Looks at all of them a folder at a time, which takes a fraction of what
 // asking for each does.
@@ -493,7 +556,7 @@ fn pour(t: Tree, steps: List[Step]) -> Result[List[write.Put], Str] {
         }
         if !make.is_empty() { sight = see(t, make.map(|m| m.0.path)) }
     }
-    let mut folders: Map[Str, Bool] = map()
+    let mut folders = make_folders(t, make.map(|m| m.0.path), sight)
     for (f, _) in make {
         if !sight.is_real(f.path) { make_way(t, f.path, mut folders)? }
         if f.mode >> 12 != 8 && let Some(i) = sight.items.get(f.path) && !(f.mode == write.module_mode() && i.is_dir) { write.wipe(t.to, f.path)? }
@@ -521,6 +584,35 @@ fn take_away(t: Tree, all: List[Str], sight: Sight) -> Result[(), Str] {
         if sight.items.contains(path) { write.told(t.to.remove(path), path)? }
     }
     Ok(())
+}
+
+// Makes the folders that files are to be in, where nothing has their names,
+// and gives those it made. Those next to each other are made at once.
+fn make_folders(t: Tree, paths: List[Str], sight: Sight) -> Map[Str, Bool] {
+    let mut out: Map[Str, Bool] = map()
+    let mut levels: List[List[Str]] = []
+    let mut last = ""
+    for path in paths {
+        let up = path.slice(0, path.last_index_of("/") ?? 0)
+        if up == last { continue }
+        last = up
+        if sight.folders.contains(up) || out.contains(up) || !sight.is_free(path) { continue }
+        for (n, (k, _)) in write.ends(path).with_index() {
+            let at = path.slice(0, k)
+            if sight.folders.contains(at) || out.contains(at) { continue }
+            out[at] = true
+            while levels.len() <= n { levels.push([]) }
+            levels[n].push(at)
+        }
+    }
+    for level in levels {
+        let bad = group g {
+            for piece in level.chunks((level.len() / 16).max(8)) { g.go(|| piece.filter(|p| t.to.make_dir(p).is_err())) }
+        }
+        // for `make_way` to look into
+        for p in bad.flat_map(|b| b) { out.remove(p) }
+    }
+    out
 }
 
 // Makes the folders a file is to be in, in place of what has their names: by

@@ -372,11 +372,15 @@ fn send(d: stage.Desk, mut r: repo.Repo, line: wire.Line, mut far: wire.Far, the
         wire.say(mut q, "{id(m.old)} {id(m.new)} {m.to}{does}")
     }
     wire.flush(mut q)
+    let mut back: Option[Bytes] = None
     if moves.any(|m| !m.new.is_empty()) {
         let all = new_to(d, mut r, moves.filter(|m| !m.new.is_empty()).map(|m| m.new), there.refs.map(|t| t.id))?
-        q.push_all(packs.make(r.store, all)?)
+        // a large one goes while it is made
+        if all.len() >= 3000 && !far.is_web() {
+            back = Some(line.ask_while(far, "receive-pack", |give| if give(q) { packs.make_parts(r.store, all, give) } else { Ok(()) })?)
+        } else { q.push_all(packs.make(r.store, all)?) }
     }
-    let back = line.ask(mut far, "receive-pack", q, false, false)?
+    let back = if let Some(b) = back { b } else { line.ask(mut far, "receive-pack", q, false, false)? }
     let mut l = wire.lines(back)
     if !far.is_web() {
         // what its refs were comes first
@@ -443,6 +447,8 @@ fn new_to(d: stage.Desk, mut r: repo.Repo, tips: List[Bytes], theirs: List[Bytes
             from.push(c)
         }
     }
+    // with nothing of this there, all of it goes
+    if from.is_empty() { r.store.read_ahead() }
     let mut after: List[packs.Going] = []
     for t in tips {
         let mut id = t
@@ -512,20 +518,47 @@ struct Item {
     id: Bytes,
 }
 
-fn items(mut r: repo.Repo, id: Bytes) -> Result[List[Item], Str] {
-    let b = r.store.read_as(id, 2)?
-    let mut out: List[Item] = []
+// Where an entry starts that is not in both of two trees at the same place,
+// and how much is the same at their ends.
+fn apart(a: Bytes, b: Bytes, wide: Int) -> (Int, Int) {
+    let most = a.len().min(b.len())
+    let mut same = 0
+    while same + 8 <= most && a.i64_le(same) == b.i64_le(same) { same = same + 8 }
+    while same < most && a[same] == b[same] { same = same + 1 }
     let mut i = 0
-    while i < b.len() {
+    while i < same {
+        let next = write.zero(a, i) + 1 + wide
+        if next > same { break }
+        i = next
+    }
+    let mut end = 0
+    while end + 8 <= most - same && a.i64_le(a.len() - end - 8) == b.i64_le(b.len() - end - 8) { end = end + 8 }
+    // the rest has to begin with an entry in both
+    if a.len() - rest(a, i, end, wide) != b.len() - rest(b, i, end, wide) { end = 0 }
+    (i, end)
+}
+
+// Where the first entry starts that is in the last `end` bytes.
+fn rest(b: Bytes, from: Int, end: Int, wide: Int) -> Int {
+    let mut i = from
+    while i < b.len() - end { i = write.zero(b, i) + 1 + wide }
+    i
+}
+
+// The entries of a tree from a place on, up to where the rest is `end` long.
+fn items(b: Bytes, id: Bytes, wide: Int, from: Int = 0, end: Int = 0) -> Result[List[Item], Str] {
+    let mut out: List[Item] = []
+    let mut i = from
+    while i < b.len() - end {
         let mut mode = 0
         while i < b.len() && b[i] != 32 {
             mode = mode << 3 | b[i] & 7
             i = i + 1
         }
         let end = write.zero(b, i)
-        if end + 1 + r.wide > b.len() { return Err("the tree {hex.encode(id)} is damaged") }
-        out.push(Item { kind: mode >> 12, name: b.slice(i + 1, end), id: b.slice(end + 1, end + 1 + r.wide) })
-        i = end + 1 + r.wide
+        if end + 1 + wide > b.len() { return Err("the tree {hex.encode(id)} is damaged") }
+        out.push(Item { kind: mode >> 12, name: b.slice(i + 1, end), id: b.slice(end + 1, end + 1 + wide) })
+        i = end + 1 + wide
     }
     Ok(out)
 }
@@ -539,8 +572,20 @@ fn tree(mut r: repo.Repo, mut p: Pick, id: Bytes, before: List[Bytes]) -> Result
     if !like.is_empty() && !p.goes.contains(like) { p.had[like] = true }
     p.out.push(packs.Going { id: id, like: like })
     let mut olds: List[Map[Bytes, Item]] = []
-    for t in before.distinct() { olds.push(map((items(mut r, t)?).map(|x| (x.name, x)))) }
-    for x in items(mut r, id)? {
+    let b = r.store.read_as(id, 2)?
+    let mut from = 0
+    let mut end = 0
+    for (k, t) in before.distinct().with_index() {
+        let o = r.store.read_as(t, 2)?
+        // what the first one has as well does not go
+        if k == 0 {
+            let same = apart(b, o, r.wide)
+            from = same.0
+            end = same.1
+        }
+        olds.push(map((items(o, t, r.wide, if k == 0 { from } else { 0 }, if k == 0 { end } else { 0 })?).map(|x| (x.name, x))))
+    }
+    for x in items(b, id, r.wide, from, end)? {
         // a submodule is somewhere else
         if x.kind == 14 { continue }
         let mut was: List[Bytes] = []

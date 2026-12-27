@@ -275,7 +275,7 @@ fn files(reach: places.Reach, exec: Exec, env: Env, clock: Clock, after: After) 
     let steps = turn.steps(d.w, bytes([]), tree, d.reader())?
     let line = remotes.line_to(d, exec)
     hooks.large(d, line, after.remote, after.commit, tree, steps, true)?
-    turn.turn(d.w, branches.tree_of(d, reach.folder(at.root), branches.rules_after(d, steps)?), steps)?
+    turn.first(d.w, branches.tree_of(d, reach.folder(at.root), branches.rules_after(d, steps)?), steps)?
     let zero = (0..<r.wide * 2).map(|_| "0").join("")
     let done = hooks.run(d, line, "post-checkout", [zero, hex.encode(after.commit), "1"])?
     if done.code == 0 { Ok(()) } else { Err("the hook post-checkout says no{if done.stdout.trim() == "" { "" } else { ":\n{done.stdout.trim()}" }}") }
