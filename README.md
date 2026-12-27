@@ -63,15 +63,15 @@ Writing, in the same two repositories:
 | | limen-git | git | limen-git | git |
 |---|---|---|---|---|
 | | 9,447 files | | 50,000 files | |
-| `add` one file | 9 | 9 | 28 | 27 |
+| `add` one file | 8 | 10 | 23 | 28 |
 | `add -A`, 1,000 files changed | 106 | 114 | 128 | 153 |
 | `commit`, 1,000 files staged | 46 | 79 | 93 | 159 |
-| `restore` one file | 9 | 9 | 30 | 25 |
+| `restore` one file | 9 | 9 | 25 | 26 |
 | `restore .`, 1,000 files changed | 41 | 49 | 75 | 108 |
 | `restore --staged .`, 1,000 files | 20 | 19 | 57 | 61 |
-| `reset --soft HEAD~1` | 6 | 4 | 11 | 7 |
-| `reset HEAD~50` | 31 | 134 | 69 | 53 |
-| `reset --hard HEAD~50` | 56 | 71 | 78 | 95 |
+| `reset --soft HEAD~1` | 4 | 5 | 7 | 8 |
+| `reset HEAD~50` | 33 | 138 | 57 | 52 |
+| `reset --hard HEAD~50` | 62 | 77 | 72 | 94 |
 | `stash`, 1 file changed | 33 | 62 | 183 | 214 |
 | `stash`, 1,000 files changed | 176 | 241 | 361 | 453 |
 | `stash pop`, 1 file | 16 | 47 | 51 | 128 |
@@ -82,24 +82,22 @@ Writing, in the same two repositories:
 | `cherry-pick` of 20 | 83 | 233 | 128 | 573 |
 | `revert` of one commit | 19 | 19 | 47 | 57 |
 | `rebase` of 20 commits over 50 | 133 | 408 | 191 | 774 |
-| `rm` of one file | 9 | 8 | 29 | 26 |
+| `rm` of one file | 9 | 9 | 24 | 26 |
 | `rm -r` of a big folder | 222 | 561 | 52 | 133 |
-| `mv` of one file | 8 | 7 | 30 | 24 |
+| `mv` of one file | 8 | 8 | 25 | 25 |
 | `mv` of a big folder | 31 | 91 | 35 | 55 |
 | `clean`, 1,000 files | 24 | 27 | 42 | 44 |
 | `tag` | 3 | 2 | 2 | 2 |
 | `tag -m` | 3 | 2 | 2 | 2 |
-| `show` | 4 | 2 | 5 | 2 |
+| `show` | 4 | 2 | 4 | 2 |
 | `remote -v` | 3 | 2 | 2 | 1 |
 | `remote rename` | 3 | 2 | 2 | 2 |
 | `init` | 2 | 2 | 2 | 3 |
 | `worktree add` | 192 | 222 | 853 | 1,139 |
 | `worktree remove` | 235 | 346 | 448 | 662 |
 
-The big folder has 7,586 files in the first and 2,000 in the second. What is
-still slower than git, or no faster, is what touches a few files or none: there most of
-the time goes into reading the whole index and writing it again, or, where it is two or
-three milliseconds, into starting.
+The big folder has 7,586 files in the first and 2,000 in the second. What takes
+two or three milliseconds is mostly starting, where git is a little faster.
 
 Cloning, fetching and pushing limen-lang (26,500 objects), in milliseconds, with git at
 the other end in a folder of the same machine, unless it says GitHub:
