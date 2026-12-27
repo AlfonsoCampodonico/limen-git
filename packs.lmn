@@ -618,7 +618,7 @@ test "a change that makes one of the other" {
 
 test "a pack made and taken" (fs: virtual Fs) {
     let _ = fs.make_dir("objects")
-    let w = write.Where { git: fs, shared: fs, wide: 20, has: |_| false, tag: "t", log: false, now: 0, last: write.nothing(), sparse: None }
+    let w = write.Where { git: fs, shared: fs, wide: 20, has: |_| false, tag: "t", log: false, now: 0, last: write.nothing(), sparse: None, refs: None }
     let text = (0..<500).map(|i| "line {i}\n").join("")
     let one = write.object(w, "blob", text.to_bytes()) ?? panic("one")
     let two = write.object(w, "blob", "{text}more\n".to_bytes()) ?? panic("two")

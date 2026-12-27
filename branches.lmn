@@ -31,8 +31,7 @@ pub fn short(full: Str) -> Str {
 
 // Where HEAD was before the last switch, for `-`.
 fn before(d: stage.Desk) -> Result[Str, Str] {
-    let lines = (d.w.git.read("logs/HEAD") ?? "").lines()
-    for l in lines.reverse() {
+    for l in write.past(d.w, "HEAD").lines().reverse() {
         let Some(at) = l.index_of("\tcheckout: moving from ") else { continue }
         let rest = l.slice(at + 23, l.len())
         let Some(end) = rest.index_of(" to ") else { continue }
@@ -259,7 +258,7 @@ pub fn drop(d: stage.Desk, name: Str, force: Bool) -> Result[Str, Str] {
 // What git says of a HEAD that is on no branch: where it was last sent, and
 // whether it is still there.
 fn detached(mut r: repo.Repo, id: Bytes) -> Str {
-    for l in (r.git.read("logs/HEAD") ?? "").lines().reverse() {
+    for l in r.past("HEAD").reverse() {
         let Some(at) = l.index_of("\tcheckout: moving from ") else { continue }
         let rest = l.slice(at + 23, l.len())
         let Some(end) = rest.index_of(" to ") else { continue }

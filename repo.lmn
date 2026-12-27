@@ -3,7 +3,9 @@
 use config
 use hex
 use places
+use reftable
 use store
+use write
 
 pub struct Repo {
     // the folder of the files, and where the git data is
@@ -25,6 +27,8 @@ pub struct Repo {
     pub shows: fn(Str) -> Int,
     // has another repository know what this one was told from outside
     pub dress: fn(Repo) -> Repo,
+    // refs that are not in files, as the worktree sees them
+    pub table: Option[write.Refs],
     ahead: Ahead,
 }
 
@@ -46,10 +50,41 @@ struct Ahead {
 }
 
 pub fn open(reach: places.Reach, at: places.Places) -> Result[Repo, Str] {
-    if config.get(at.config, "extensions", "", "refstorage").to_lower() == "reftable" { return Err("this repository keeps its branches in a reftable, which is not read yet") }
     if at.shared.exists("objects/info/alternates") { return Err("this repository borrows objects from another one, which is not read yet") }
     let wide = if config.get(at.config, "extensions", "", "objectformat").to_lower() == "sha256" { 32 } else { 20 }
-    Ok(Repo { work: at.work, git: at.git, at: at, reach: reach, store: { store.open(at.shared, wide) with less: at.config.any(|e| e.section == "extensions" && e.key == "partialclone" || e.section == "remote" && e.key == "promisor" && config.yes(e.value)) }, wide: wide, modes: config.get(at.config, "core", "", "filemode").to_lower() != "false", sparse: config.yes(config.get(at.config, "core", "", "sparsecheckout")), keeps: |_, b, _| b, shows: |_| 2, dress: |r| r, ahead: Ahead { asked: 0, hits: 0, pack: -1, starts: bytes([]), got: map(), size: 256, wait: 40 } })
+    let all = { store.open(at.shared, wide) with less: at.config.any(|e| e.section == "extensions" && e.key == "partialclone" || e.section == "remote" && e.key == "promisor" && config.yes(e.value)) }
+    Ok(Repo { work: at.work, git: at.git, at: at, reach: reach, store: all, wide: wide, modes: config.get(at.config, "core", "", "filemode").to_lower() != "false", sparse: config.yes(config.get(at.config, "core", "", "sparsecheckout")), keeps: |_, b, _| b, shows: |_| 2, dress: |r| r, table: table_of(at.config, at.git, at.shared, all, wide)?, ahead: Ahead { asked: 0, hits: 0, pack: -1, starts: bytes([]), got: map(), size: 256, wait: 40 } })
+}
+
+// The refs of a repository that does not keep them in files, `None` for one that
+// does. The folders may be ones that can be written.
+pub fn table_of(all: List[config.Entry], git: Fs, shared: Fs, from: store.Store, wide: Int) -> Result[Option[write.Refs], Str] {
+    let how = config.get(all, "extensions", "", "refstorage").to_lower()
+    if how == "" || how == "files" { return Ok(None) }
+    if how != "reftable" { return Err("this repository keeps its branches as {how}, which is not known here") }
+    let peel = |id: Bytes| {
+        let mut s = from.again()
+        let mut at = id
+        for _ in 0..<20 {
+            let Ok(o) = s.read(at) else { return bytes([]) }
+            if o.kind != 4 { break }
+            at = store.unhex(o.data, 7, wide)
+        }
+        if at == id { bytes([]) } else { at }
+    }
+    reftable.open(git, shared, wide, peel).map(|t| Some(t))
+}
+
+// What the file of a ref has in it, or would have.
+pub fn text_of(self: Repo, name: Str) -> Str {
+    if let Some(t) = self.table { return (t.get)(name) ?? "" }
+    if is_own(name) { self.git } else { self.at.shared }.read(name) ?? ""
+}
+
+// The history of a ref, a line for each move.
+pub fn past(self: Repo, name: Str) -> List[Str] {
+    if let Some(t) = self.table { return (t.log)(name).lines() }
+    (if name == "HEAD" { self.git } else { self.at.shared }.read("logs/{name}") ?? "").lines()
 }
 
 // The same repository for another task.
@@ -65,18 +100,39 @@ fn is_own(name: Str) -> Bool {
 }
 
 // What a ref names, `None` when there is no such ref.
-pub fn ref(self: Repo, name: Str) -> Option[Bytes] { self.ref_in(self.git, name) }
+pub fn ref(self: Repo, name: Str) -> Option[Bytes] { self.ref_in(self.git, name, true) }
 
-// The same as the worktree with this folder of git data sees it.
-fn ref_in(self: Repo, git: Fs, name: Str) -> Option[Bytes] {
+// The same as the worktree with this folder of git data sees it, which with
+// `same` is this one.
+fn ref_in(self: Repo, git: Fs, name: Str, same: Bool) -> Option[Bytes] {
     let mut git = git
+    let same = same && !name.starts_with("main-worktree/") && !name.starts_with("worktrees/")
     let mut name = name
     if name.starts_with("main-worktree/") {
         git = self.at.shared
         name = name.slice(14, name.len())
     }
+    let mut table = self.table
+    if let Some(t) = self.table {
+        if name.starts_with("worktrees/") {
+            let parts = name.split("/")
+            if parts.len() < 3 || !self.at.shared.is_dir("worktrees/{parts[1]}") { return None }
+            git = self.at.shared.under("worktrees/{parts[1]}")
+            name = parts.skip(2).join("/")
+        }
+        if is_own(name) && !same {
+            let Ok(there) = (t.of)(git) else { return None }
+            table = Some(there)
+        }
+    }
     for _ in 0..<6 {
-        let Ok(text) = if is_own(name) { git } else { self.at.shared }.read(name) else { return self.packed(name) }
+        let text = if let Some(t) = table && !["MERGE_HEAD", "FETCH_HEAD"].contains(name) {
+            let Some(text) = (t.get)(name) else { return None }
+            text
+        } else {
+            let Ok(text) = if is_own(name) { git } else { self.at.shared }.read(name) else { return self.packed(name) }
+            text
+        }
         if !text.starts_with("ref: ") {
             let id = store.unhex(text.to_bytes(), 0, self.wide)
             return if id.is_empty() { None } else { Some(id) }
@@ -96,6 +152,12 @@ fn packed(self: Repo, name: Str) -> Option[Bytes] {
 // All refs that a repository's worktrees share, and what they are at.
 pub fn refs(self: Repo) -> Map[Str, Bytes] {
     let mut out: Map[Str, Bytes] = map()
+    if let Some(t) = self.table {
+        for name in (t.names)() {
+            if name.starts_with("refs/") && let Some(id) = self.ref(name) { out[name] = id }
+        }
+        return out
+    }
     for l in (self.at.shared.read("packed-refs") ?? "").lines() {
         let id = store.unhex(l.to_bytes(), 0, self.wide)
         if !id.is_empty() && l.len() > self.wide * 2 + 1 { out[l.slice(self.wide * 2 + 1, l.len())] = id }
@@ -110,6 +172,7 @@ pub fn refs(self: Repo) -> Map[Str, Bytes] {
 
 // The names of the branches, in order.
 pub fn branches(self: Repo) -> List[Str] {
+    if let Some(t) = self.table { return (t.names)().filter(|n| n.starts_with("refs/heads/")).map(|n| n.slice(11, n.len())) }
     let mut all: Map[Str, Bool] = map()
     for l in (self.at.shared.read("packed-refs") ?? "").lines() {
         if let Some(k) = l.index_of(" refs/heads/") { all[l.slice(k + 12, l.len())] = true }
@@ -140,8 +203,8 @@ pub fn head(self: Repo) -> Option[Bytes] { self.ref("HEAD") }
 
 // The branch that a worktree is on, "" when it is on none, and its commit.
 pub fn head_of(self: Repo, git: Fs) -> (Str, Option[Bytes]) {
-    let text = git.read("HEAD") ?? ""
-    (if text.starts_with("ref: ") { text.slice(5, text.len()).trim() } else { "" }, self.ref_in(git, "HEAD"))
+    let text = if let Some(t) = self.table { (t.of)(git).map(|x| (x.get)("HEAD") ?? "") ?? "" } else { git.read("HEAD") ?? "" }
+    (if text.starts_with("ref: ") { text.slice(5, text.len()).trim() } else { "" }, self.ref_in(git, "HEAD", false))
 }
 
 // The object that `HEAD~2`, a branch, a tag or a shortened name says.
@@ -214,7 +277,7 @@ fn before(self: Repo, name: Str, how: Str) -> Result[Bytes, Str] {
         return Ok(id)
     }
     let Some(n) = how.parse_int() else { return Err("`@\{{how}}` is not known here: it takes a number, or u") }
-    let all = (if full == "HEAD" { self.git } else { self.at.shared }.read("logs/{full}") ?? "").lines()
+    let all = self.past(full)
     if n == 0 && let Some(id) = self.ref(full) { return Ok(id) }
     if n < 0 || n > all.len() || all.is_empty() { return Err("{full} was moved only {all.len()} times that are known of") }
     // where it was before the first of them too

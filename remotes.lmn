@@ -214,8 +214,8 @@ pub fn fetch(d: stage.Desk, exec: Exec, wish: Fetch) -> Result[(Str, Bool), Str]
     }
     moves = kept
     for t in r.at.trees(r.reach) {
-        let on = (t.git.read("HEAD") ?? "").trim()
-        if !t.bare && let Some(m) = moves.find(|m| on == "ref: {m.to}") { return Err("{short(m.to)} is what the worktree in {t.path} is on, so nothing can be fetched into it") }
+        let (on, _) = r.head_of(t.git)
+        if !t.bare && on != "" && let Some(m) = moves.find(|m| on == m.to) { return Err("{short(m.to)} is what the worktree in {t.path} is on, so nothing can be fetched into it") }
     }
 
     // tags of commits that are here come too
@@ -255,7 +255,7 @@ pub fn fetch(d: stage.Desk, exec: Exec, wish: Fetch) -> Result[(Str, Bool), Str]
             for s in specs {
                 let Some(part) = refspecs.star(s.to, ref) else { continue }
                 if there.refs.any(|t| t.name == s.from.replace("*", part)) || moves.any(|m| m.to == ref) { continue }
-                if r.at.shared.read(ref).map(|t| t.starts_with("ref: ")) ?? false { continue }
+                if r.text_of(ref).starts_with("ref: ") { continue }
                 write.unset_ref(d.w, ref, mine.get(ref) ?? bytes([]))?
                 told.push(Told { sign: "-", what: "[deleted]", from: "(none)", to: ref, why: "", late: false })
                 break
@@ -283,7 +283,7 @@ fn follow_head(d: stage.Desk, r: repo.Repo, name: Str, theirs: List[Theirs]) -> 
     let to = "refs/remotes/{name}/{short(some[0].name)}"
     let full = "refs/remotes/{name}/HEAD"
     let Some(id) = r.ref(to) else { return Ok(()) }
-    let was = r.at.shared.read(full) ?? ""
+    let was = r.text_of(full)
     if was.trim() == "ref: {to}" || was != "" && how != "always" { return Ok(()) }
     write.point_ref(d.w, full, to, r.ref(full), id, who(d), "fetch")
 }

@@ -1,0 +1,575 @@
+// Branches, tags and their history in a reftable, `extensions.refStorage`: a
+// few files with the changes one after another, each with its names in order.
+// See git's Documentation/technical/reftable.
+//
+// To the rest it gives a ref and a history as the files of the older way would
+// have them.
+use compress
+use hex
+use inflate
+use write
+
+// A ref: what its file would have in it, "" for gone.
+struct Ref {
+    text: Str,
+    // when it was written
+    at: Int,
+    // of a tag, what it leads to
+    peeled: Bytes,
+}
+
+// A move in a history as a line of its file, "" for gone.
+struct Move {
+    name: Str,
+    at: Int,
+    line: Str,
+}
+
+struct Table {
+    refs: List[(Str, Ref)],
+    moves: List[Move],
+    size: Int,
+    last: Int,
+}
+
+// What was read of a folder of them.
+struct Seen {
+    list: Str,
+    tables: Map[Str, Table],
+    // all of them as one
+    refs: Map[Str, Ref],
+}
+
+// The refs of a worktree: those that it has for itself, and the shared ones.
+// `peel` gives what a tag leads to in the end, or nothing for what is none.
+pub fn open(git: Fs, shared: Fs, wide: Int, peel: fn(Bytes) -> Bytes) -> Result[write.Refs, Str] { joined(stack(shared.under("reftable"), wide, peel)?, git, wide, peel) }
+
+fn joined(common: Stack, git: Fs, wide: Int, peel: fn(Bytes) -> Bytes) -> Result[write.Refs, Str] {
+    let own = if git.exists("commondir") { stack(git.under("reftable"), wide, peel)? } else { common }
+    let of = |name: Str| if is_own(name) { own } else { common }
+    Ok(write.Refs {
+        get: |name| (of(name).get)(name),
+        names: || (common.names)(),
+        log: |name| (of(name).log)(name),
+        put: |some| {
+            let mine = some.filter(|e| is_own(e.name))
+            let theirs = some.filter(|e| !is_own(e.name))
+            if !theirs.is_empty() { (common.put)(theirs)? }
+            if mine.is_empty() { Ok(()) } else { (own.put)(mine) }
+        },
+        of: |there| joined(common, there, wide, peel),
+        begin: |there| {
+            // the files are there for what does not know of these
+            write.make_folders(there, "reftable/x")?
+            write.make_folders(there, "refs/x")?
+            write.told(there.write("reftable/tables.list", ""), "tables.list")?
+            write.told(there.write("refs/heads", "this repository uses the reftable format\n"), "refs/heads")?
+            write.told(there.write("HEAD", "ref: refs/heads/.invalid\n"), "HEAD")?
+            joined(common, there, wide, peel)
+        },
+    })
+}
+
+fn is_own(name: Str) -> Bool { !name.starts_with("refs/") || name.starts_with("refs/bisect/") || name.starts_with("refs/worktree/") || name.starts_with("refs/rewritten/") }
+
+struct Stack {
+    get: fn(Str) -> Option[Str],
+    names: fn() -> List[Str],
+    log: fn(Str) -> Str,
+    put: fn(List[write.Edit]) -> Result[(), Str],
+}
+
+fn stack(fs: Fs, wide: Int, peel: fn(Bytes) -> Bytes) -> Result[Stack, Str] {
+    let kept = shared(load(fs, wide, Seen { list: "\n", tables: map(), refs: map() })?)
+    let fresh = || {
+        let now = kept.get()
+        if (fs.read("tables.list") ?? "") != now.list && let Ok(next) = load(fs, wide, now) { kept.set(next) }
+        kept.get()
+    }
+    Ok(Stack {
+        get: |name| fresh().refs.get(name).map(|r| r.text),
+        names: || fresh().refs.keys().sort(),
+        log: |name| {
+            let seen = fresh()
+            let mut all: Map[Int, Str] = map()
+            for file in files(seen.list) {
+                for m in seen.tables[file].moves {
+                    if m.name == name { all[m.at] = m.line }
+                }
+            }
+            all.keys().sort().map(|k| all[k]).filter(|l| l != "" && !is_mark(l, wide)).map(|l| "{l}\n").join("")
+        },
+        put: |some| {
+            if let Err(e) = fs.make_dir("tables.list.lock") {
+                return Err(if fs.exists("tables.list.lock") { "reftable/tables.list.lock is there: another git is at work in this repository, or was stopped in the middle; if none is, remove it" } else { "reftable/tables.list.lock: {e.message()}" })
+            }
+            let done = put_locked(fs, wide, peel, fresh(), some)
+            if fs.exists("tables.list.lock/new") {
+                let _ = fs.remove("tables.list.lock/new")
+            }
+            let _ = fs.remove("tables.list.lock")
+            done
+        },
+    })
+}
+
+// A line that only says that there is a history.
+fn is_mark(line: Str, wide: Int) -> Bool { line.starts_with((0..<wide * 2).map(|_| "0").join("") + " " + (0..<wide * 2).map(|_| "0").join("")) }
+
+fn files(list: Str) -> List[Str] { list.lines().filter(|l| l != "") }
+
+fn load(fs: Fs, wide: Int, was: Seen) -> Result[Seen, Str] {
+    let mut why = ""
+    for _ in 0..<8 {
+        let list = fs.read("tables.list").map_error(|e| "reftable/tables.list: {e.message()}")?
+        let mut tables: Map[Str, Table] = map()
+        why = ""
+        for name in files(list) {
+            if let Some(t) = was.tables.get(name) {
+                tables[name] = t
+                continue
+            }
+            if name.contains("/") { return Err("reftable/tables.list is damaged") }
+            // one may go meanwhile, when several are made one
+            match fs.read(name) {
+                Ok(text) => { tables[name] = parse(text.to_bytes(), wide).map_error(|e| "reftable/{name}: {e}")? },
+                Err(e) => { why = "reftable/{name}: {e.message()}" },
+            }
+        }
+        if why != "" { continue }
+        let mut refs: Map[Str, Ref] = map()
+        for name in files(list) {
+            for (ref, r) in tables[name].refs {
+                if r.text == "" { refs.remove(ref) } else { refs[ref] = r }
+            }
+        }
+        return Ok(Seen { list: list, tables: tables, refs: refs })
+    }
+    Err(why)
+}
+
+// ---------- reading ----------
+
+struct Cursor {
+    b: Bytes,
+    at: Int,
+}
+
+fn varint(mut self: Cursor) -> Result[Int, Str] {
+    let mut n = -1
+    while true {
+        if self.at >= self.b.len() { return Err("it is cut short") }
+        let c = self.b[self.at]
+        self.at = self.at + 1
+        n = (n + 1) << 7 | (c & 127)
+        if c & 128 == 0 { return Ok(n) }
+    }
+    Ok(n)
+}
+
+fn take(mut self: Cursor, n: Int) -> Result[Bytes, Str] {
+    if n < 0 || self.at + n > self.b.len() { return Err("it is cut short") }
+    self.at = self.at + n
+    Ok(self.b.slice(self.at - n, self.at))
+}
+
+fn words(mut self: Cursor) -> Result[Str, Str] {
+    let n = self.varint()?
+    Ok((self.take(n)?).to_str())
+}
+
+fn whole_number(b: Bytes, at: Int) -> Int { (0..<8).fold(0, |n, k| n << 8 | b[at + k]) }
+
+fn put_number(mut out: Bytes, n: Int) {
+    for k in 0..<8 { out.push(n >> (56 - k * 8) & 255) }
+}
+
+fn u24(b: Bytes, at: Int) -> Int { b[at] << 16 | b[at + 1] << 8 | b[at + 2] }
+
+fn parse(b: Bytes, wide: Int) -> Result[Table, Str] {
+    if b.len() < 92 || b.slice(0, 4).to_str() != "REFT" { return Err("it is no reftable") }
+    let version = b[4]
+    if version != 1 && version != 2 { return Err("version {version} of it is not known here") }
+    let start = if version == 1 { 24 } else { 28 }
+    let end = b.len() - start - 44
+    if end < start || b.slice(end, end + 5) != b.slice(0, 5) { return Err("its end is damaged") }
+    if compress.crc32(b.slice(end, b.len() - 4)) != b.u32_be(b.len() - 4).to_int() { return Err("its end is damaged") }
+    if (if version == 2 && b.slice(24, 28).to_str() == "s256" { 32 } else { 20 }) != wide { return Err("it names objects another way than the repository") }
+    let first = whole_number(b, 8)
+    let mut out = Table { refs: [], moves: [], size: b.len(), last: whole_number(b, 16) }
+    let mut undo = inflate.new()
+    let mut at = 0
+    while at < end {
+        let skip = if at == 0 { start } else { 0 }
+        if at + skip >= end { break }
+        let kind = b[at + skip]
+        if kind == 0 {
+            // room up to the next block
+            at = at + 1
+            continue
+        }
+        if at + skip + 4 > end { return Err("it is cut short") }
+        let size = u24(b, at + skip + 1)
+        if size < skip + 6 { return Err("a part of it is damaged") }
+        if kind == 103 {
+            let text = undo.inflate(b, at + skip + 4, size - skip - 4)?
+            moves(text, wide, mut out)?
+            at = undo.end
+            continue
+        }
+        if at + size > end { return Err("it is cut short") }
+        if kind == 114 { refs(b.slice(at + skip + 4, at + size), first, wide, mut out)? } else if kind != 105 && kind != 111 { return Err("a part of it is of a kind that is not known here") }
+        at = at + size
+    }
+    Ok(out)
+}
+
+// The records of a block end where the list of places in it begins.
+fn records(b: Bytes) -> Result[Cursor, Str] {
+    let n = b.len() - 2 - b.u16_be(b.len() - 2).to_int() * 3
+    if n < 0 { Err("a part of it is damaged") } else { Ok(Cursor { b: b.slice(0, n), at: 0 }) }
+}
+
+// The next name, which begins as the one before, and three bits about it.
+fn key(mut self: Cursor, last: Bytes) -> Result[(Bytes, Int), Str] {
+    let same = self.varint()?
+    let n = self.varint()?
+    if same > last.len() { return Err("a part of it is damaged") }
+    Ok((last.slice(0, same) + self.take(n >> 3)?, n & 7))
+}
+
+fn refs(b: Bytes, first: Int, wide: Int, mut out: Table) -> Result[(), Str] {
+    let mut c = records(b)?
+    let mut last = bytes([])
+    while c.at < c.b.len() {
+        let (name, kind) = c.key(last)?
+        last = name
+        let at = first + c.varint()?
+        let mut r = Ref { text: "", at: at, peeled: bytes([]) }
+        match kind {
+            0 => {},
+            1 => { r.text = hex.encode(c.take(wide)?) + "\n" },
+            2 => {
+                r.text = hex.encode(c.take(wide)?) + "\n"
+                r.peeled = c.take(wide)?
+            },
+            3 => { r.text = "ref: {c.words()?}\n" },
+            _ => { return Err("a ref in it is of a kind that is not known here") },
+        }
+        out.refs.push((name.to_str(), r))
+    }
+    Ok(())
+}
+
+fn moves(b: Bytes, wide: Int, mut out: Table) -> Result[(), Str] {
+    let mut c = records(b)?
+    let mut last = bytes([])
+    while c.at < c.b.len() {
+        let (name, kind) = c.key(last)?
+        last = name
+        let n = name.len() - 9
+        if n < 0 { return Err("a part of it is damaged") }
+        let mut m = Move { name: name.slice(0, n).to_str(), at: -1 - whole_number(name, n + 1), line: "" }
+        if kind == 1 {
+            let old = hex.encode(c.take(wide)?)
+            let new = hex.encode(c.take(wide)?)
+            let who = c.words()?
+            let mail = c.words()?
+            let time = c.varint()?
+            let zone = c.take(2)?
+            let ahead = (zone[0] << 8 | zone[1]) - if zone[0] > 127 { 65536 } else { 0 }
+            let says = (c.words()?).split("\n")[0]
+            m.line = "{old} {new} {who} <{mail}> {time} {if ahead < 0 { "-" } else { "+" }}{padded(ahead.abs(), 4)}\t{says}"
+        } else if kind != 0 { return Err("a history in it is of a kind that is not known here") }
+        out.moves.push(m)
+    }
+    Ok(())
+}
+
+fn padded(n: Int, wide: Int) -> Str {
+    let text = "{n}"
+    (0..<(wide - text.len()).max(0)).map(|_| "0").join("") + text
+}
+
+// ---------- writing ----------
+
+fn put_locked(fs: Fs, wide: Int, peel: fn(Bytes) -> Bytes, seen: Seen, some: List[write.Edit]) -> Result[(), Str] {
+    let all = files(seen.list)
+    let first = all.fold(0, |n, f| n.max(seen.tables[f].last)) + 1
+    let mut at = first
+    let mut new = Table { refs: [], moves: [], size: 0, last: 0 }
+    // names that are folders of others, looked for once
+    let mut folders: Map[Str, Str] = map()
+    if some.any(|e| (e.text ?? "") != "" && seen.refs.get(e.name).is_none()) {
+        for n in seen.refs.keys() + some.filter(|e| (e.text ?? "") != "").map(|e| e.name) {
+            if some.any(|x| x.name == n && x.text == Some("")) { continue }
+            for (k, _) in write.ends(n) { folders[n.slice(0, k)] = n }
+        }
+    }
+    for e in some {
+        let now = seen.refs.get(e.name).map(|r| r.text.trim()) ?? ""
+        if let Some(was) = e.was && was != now {
+            return Err(if was == "" { "{e.name} is there already" } else { "{e.name} was moved by someone else meanwhile, and is left as it is" })
+        }
+        if let Some(text) = e.text {
+            // none can be a folder of others
+            if text != "" && now == "" {
+                if let Some(other) = folders.get(e.name) { return Err("there is a {other}, so there cannot be a {e.name}") }
+                for (k, _) in write.ends(e.name) {
+                    let other = e.name.slice(0, k)
+                    if seen.refs.contains(other) && !some.any(|x| x.name == other && x.text == Some("")) { return Err("there is a {other}, so there cannot be a {e.name}") }
+                }
+            }
+            if text != "" || now != "" {
+                let id = if text.starts_with("ref: ") || text == "" || !e.name.starts_with("refs/tags/") { bytes([]) } else { peel(hex.decode(text.trim()) ?? bytes([])) }
+                new.refs.push((e.name, Ref { text: if text == "" { "" } else { "{text.trim()}\n" }, at: at, peeled: id }))
+            }
+        }
+        if e.forget {
+            let mut old: Map[Int, Bool] = map()
+            for f in all {
+                for m in seen.tables[f].moves {
+                    if m.name == e.name { old[m.at] = m.line != "" }
+                }
+            }
+            for k in old.keys() {
+                if old[k] { new.moves.push(Move { name: e.name, at: k, line: "" }) }
+            }
+        }
+        for line in e.log {
+            new.moves.push(Move { name: e.name, at: at, line: line })
+            at = at + 1
+        }
+        if e.log.is_empty() { at = at + 1 }
+    }
+    if new.refs.is_empty() && new.moves.is_empty() { return Ok(()) }
+    // small ones at the end are made one with it, so they never are many
+    let mut keep = all.len()
+    let mut size = 120 + new.refs.len() * 60 + new.moves.len() * 120
+    while keep > 0 && seen.tables[all[keep - 1]].size < size * 2 && !fs.exists("{all[keep - 1]}.lock") {
+        keep = keep - 1
+        size = size + seen.tables[all[keep]].size
+    }
+    let mut refs: Map[Str, Ref] = map()
+    let mut log: Map[(Str, Int), Str] = map()
+    for t in all.skip(keep).map(|f| seen.tables[f]) + [new] {
+        for (name, r) in t.refs { refs[name] = r }
+        for m in t.moves { log[(m.name, m.at)] = m.line }
+    }
+    let whole = Table {
+        refs: refs.keys().sort().filter(|n| keep > 0 || refs[n].text != "").map(|n| (n, refs[n])),
+        moves: log.keys().sort_by(|k| (k.0, -k.1)).filter(|k| keep > 0 || log[k] != "").map(|k| Move { name: k.0, at: k.1, line: log[k] }),
+        size: 0,
+        last: at - 1,
+    }
+    // the first number any of them has
+    let low = all.skip(keep).map(|f| low_of(f)).fold(first, |a, b| a.min(b))
+    let made = build(whole, low, wide)?
+    let name = "0x{number(low)}-0x{number(at - 1)}-{hex.encode(crc(made))}.ref"
+    write.told(fs.write("{name}.new", made.to_str()), name)?
+    write.told(fs.rename("{name}.new", name), name)?
+    let list = (all.take(keep) + [name]).map(|f| "{f}\n").join("")
+    write.told(fs.write("tables.list.lock/new", list), "tables.list")?
+    if let Err(e) = fs.rename("tables.list.lock/new", "tables.list") {
+        let _ = fs.remove(name)
+        return Err("reftable/tables.list: {e.message()}")
+    }
+    for f in all.skip(keep) {
+        let _ = fs.remove(f)
+    }
+    Ok(())
+}
+
+fn low_of(name: Str) -> Int {
+    let digits = name.slice(2, name.index_of("-") ?? 2)
+    digits.to_lower().to_bytes().to_list().fold(0, |n, c| n << 4 | (if c > 57 { c - 87 } else { c - 48 }))
+}
+
+fn crc(b: Bytes) -> Bytes {
+    let n = compress.crc32(b)
+    bytes([n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255])
+}
+
+fn number(n: Int) -> Str {
+    let mut b = bytes([])
+    put_number(mut b, n)
+    hex.encode(b.slice(2, 8))
+}
+
+fn put_varint(mut out: Bytes, n: Int) {
+    let mut parts = [n & 127]
+    let mut left = n >> 7
+    while left > 0 {
+        left = left - 1
+        parts.push(128 | (left & 127))
+        left = left >> 7
+    }
+    for p in parts.reverse() { out.push(p) }
+}
+
+fn put_words(mut out: Bytes, text: Str) {
+    put_varint(mut out, text.len())
+    out.push_all(text.to_bytes())
+}
+
+fn put_u24(mut out: Bytes, n: Int) {
+    out.push(n >> 16 & 255)
+    out.push(n >> 8 & 255)
+    out.push(n & 255)
+}
+
+// A block while it is made: its records, and where some of them begin.
+struct Block {
+    b: Bytes,
+    // where its records begin in it
+    from: Int,
+    last: Bytes,
+    count: Int,
+    places: List[Int],
+}
+
+fn block(from: Int) -> Block { Block { b: bytes([]), from: from, last: bytes([]), count: 0, places: [] } }
+
+fn add(mut self: Block, name: Bytes, kind: Int, value: Bytes) {
+    let mut same = 0
+    if self.count % 16 == 0 { self.places.push(self.from + self.b.len()) } else {
+        while same < name.len() && same < self.last.len() && name[same] == self.last[same] { same = same + 1 }
+    }
+    put_varint(mut self.b, same)
+    put_varint(mut self.b, (name.len() - same) << 3 | kind)
+    self.b.push_all(name.slice(same, name.len()))
+    self.b.push_all(value)
+    self.last = name
+    self.count = self.count + 1
+}
+
+fn size(self: Block) -> Int { self.from + self.b.len() + self.places.len() * 3 + 2 }
+
+// Its records with the places after them.
+fn whole(self: Block) -> Bytes {
+    let mut out = self.b
+    for p in self.places { put_u24(mut out, p) }
+    out.push(self.places.len() >> 8 & 255)
+    out.push(self.places.len() & 255)
+    out
+}
+
+fn build(t: Table, first: Int, wide: Int) -> Result[Bytes, Str] {
+    let full = 4096
+    let mut head = "REFT".to_bytes()
+    head.push(if wide == 32 { 2 } else { 1 })
+    put_u24(mut head, full)
+    put_number(mut head, first)
+    put_number(mut head, t.last)
+    if wide == 32 { head.push_all("s256".to_bytes()) }
+    let mut out = head
+    let mut start = 0
+    let mut k = 0
+    while k < t.refs.len() {
+        let mut one = block(out.len() - start + 4)
+        while k < t.refs.len() {
+            let (name, r) = t.refs[k]
+            let mut value = bytes([])
+            put_varint(mut value, r.at - first)
+            let mut kind = 0
+            if r.text.starts_with("ref: ") {
+                kind = 3
+                put_words(mut value, r.text.slice(5, r.text.len()).trim())
+            } else if r.text != "" {
+                kind = if r.peeled.is_empty() { 1 } else { 2 }
+                let id = hex.decode(r.text.trim()).map_error(|_| "{name} is damaged")?
+                if id.len() != wide { return Err("{name} is damaged") }
+                value.push_all(id)
+                value.push_all(r.peeled)
+            }
+            let before = one
+            one.add(name.to_bytes(), kind, value)
+            if one.size() > full {
+                if before.count == 0 { return Err("the name {name} is too long") }
+                one = before
+                break
+            }
+            k = k + 1
+        }
+        out.push(114)
+        put_u24(mut out, one.size())
+        out.push_all(one.whole())
+        if k < t.refs.len() {
+            while (out.len() - start) < full { out.push(0) }
+        }
+        start = out.len()
+    }
+    let log = if t.refs.is_empty() { 0 } else { out.len() }
+    k = 0
+    while k < t.moves.len() {
+        let skip = if out.len() == head.len() { head.len() } else { 0 }
+        let mut one = block(skip + 4)
+        while k < t.moves.len() && one.b.len() < full {
+            let m = t.moves[k]
+            let mut name = m.name.to_bytes()
+            name.push(0)
+            put_number(mut name, -1 - m.at)
+            one.add(name, if m.line == "" { 0 } else { 1 }, value_of(m, wide)?)
+            k = k + 1
+        }
+        out.push(103)
+        put_u24(mut out, one.size())
+        out.push_all(compress.zlib(one.whole(), 9))
+    }
+    let mut foot = head
+    // no index of refs, no objects with theirs, where the history is, and no
+    // index of it
+    for n in [0, 0, 0, if t.moves.is_empty() { 0 } else { log }, 0] { put_number(mut foot, n) }
+    foot.push_all(crc(foot))
+    Ok(out + foot)
+}
+
+// What a line of a history says, as a table has it.
+fn value_of(m: Move, wide: Int) -> Result[Bytes, Str] {
+    let mut out = bytes([])
+    if m.line == "" { return Ok(out) }
+    let bad = "the history of {m.name} is damaged"
+    let ids = wide * 4 + 2
+    let tab = m.line.index_of("\t") ?? m.line.len()
+    if tab < ids { return Err(bad) }
+    out.push_all(hex.decode(m.line.slice(0, wide * 2)).map_error(|_| bad)?)
+    out.push_all(hex.decode(m.line.slice(wide * 2 + 1, wide * 4 + 1)).map_error(|_| bad)?)
+    let who = m.line.slice(ids, tab)
+    let Some(a) = who.index_of(" <") else { return Err(bad) }
+    let Some(z) = who.last_index_of("> ") else { return Err(bad) }
+    put_words(mut out, who.slice(0, a))
+    put_words(mut out, who.slice(a + 2, z))
+    let when = who.slice(z + 2, who.len()).split(" ")
+    put_varint(mut out, when[0].parse_int() ?? 0)
+    let text = when.get(1) ?? "+0000"
+    let n = (text.slice(1, text.len()).parse_int() ?? 0) * if text.starts_with("-") { -1 } else { 1 }
+    out.push(n >> 8 & 255)
+    out.push(n & 255)
+    put_words(mut out, m.line.slice((tab + 1).min(m.line.len()), m.line.len()) + "\n")
+    Ok(out)
+}
+
+test "a table that is written is read as it was" {
+    for wide in [20, 32] {
+        let id = |n: Int| (0..<wide * 2).map(|k| "{(n * 7 + k) % 10}").join("")
+        let refs = (0..<400).map(|n| ("refs/heads/a{padded(n, 5)}", Ref { text: if n % 9 == 0 { "" } else if n % 7 == 0 { "ref: refs/heads/x\n" } else { "{id(n)}\n" }, at: 5 + n, peeled: if n % 5 == 0 && n % 9 != 0 && n % 7 != 0 { hex.decode(id(n)) ?? bytes([]) } else { bytes([]) } }))
+        let moves = (0..<300).map(|n| Move { name: "HEAD", at: 404 - n, line: if n == 7 { "" } else { "{id(n)} {id(n + 1)} A \u{e9} <a@b> {1700000000 + n} {if n % 2 == 0 { "+0530" } else { "-0300" }}\tcommit: {n}" } })
+        for t in [Table { refs: refs, moves: moves, size: 0, last: 404 }, Table { refs: [], moves: moves, size: 0, last: 404 }, Table { refs: refs, moves: [], size: 0, last: 404 }] {
+            let b = build(t, 5, wide) ?? bytes([])
+            let Ok(back) = parse(b, wide) else { panic("{parse(b, wide).is_ok()}") }
+            assert(back.refs == t.refs)
+            assert(back.moves == t.moves)
+            assert(back.last == 404)
+        }
+    }
+}
+
+test "numbers" {
+    for n in [0, 1, 127, 128, 16511, 16512, 1700000000] {
+        let mut b = bytes([])
+        put_varint(mut b, n)
+        let mut c = Cursor { b: b, at: 0 }
+        assert_eq(c.varint(), Ok(n))
+    }
+    assert(low_of("0x00000000001f-0x000000000020-ab.ref") == 31)
+}

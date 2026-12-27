@@ -462,7 +462,7 @@ pub fn resume(d: stage.Desk, work: Fs, undo: Bool, skip: Bool, no_hooks: Bool, n
     let mut r = d.r
     let me = if undo { "revert" } else { "cherry-pick" }
     let mark = if undo { "REVERT_HEAD" } else { "CHERRY_PICK_HEAD" }
-    let begun = d.w.git.exists(mark)
+    let begun = write.noted(d.w, mark).is_some()
     let many = d.w.git.exists("sequencer/todo")
     if !begun && !many { return Err("there is no {me} to go on with") }
     let (todo, undoes) = left_of(d, mut r, "sequencer/todo")?
@@ -511,7 +511,7 @@ fn to_commit(d: stage.Desk, work: Fs, to: Option[Bytes]) -> Result[(), Str] {
 
 // Goes back to how it was before the first commit.
 pub fn abort(d: stage.Desk, work: Fs, undo: Bool) -> Result[Str, Str] {
-    let begun = d.w.git.exists(if undo { "REVERT_HEAD" } else { "CHERRY_PICK_HEAD" })
+    let begun = write.noted(d.w, if undo { "REVERT_HEAD" } else { "CHERRY_PICK_HEAD" }).is_some()
     let many = d.w.git.exists("sequencer/head")
     if !begun && !many { return Err("there is no {if undo { "revert" } else { "cherry-pick" }} to stop") }
     if !many {
@@ -603,7 +603,7 @@ fn is_straight(mut r: repo.Repo, from: Bytes, to: Bytes) -> Result[Bool, Str] {
 // the best of what that one is known to have been at.
 pub fn fork_of(mut r: repo.Repo, full: Str, id: Bytes) -> Result[Option[Bytes], Str] {
     let mut was: Map[Bytes, Bool] = map()
-    for l in (r.at.shared.read("logs/{full}") ?? "").lines() {
+    for l in r.past(full) {
         for at in [0, r.wide * 2 + 1] {
             let one = store.unhex(l.to_bytes(), at, r.wide)
             if !one.is_empty() && !one.to_list().all(|b| b == 0) { was[one] = true }

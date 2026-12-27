@@ -86,6 +86,7 @@ pub fn desk(r: repo.Repo, reach: places.Reach, env: Env, clock: Clock, few: Bool
         now: now,
         last: write.nothing(),
         sparse: None,
+        refs: repo.table_of(r.at.config, reach.folder(r.at.git_path), reach.folder(r.at.shared_path), r.store, r.wide)?,
     }
     Ok(Desk { r: r, w: w, settings: all, env: env, clock: clock, now: now, outside: None, key: "", outer: false })
 }
@@ -560,8 +561,8 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
     }
     // the commit that ends a merge
     let others = write.merging(self.w)
-    let picked = (self.w.git.read("CHERRY_PICK_HEAD") ?? "").trim()
-    if !others.is_empty() || picked != "" || self.w.git.exists("REVERT_HEAD") {
+    let picked = (write.noted(self.w, "CHERRY_PICK_HEAD") ?? "").trim()
+    if !others.is_empty() || picked != "" || write.noted(self.w, "REVERT_HEAD").is_some() {
         parents = parents + others
         if message == "" {
             message = self.w.git.read("MERGE_MSG") ?? ""
