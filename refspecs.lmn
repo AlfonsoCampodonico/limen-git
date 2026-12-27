@@ -1,0 +1,39 @@
+// How the settings write what a remote has and where it is.
+use config
+
+// `+refs/heads/*:refs/remotes/origin/*`
+pub struct Spec {
+    pub force: Bool,
+    pub from: Str,
+    // "" for none
+    pub to: Str,
+}
+
+pub fn spec(text: Str) -> Spec {
+    let force = text.starts_with("+")
+    let t = if force { text.slice(1, text.len()) } else { text }
+    let k = t.index_of(":") ?? t.len()
+    Spec { force: force, from: t.slice(0, k), to: t.slice((k + 1).min(t.len()), t.len()) }
+}
+
+// The part of a name that a `*` stands for, `None` when it does not fit.
+pub fn star(pattern: Str, name: Str) -> Option[Str] {
+    let Some(k) = pattern.index_of("*") else {
+        return if pattern == name { Some("") } else { None }
+    }
+    let (before, after) = (pattern.slice(0, k), pattern.slice(k + 1, pattern.len()))
+    if name.len() < before.len() + after.len() || !name.starts_with(before) || !name.ends_with(after) { return None }
+    Some(name.slice(k, name.len() - after.len()))
+}
+
+// An address with the short ways that the settings have for one written out.
+pub fn spelled(all: List[config.Entry], url: Str, push: Bool) -> Str {
+    for key in if push { ["pushinsteadof", "insteadof"] } else { ["insteadof"] } {
+        let mut best = config.Entry { section: "", name: "", key: "", value: "" }
+        for e in all {
+            if e.section == "url" && e.key == key && url.starts_with(e.value) && e.value.len() > best.value.len() { best = e }
+        }
+        if best.value != "" { return best.name + url.slice(best.value.len(), url.len()) }
+    }
+    url
+}

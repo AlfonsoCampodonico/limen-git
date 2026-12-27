@@ -1,0 +1,306 @@
+// `rm` and `mv`: files that go, or go elsewhere, on the disk and in the index.
+use branches
+use changes
+use config
+use index
+use patch
+use path as disk
+use repo
+use stage
+use turn
+use write
+
+pub struct Remove {
+    pub paths: List[Str],
+    pub folders: Bool,
+    pub force: Bool,
+    // out of the index only
+    pub cached: Bool,
+    pub dry: Bool,
+    // to go on though one matches nothing
+    pub lax: Bool,
+}
+
+fn kept(known: index.Index, f: index.Known) -> write.Kept {
+    write.Kept { path: f.path, mode: f.mode, id: f.id, side: f.stage, size: if f.modified >= known.written { 0 } else { f.size }, modified_ms: f.modified }
+}
+
+fn mark(all: List[Str], one: Str, many: Str, how: Str) -> Str {
+    if all.is_empty() { return "" }
+    "{if all.len() == 1 { one } else { many }}: {all.join(", ")}{how}"
+}
+
+// Whether a path can only be come to through a link.
+fn beyond(work: Fs, path: Str) -> Bool { write.ends(path).any(|e| work.read_link(path.slice(0, e.0)).is_ok()) }
+
+// Gives what git says of each.
+pub fn remove(d: stage.Desk, work: Fs, wish: Remove) -> Result[Str, Str] {
+    let mut r = d.r
+    let known = d.index_of(trees: false)?
+    let mut take: Map[(Str, Int), index.Known] = map()
+    for text in wish.paths {
+        let target = d.path_of(text)?
+        if target != "" && !target.ends_with("/") && let Some(f) = known.find(target) && f.stage == 0 {
+            take[(f.path, 0)] = f
+            continue
+        }
+        let mut met = false
+        let mut exact = false
+        for f in known.under(target) {
+            // in a conflict there can be a file and a folder of one name
+            exact = exact || f.path == target
+            met = true
+            if !exact && !wish.folders { return Err("{text} is a folder: -r removes it with all that is in it") }
+            take[(f.path, f.stage)] = f
+        }
+        if !met && !wish.lax { return Err("`{text}` matches no files that git knows") }
+    }
+    let files = take.values().sort_by(|f| (f.path, f.stage))
+    if files.is_empty() { return Ok("") }
+    if let Some(f) = files.find(|f| changes.is_module(f.mode)) { return Err("{f.path} is a submodule, which is for git to remove") }
+    if !wish.force { check(d, work, known, files, wish.cached)? }
+    let paths = files.map(|f| f.path).distinct()
+    let said = paths.map(|p| "rm '{p}'\n").join("")
+    if wish.dry { return Ok(said) }
+    let spots = if wish.cached { [] } else { spotted(work, paths) }
+    for p in spots {
+        if let Some(f) = p.folders.first() { return Err("{f} is a folder now: --cached takes the file that was there out of the index") }
+    }
+    let mut s = write.open(d.w)?
+    if let Err(e) = s.change([], paths) {
+        s.abandon()
+        return Err(e)
+    }
+    let done = group g {
+        for piece in spots.chunks((spots.len() / 16).max(8)) {
+            g.go(|| {
+                let mut fault = ""
+                for p in piece {
+                    for path in p.files {
+                        if fault == "" && let Err(e) = work.remove(path) { fault = "{path}: {e.message()}" }
+                    }
+                }
+                fault
+            })
+        }
+    }
+    if let Some(fault) = done.find(|f| f != "") {
+        s.abandon()
+        return Err("{fault}: some may be gone already, and the index still has them")
+    }
+    hollow(work, spots.filter(|p| !p.beyond && p.under != "").map(|p| p.under.slice(0, p.under.len() - 1)), d.here())
+    s.save()?
+    Ok(said)
+}
+
+// What is on the disk of some paths in one folder.
+struct Spot {
+    // "" or ending in a slash
+    under: Str,
+    // it is behind a link, where nothing is touched
+    beyond: Bool,
+    files: List[Str],
+    // where there is a folder in place of a file
+    folders: List[Str],
+}
+
+// For paths in order.
+fn spotted(work: Fs, paths: List[Str]) -> List[Spot] {
+    let by = paths.group_by(|p| p.slice(0, (p.last_index_of("/") ?? -1) + 1)).entries()
+    let parts = group g {
+        for piece in by.chunks((by.len() / 16).max(8)) {
+            g.go(|| piece.map(|x| {
+                let (under, all) = x
+                let mut out = Spot { under: under, beyond: under != "" && beyond(work, "{under}x"), files: [], folders: [] }
+                if !out.beyond {
+                    for i in disk.items(work, under, only: Some(all.map(|p| p.slice(under.len(), p.len())))) ?? [] {
+                        if i.is_dir { out.folders.push(under + i.name) } else { out.files.push(under + i.name) }
+                    }
+                }
+                out
+            }))
+        }
+    }
+    parts.flat_map(|p| p)
+}
+
+// Takes away folders as far as they are empty, and then those they are in,
+// but for the one this was started in. One can be a file by now, which stays.
+fn hollow(work: Fs, all: List[Str], here: Str) {
+    let deep = |p: Str| p.split("/").len()
+    let by = all.group_by(deep)
+    let mut level = by.keys().max() ?? 0
+    let mut more: List[Str] = []
+    while level > 0 {
+        let now = ((by.get(level) ?? []) + more).distinct().filter(|p| p != here && !here.starts_with("{p}/"))
+        // those of one level do not touch each other
+        let gone = group g {
+            for piece in now.chunks((now.len() / 16).max(16)) { g.go(|| piece.filter(|p| is_folder(work, p) && work.remove(p).is_ok())) }
+        }
+        more = gone.flat_map(|p| p).filter(|p| p.contains("/")).map(|p| p.slice(0, p.last_index_of("/") ?? 0))
+        level = level - 1
+    }
+}
+
+// Nothing is to be lost that is nowhere else.
+fn check(d: stage.Desk, work: Fs, known: index.Index, files: List[index.Known], cached: Bool) -> Result[(), Str] {
+    let mut r = d.r
+    let plain = files.filter(|f| f.stage == 0)
+    let rules = d.rules()
+    let mut local: Map[Str, Bool] = map()
+    for path in (turn.differ(d.w, branches.tree_of(d, work, rules), plain.map(|f| kept(known, f)))?).keys() {
+        local[path] = true
+    }
+    // one that is gone has nothing to lose
+    let mut there: Map[Str, Bool] = map()
+    for p in spotted(work, plain.map(|f| f.path)) {
+        for path in p.files { there[path] = true }
+    }
+    let tree = d.tree_at(mut r, "")?
+    let last = if tree.is_empty() { map() } else { changes.at_paths(mut r, tree, plain.map(|f| f.path))? }
+    let mut both: List[Str] = []
+    let mut staged: List[Str] = []
+    let mut changed: List[Str] = []
+    for f in plain {
+        if !there.contains(f.path) { continue }
+        let new = match last.get(f.path) {
+            Some((mode, id)) => mode != f.mode || id != f.id,
+            None => true,
+        }
+        let mine = local.contains(f.path)
+        if mine && new {
+            if !cached || !f.coming { both.push(f.path) }
+        } else if !cached {
+            if new { staged.push(f.path) }
+            if mine { changed.push(f.path) }
+        }
+    }
+    let why = [
+        mark(both, "what is staged is neither the file nor the last commit", "what is staged is neither the files nor the last commit", " (-f removes it all the same)"),
+        mark(staged, "there are changes staged", "there are changes staged", " (--cached keeps the file, -f removes it all the same)"),
+        mark(changed, "there are changes", "there are changes", " (--cached keeps the file, -f removes it all the same)"),
+    ].filter(|w| w != "")
+    if why.is_empty() { Ok(()) } else { Err(why.join("\n")) }
+}
+
+pub struct Move {
+    pub from: List[Str],
+    pub to: Str,
+    pub force: Bool,
+    // to leave out what cannot be moved
+    pub lax: Bool,
+    pub dry: Bool,
+    pub tell: Bool,
+}
+
+// One file or folder that goes, and the files of the index that go with it.
+struct Way {
+    from: Str,
+    to: Str,
+    files: List[index.Known],
+}
+
+fn bare(path: Str) -> Str {
+    if path.ends_with("/") { path.slice(0, path.len() - 1) } else { path }
+}
+
+fn there(work: Fs, path: Str) -> Bool { path == "" || work.read_link(path).is_ok() || work.exists(path) }
+
+fn is_folder(work: Fs, path: Str) -> Bool { path == "" || work.read_link(path).is_err() && work.is_dir(path) }
+
+pub fn shift(d: stage.Desk, work: Fs, wish: Move) -> Result[Str, Str] {
+    let r = d.r
+    let known = d.index_of(trees: false)?
+    let to = d.path_of(wish.to)?
+    let into = is_folder(work, bare(to))
+    if !into && wish.from.len() > 1 { return Err("{wish.to} is no folder, and more than one is to go there") }
+    let folds = config.yes(config.get(d.settings, "core", "", "ignorecase"))
+    let mut ways: List[Way] = []
+    let mut goals: Map[Str, Bool] = map()
+    for text in wish.from {
+        let from = bare(d.path_of(text)?)
+        let name = from.slice((from.last_index_of("/") ?? -1) + 1, from.len())
+        let goal = if into {
+            if bare(to) == "" { name } else { "{bare(to)}/{name}" }
+        } else { to }
+        let folder = is_folder(work, from)
+        let mut files: List[index.Known] = []
+        if folder {
+            files = known.under(from)
+        } else if let Some(f) = known.find(from) { files = [f] }
+        let why = refusal(work, from, bare(goal), files, folder, wish.force, folds, goals)
+        let why = if why == "" && !folder && goal.ends_with("/") { "there is no folder {bare(goal)}" } else { why }
+        if why != "" {
+            if wish.lax { continue }
+            return Err("{text} cannot be moved: {why}")
+        }
+        goals[bare(goal)] = true
+        ways.push(Way { from: from, to: bare(goal), files: files })
+    }
+    // a folder and what is in it cannot both go
+    for x in ways {
+        if ways.any(|y| y.from.starts_with("{x.from}/")) { return Err("{x.from} cannot be moved together with what is in it") }
+    }
+    let said = if wish.tell || wish.dry { ways.map(|x| "Renaming {x.from} to {x.to}\n").join("") } else { "" }
+    if wish.dry || ways.is_empty() { return Ok(said) }
+    let mut puts: List[write.Put] = []
+    let mut drops: List[Str] = []
+    for x in ways {
+        for f in x.files {
+            drops.push(f.path)
+            puts.push(write.Put { path: x.to + f.path.slice(x.from.len(), f.path.len()), mode: f.mode, id: f.id, seen: write.Seen { size: f.size, modified_ms: f.modified, fresh: f.modified >= known.written } })
+        }
+    }
+    let mut s = write.open(d.w)?
+    // in two steps, as what goes can be where another comes
+    let mut ready = s.change([], drops)
+    if ready.is_ok() { ready = s.change(puts, []) }
+    if let Err(e) = ready {
+        s.abandon()
+        return Err(e)
+    }
+    let mut done: List[Way] = []
+    for x in ways {
+        if let Err(e) = go(work, x.from, x.to) {
+            s.abandon()
+            // all of them or none
+            for y in done.reverse() {
+                let _ = go(work, y.to, y.from)
+            }
+            return Err("{x.from} cannot be moved to {x.to}: {e}")
+        }
+        done.push(x)
+    }
+    s.save()?
+    Ok(said)
+}
+
+fn go(work: Fs, from: Str, to: Str) -> Result[(), Str] {
+    let Err(e) = work.rename(from, to) else { return Ok(()) }
+    // a link to nothing is made anew
+    let Ok(link) = work.read_link(from) else { return Err(e.message()) }
+    if work.read_link(to).is_ok() || work.exists(to) { write.told(work.remove(to), to)? }
+    write.told(disk.make_link(work, to, link), to)?
+    write.told(work.remove(from), from)
+}
+
+// Why one cannot go, or "".
+fn refusal(work: Fs, from: Str, to: Str, files: List[index.Known], folder: Bool, force: Bool, folds: Bool, goals: Map[Str, Bool]) -> Str {
+    if from == "" || !there(work, from) { return "there is no such file" }
+    if beyond(work, from) || beyond(work, to) { return "it is beyond a link" }
+    if from == to || to.starts_with("{from}/") { return "a folder cannot go into itself, nor a file to where it is" }
+    let same = folds && from.to_lower() == to.to_lower()
+    if files.is_empty() {
+        return if folder { "git knows no files in it" } else { "git does not know it" }
+    }
+    if let Some(f) = files.find(|f| f.stage != 0) { return "{f.path} is in conflict" }
+    if let Some(f) = files.find(|f| changes.is_module(f.mode)) { return "{f.path} is a submodule, which is for git to move" }
+    if let Some(f) = files.find(|f| f.coming) { return "{f.path} is only announced with `add -N`: add it first" }
+    if goals.contains(to) { return "two would go to {to}" }
+    if there(work, to) && !same {
+        if folder || is_folder(work, to) || !force { return "there is a {to} already" }
+    }
+    let up = to.slice(0, to.last_index_of("/") ?? 0)
+    if !is_folder(work, up) { return "there is no folder {up}" }
+    ""
+}

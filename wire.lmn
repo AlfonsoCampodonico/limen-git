@@ -190,23 +190,76 @@ pub fn ask(self: Line, mut to: Far, service: Str, question: Bytes, first: Bool, 
     self.at.write(got, "").map_error(|e| "{got}: {e.message()}")?
     match to.way {
         Http => self.over_http(mut to, service, question.len(), first, new, put, got, more)?,
-        _ => self.over_pipe(to, service, new, put, got)?,
+        _ => self.over_pipe(to, service, new, put, got, false)?,
     }
     Ok((self.at.read(got).map_error(|e| "{got}: {e.message()}")?).to_bytes())
 }
 
-fn over_pipe(self: Line, to: Far, service: Str, new: Bool, put: Str, got: Str) -> Result[(), Str] {
+// What there is of the answer from a place on, while `ask` waits for it.
+pub fn so_far(self: Line, at: Int) -> Bytes { self.at.read_at("limen_got_{self.tag}", at, 1 << 20) ?? bytes([]) }
+
+// The same with a question that is still being made: `make` gives it to what
+// it is called with a part at a time, and stops when that says no. Not over
+// https, where it is sent whole.
+pub fn ask_while(self: Line, to: Far, service: Str, make: fn(fn(Bytes) -> Bool) -> Result[(), Str]) -> Result[Bytes, Str] {
+    let (put, got) = ("limen_ask_{self.tag}", "limen_got_{self.tag}")
+    defer {
+        for name in self.at.list("") ?? [] {
+            if name == got || name.starts_with("{put}.") {
+                let _ = self.at.remove(name)
+            }
+        }
+    }
+    self.at.write(got, "").map_error(|e| "{got}: {e.message()}")?
+    let (over, count, fault) = (shared(false), shared(0), shared(""))
+    let give = |part: Bytes| {
+        if over.get() || fault.get() != "" { return false }
+        let name = "{put}.{count.get()}"
+        // it is there once it is whole
+        if let Err(e) = self.at.write("{put}.new", part.to_str()) { fault.set("{put}: {e.message()}") }
+        if fault.get() == "" && let Err(e) = self.at.rename("{put}.new", name) { fault.set("{name}: {e.message()}") }
+        count.set(count.get() + 1)
+        fault.get() == ""
+    }
+    let mut asked: Result[(), Str] = Ok(())
+    group g {
+        g.go(|| {
+            if let Err(e) = make(give) && fault.get() == "" { fault.set(e) }
+            // an empty one is the end; without that nothing is changed there
+            if fault.get() == "" {
+                let _ = give(bytes([]))
+            } else {
+                let _ = self.at.write("{put}.stop", "")
+            }
+        })
+        asked = self.over_pipe(to, service, false, put, got, true)
+        over.set(true)
+    }
+    if fault.get() != "" { return Err(fault.get()) }
+    asked?
+    Ok((self.at.read(got).map_error(|e| "{got}: {e.message()}")?).to_bytes())
+}
+
+// Prints the parts of a question as they come, for as long as who makes them
+// is there.
+fn feeds() -> Str {
+    "feed() \{ n=0; while :; do while [ ! -e \"$in.$n\" ]; do [ ! -e \"$in.stop\" ] && kill -0 \"$PPID\" 2> /dev/null || exit 1; sleep 0.002; done; [ -s \"$in.$n\" ] || exit 0; cat \"$in.$n\" || exit 1; n=$((n + 1)); done; }\n"
+}
+
+fn over_pipe(self: Line, to: Far, service: Str, new: Bool, put: Str, got: Str, parts: Bool) -> Result[(), Str] {
     let mut script = finds() + "in=$1; out=$2; shift 2\n"
     if new { script = script + "GIT_PROTOCOL=version=2; export GIT_PROTOCOL\n" }
     let mut args = ["{self.path}/{put}", "{self.path}/{got}"]
+    if parts { script = script + feeds() }
+    let (before, after) = if parts { ("feed | ", " > \"$out\"") } else { ("", " < \"$in\" > \"$out\"") }
     if to.way == Here {
-        script = script + "exec \"$@\" < \"$in\" > \"$out\""
+        script = script + before + "\"$@\"" + after
         args = args + ["git-{service}", to.path]
     } else {
         let mut own = self.env.get("GIT_SSH_COMMAND") ?? ""
         if own == "" { own = config.get(self.settings, "core", "", "sshcommand") }
         let one = self.env.get("GIT_SSH") ?? ""
-        script = script + if own != "" { "{own} \"$@\"" } else if one != "" { "exec \"$GIT_SSH\" \"$@\"" } else { "exec ssh \"$@\"" } + " < \"$in\" > \"$out\""
+        script = script + before + if own != "" { "{own} \"$@\"" } else if one != "" { "\"$GIT_SSH\" \"$@\"" } else { "ssh \"$@\"" } + after
         if new { args = args + ["-o", "SendEnv=GIT_PROTOCOL"] }
         let mut host = to.host
         // only an address with ssh:// before it can have a port

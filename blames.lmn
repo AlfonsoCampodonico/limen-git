@@ -114,12 +114,12 @@ pub fn write(d: stage.Desk, path: Str, name: Str, lines: (Int, Int)) -> Result[B
         let raw = (r.work.read(path).map_error(|e| "{path}: {e.message()}")?).to_bytes()
         // as git would keep it, which hangs on what the index has of it
         let mut text = (r.keeps)(path, raw, bytes([]))
-        if text != raw && let Some(f) = (d.index_of()?).files().find(|f| f.path == path && f.stage % 2 == 0) { text = (r.keeps)(path, raw, f.id) }
+        if text != raw && let Some(f) = (d.index_of()?).under(path).find(|f| f.path == path && f.stage % 2 == 0) { text = (r.keeps)(path, raw, f.id) }
         disk = Some(text)
     }
     // what is being merged comes before the files too
     let others = if disk.is_some() { write.merging(d.w) } else { [] }
-    if !others.is_empty() && !(d.index_of()?).files().any(|f| f.path == path && f.stage > 0) {
+    if !others.is_empty() && !(d.index_of()?).under(path).any(|f| f.path == path && f.stage > 0) {
         // it can come with the merge
         let mut there = false
         for id in [from] + others {

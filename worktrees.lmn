@@ -146,7 +146,7 @@ fn pending(dress: fn(repo.Repo) -> repo.Repo, reach: places.Reach, path: Str) ->
     let Some(at) = reach.open(path)? else { return Err("{path} is not a worktree any more: its .git is gone") }
     let mut r = dress(repo.open(reach, at)?)
     let known = index.read(r.git, r.wide)?
-    for f in known.files() {
+    for f in if known.modules { known.files() } else { [] } {
         if changes.is_module(f.mode) && r.work.exists("{f.path}/.git") { return Err("{path} has submodules in it; give --force to remove it all the same") }
     }
     let tree = match r.head() {

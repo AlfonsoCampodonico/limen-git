@@ -12,16 +12,41 @@ pub fn write(mut out: Bytes, c: repo.Commit, brief: List[Str]) {
     while i < end {
         let stop = repo.line_end(b, i)
         if b.slice(i, i + 7).to_str() == "author " {
-            let mut at = stop
-            while at > i && b[at - 1] != 62 { at = at - 1 }
-            out.push_all("Author: ".to_bytes())
-            out.push_all(b.slice(i + 7, at))
-            out.push_all("\nDate:   {date(repo.digits_at(b, at + 1), b.slice(at + 1, stop).to_str())}\n".to_bytes())
+            person(mut out, "Author", b, i + 7, stop)
             break
         }
         i = stop + 1
     }
     message(mut out, b, end + 1)
+}
+
+// Who did something, and when, from a line of a commit or tag.
+fn person(mut out: Bytes, what: Str, b: Bytes, from: Int, stop: Int) {
+    let mut at = stop
+    while at > from && b[at - 1] != 62 { at = at - 1 }
+    out.push_all("{what}: ".to_bytes())
+    out.push_all(b.slice(from, at))
+    if at + 1 < stop { out.push_all("\nDate:   {date(repo.digits_at(b, at + 1), b.slice(at + 1, stop).to_str())}".to_bytes()) }
+    out.push(10)
+}
+
+// Adds a tag that is an object of its own.
+pub fn write_tag(mut out: Bytes, b: Bytes, short: Bool) {
+    let end = head_end(b)
+    let mut i = 0
+    let mut name = bytes([])
+    let mut who = -1
+    while i < end {
+        let stop = repo.line_end(b, i)
+        if b.slice(i, i + 4).to_str() == "tag " { name = b.slice(i + 4, stop) }
+        if b.slice(i, i + 7).to_str() == "tagger " { who = i + 7 }
+        i = stop + 1
+    }
+    out.push_all("tag ".to_bytes())
+    out.push_all(name)
+    out.push(10)
+    if who >= 0 && !short { person(mut out, "Tagger", b, who, repo.line_end(b, who)) }
+    out.push_all(b.slice(end.min(b.len()), b.len()))
 }
 
 pub fn write_line(mut out: Bytes, c: repo.Commit, short: Str) {

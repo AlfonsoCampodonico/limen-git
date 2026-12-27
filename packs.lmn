@@ -60,8 +60,9 @@ fn sum(b: Bytes, wide: Int) -> Bytes {
 
 // Looks through all of a pack: that every object in it is whole, and gets the
 // name it is made of. `small` is up to how many objects it gives them whole.
-// A commit in `ends` may lack those before it.
-pub fn take(pack: Bytes, wide: Int, small: Int, ends: Map[Bytes, Bool]) -> Result[Taken, Str] {
+// A commit in `ends` may lack those before it. `before` is as far as it was
+// read while it came.
+pub fn take(pack: Bytes, wide: Int, small: Int, ends: Map[Bytes, Bool], before: Option[Reading] = None) -> Result[Taken, Str] {
     let n = pack.len()
     if n < 12 + wide || pack.slice(0, 4).to_str() != "PACK" || pack.u32_be(4).to_int() != 2 { return Err(damaged()) }
     let count = pack.u32_be(8).to_int()
@@ -70,7 +71,7 @@ pub fn take(pack: Bytes, wide: Int, small: Int, ends: Map[Bytes, Bool]) -> Resul
     let whole: Chan[Bool] = channel(1)
     group g {
         g.go(|| whole.send(sum(pack.slice(0, n - wide), wide) == pack.slice(n - wide, n)))
-        read = entries(pack, count, wide)
+        read = entries(pack, count, wide, before)
     }
     let all = read?
     if whole.recv() != Some(true) { return Err(damaged()) }
@@ -135,15 +136,47 @@ fn checksums(pack: Bytes, all: List[Entry], end: Int) -> List[Int] {
     parts.flat_map(|p| p)
 }
 
-fn entries(pack: Bytes, count: Int, wide: Int) -> Result[List[Entry], Str] {
+// The entries of a pack as far as they were gone through, which can begin
+// before all of it is there.
+pub struct Reading {
+    z: inflate.Inflater,
+    out: List[Entry],
+    by_place: Map[Int, Int],
+    room: Int,
+    // where the next one starts
+    at: Int,
+    // the start of the pack
+    pub pack: Bytes,
+}
+
+pub fn reading() -> Reading { Reading { z: inflate.new(), out: [], by_place: map(), room: 512 << 20, at: 12, pack: bytes([]) } }
+
+// Goes on with a pack of which more came. What looks damaged is left for when
+// all of it is there.
+pub fn more(mut self: Reading, part: Bytes, wide: Int) {
+    self.pack.push_all(part)
+    let n = self.pack.len()
+    if n < 12 || self.pack.slice(0, 4).to_str() != "PACK" { return }
+    let _ = self.go_on(self.pack, self.pack.u32_be(8).to_int(), n, wide, false)
+}
+
+// The same from where another stopped, when what it had was the same.
+fn entries(pack: Bytes, count: Int, wide: Int, before: Option[Reading]) -> Result[List[Entry], Str] {
     let end = pack.len() - wide
-    let mut z = inflate.new()
-    let mut out: List[Entry] = []
-    let mut by_place: Map[Int, Int] = map()
-    let mut room = 512 << 20
-    let mut i = 12
-    for k in 0..<count {
-        let at = i
+    let mut r = reading()
+    if let Some(b) = before && b.at <= end && b.out.len() <= count && b.pack.slice(0, b.at) == pack.slice(0, b.at) { r = b }
+    r.go_on(pack, count, end, wide, true)?
+    if r.at != end { return Err(damaged()) }
+    Ok(r.out)
+}
+
+// Up to `count` entries before `end`. Without `whole` it stops at one that may
+// not be all there.
+fn go_on(mut self: Reading, pack: Bytes, count: Int, end: Int, wide: Int, whole: Bool) -> Result[(), Str] {
+    for k in self.out.len()..<count {
+        let at = self.at
+        let mut i = at
+        if !whole && i + 32 + wide > end { return Ok(()) }
         if i + 2 > end { return Err(damaged()) }
         let mut c = pack[i]
         i = i + 1
@@ -168,25 +201,27 @@ fn entries(pack: Bytes, count: Int, wide: Int) -> Result[List[Entry], Str] {
                 i = i + 1
                 back = (back + 1) << 7 | c & 127
             }
-            base = by_place.get(at - back) ?? -1
+            base = self.by_place.get(at - back) ?? -1
             if base < 0 { return Err(damaged()) }
         } else if kind == 7 {
             named = pack.slice(i, (i + wide).min(end))
             i = i + wide
         } else if kind == 0 || kind == 5 { return Err(damaged()) }
         let from = i
+        // what it takes when it could not be made smaller
+        if !whole && from + size + size / 1000 + 64 > end { return Ok(()) }
         // a size that no data so small can have does not get its room
         if size > (end - i) * 1100 + 1100 { return Err(damaged()) }
-        let data = z.inflate(pack, i, size).map_error(|_| damaged())?
-        i = z.end
+        let data = self.z.inflate(pack, i, size).map_error(|_| damaged())?
+        i = self.z.end
         if i > end { return Err(damaged()) }
-        by_place[at] = k
-        let fits = data.len() <= room
-        if fits { room = room - data.len() }
-        out.push(Entry { at: at, from: from, end: i, kind: kind, size: size, base: base, named: named, data: if fits { data } else { bytes([]) } })
+        self.by_place[at] = k
+        let fits = data.len() <= self.room
+        if fits { self.room = self.room - data.len() }
+        self.out.push(Entry { at: at, from: from, end: i, kind: kind, size: size, base: base, named: named, data: if fits { data } else { bytes([]) } })
+        self.at = i
     }
-    if i != end { return Err(damaged()) }
-    Ok(out)
+    Ok(())
 }
 
 fn content(pack: Bytes, e: Entry) -> Result[Bytes, Str] {
@@ -340,6 +375,19 @@ pub struct Going {
 // A pack of these objects. What is a change to another one in a pack here goes
 // as that, when both go.
 pub fn make(from: store.Store, all: List[Going]) -> Result[Bytes, Str] {
+    let out: Chan[Bytes] = channel(1 << 20)
+    make_parts(from, all, |part| {
+        out.send(part)
+        true
+    })?
+    out.close()
+    let mut whole = bytes([])
+    while let Some(part) = out.recv() { whole.push_all(part) }
+    Ok(whole)
+}
+
+// The same a part at a time, until `give` says no.
+pub fn make_parts(from: store.Store, all: List[Going], give: fn(Bytes) -> Bool) -> Result[(), Str] {
     let wide = from.wide
     let mut s = from.fork()
     let goes = map(all.map(|g| (g.id, true)))
@@ -352,7 +400,7 @@ pub fn make(from: store.Store, all: List[Going]) -> Result[Bytes, Str] {
             if pack >= 0 { asked[pack] = (asked.get(pack) ?? 0) + 1 }
         }
         for (pack, n) in asked.entries() {
-            if n >= 100 { layouts[pack] = s.layout(pack)? }
+            if n >= 100 { layouts[pack] = s.layout(pack, n)? }
         }
     }
     // how many changes it takes to get to each
@@ -364,45 +412,80 @@ pub fn make(from: store.Store, all: List[Going]) -> Result[Bytes, Str] {
         deep[g.id] = if use_it { far } else { 0 }
         plan.push(if use_it { g } else { { g with like: bytes([]) } })
     }
-    let shared = s
-    let parts = group g {
-        for piece in plan.chunks(((plan.len() + 31) / 32).max(8)) {
-            g.go(|| {
-                let mut mine = shared.fork()
-                let mut out = bytes([])
-                for one in piece { put(mut mine, layouts, goes, one, mut out)? }
-                Ok(out)
-            })
-        }
+    // Those that are a change in a pack here to what does not go are a change to
+    // what goes before them instead, as long as that does not lead back to them.
+    // Nor to what only the remote has: git takes that only when all is after
+    // what it is a change to, and those of the pack are not.
+    let mut bases: Map[Bytes, Bytes] = map()
+    let mut again: List[Going] = []
+    for g in plan {
+        let (pack, place) = s.find(g.id)
+        if pack >= 0 && let Some(l) = layouts.get(pack) {
+            let base = s.base_of(l, pack, place)?
+            // another pack may have the other one as a change to this
+            if base.is_empty() || goes.contains(base) && s.find(base).0 == pack {
+                bases[g.id] = base
+            } else { again.push(g) }
+        } else { bases[g.id] = g.like }
     }
-    let mut out = "PACK".to_bytes()
-    four(mut out, 2)
-    four(mut out, all.len())
-    for p in parts { out.push_all(p?) }
-    out.push_all(sum(out, wide))
-    Ok(out)
+    let mut anew: Map[Bytes, Bytes] = map()
+    for g in again {
+        let mut at = g.like
+        let mut steps = 0
+        while !at.is_empty() && at != g.id && goes.contains(at) && steps < 100 {
+            at = bases.get(at) ?? bytes([])
+            steps = steps + 1
+        }
+        anew[g.id] = if at.is_empty() { g.like } else { bytes([]) }
+        bases[g.id] = anew[g.id]
+    }
+    let shared = s
+    let mut head = "PACK".to_bytes()
+    four(mut head, 2)
+    four(mut head, all.len())
+    let mut sums = if wide == 32 { hash.sha256_new() } else { hash.sha1_new() }
+    sums = sums.update(head)
+    if !give(head) { return Ok(()) }
+    for some in plan.chunks(3000) {
+        let parts = group g {
+            for piece in some.chunks((some.len() / 16).max(8)) {
+                g.go(|| {
+                    let mut mine = shared.fork()
+                    let mut out = bytes([])
+                    for one in piece { put(mut mine, layouts, anew, one, mut out)? }
+                    Ok(out)
+                })
+            }
+        }
+        let mut out = bytes([])
+        for p in parts { out.push_all(p?) }
+        sums = sums.update(out)
+        if !give(out) { return Ok(()) }
+    }
+    let _ = give(sums.finish())
+    Ok(())
 }
 
-fn put(mut s: store.Store, layouts: Map[Int, store.Layout], goes: Map[Bytes, Bool], g: Going, mut out: Bytes) -> Result[(), Str] {
+fn put(mut s: store.Store, layouts: Map[Int, store.Layout], anew: Map[Bytes, Bytes], g: Going, mut out: Bytes) -> Result[(), Str] {
     let (pack, place) = s.find(g.id)
     if pack >= 0 && let Some(l) = layouts.get(pack) {
-        let raw = s.raw(l, pack, place)?
-        // another pack may have the other one as a change to this
-        if raw.kind != 7 || goes.contains(raw.base) && s.find(raw.base).0 == pack {
+        if !anew.contains(g.id) {
+            let raw = s.raw(l, pack, place)?
             begin(mut out, raw.kind, raw.size)
             out.push_all(raw.base)
             out.push_all(raw.data)
             return Ok(())
         }
     }
+    let like = anew.get(g.id) ?? if pack < 0 { g.like } else { bytes([]) }
     let o = s.read(g.id)?
-    if pack < 0 && !g.like.is_empty() && o.data.len() > 50 && o.data.len() < 64 << 20 {
-        let base = s.read(g.like)?
+    if !like.is_empty() && o.data.len() > 50 && o.data.len() < 64 << 20 {
+        let base = s.read(like)?
         if base.kind == o.kind && base.data.len() < 64 << 20 {
             let change = change_from(base.data, o.data)
             if change.len() < o.data.len() / 2 {
                 begin(mut out, 7, change.len())
-                out.push_all(g.like)
+                out.push_all(like)
                 out.push_all(compress.zlib(change, 6))
                 return Ok(())
             }
@@ -533,7 +616,7 @@ test "a change that makes one of the other" {
 
 test "a pack made and taken" (fs: virtual Fs) {
     let _ = fs.make_dir("objects")
-    let w = write.Where { git: fs, shared: fs, wide: 20, has: |_| false, tag: "t", log: false }
+    let w = write.Where { git: fs, shared: fs, wide: 20, has: |_| false, tag: "t", log: false, now: 0, last: write.nothing() }
     let text = (0..<500).map(|i| "line {i}\n").join("")
     let one = write.object(w, "blob", text.to_bytes()) ?? panic("one")
     let two = write.object(w, "blob", "{text}more\n".to_bytes()) ?? panic("two")

@@ -1,0 +1,115 @@
+// `init`: a repository that begins, and what `clone` begins with too.
+use config
+use path
+use places
+use repo
+use settings
+use write
+
+pub struct Wish {
+    // "" for where this is
+    pub folder: Str,
+    pub branch: Str,
+    pub bare: Bool,
+    pub sha256: Bool,
+}
+
+// The folders and files that every repository has, but for its settings. git
+// adds examples of hooks.
+pub fn bones(git: Fs) -> Result[(), Str] {
+    for folder in ["objects/pack", "objects/info", "refs/heads", "refs/tags", "info", "hooks"] { write.make_folders(git, "{folder}/x")? }
+    write.told(git.write("HEAD", "ref: refs/heads/main\n"), "HEAD")?
+    write.told(git.write("info/exclude", "# What git is to leave alone in this repository only, as in a .gitignore.\n"), "info/exclude")?
+    write.told(git.write("description", "Unnamed repository; edit this file 'description' to name the repository.\n"), "description")
+}
+
+// The settings a new repository begins with, which say what this disk can do.
+pub fn first_config(git: Fs, bare: Bool, wide: Int) -> Result[Str, Str] {
+    let probe = "limen_probe"
+    write.told(git.write(probe, ""), probe)?
+    let mut modes = git.set_executable(probe, true).is_ok()
+    let is = |fs: Fs| (path.items(fs, "", only: Some([probe])) ?? []).any(|i| i.is_executable)
+    modes = modes && is(git) && git.set_executable(probe, false).is_ok() && !is(git)
+    let folds = git.exists("LIMEN_PROBE")
+    write.told(git.remove(probe), probe)?
+    // a disk of a Mac takes one letter for the same letter and its accent
+    let (one, two) = ("limen_\u{c4}", "limen_A\u{308}")
+    write.told(git.write(one, ""), one)?
+    let joins = git.exists(two)
+    write.told(git.remove(one), one)?
+    let mut out = "[core]\n\trepositoryformatversion = {if wide == 32 { 1 } else { 0 }}\n\tfilemode = {modes}\n\tbare = {bare}\n"
+    if !bare { out = out + "\tlogallrefupdates = true\n" }
+    if folds { out = out + "\tignorecase = true\n" }
+    if joins { out = out + "\tprecomposeunicode = true\n" }
+    if wide == 32 { out = out + "[extensions]\n\tobjectformat = sha256\n" }
+    Ok(out)
+}
+
+// Makes a repository, and says where. One that is there already is left as it
+// is.
+pub fn run(reach: places.Reach, env: Env, wish: Wish) -> Result[Str, Str] {
+    let to = places.join(reach.path, wish.folder)
+    let git_path = if wish.bare { to } else { places.join(to, ".git") }
+    let here = reach.folder(to)
+    if here.exists("") && !here.is_dir("") { return Err("{to} is a file") }
+    if let Some(at) = if here.exists("") { reach.open(to)? } else { None } {
+        return Ok("Reinitialized existing Git repository in {at.git_path}/")
+    }
+    if !wish.bare && here.exists(".git") && !here.is_dir(".git") { return Err("{git_path} is a file") }
+    // the folders on the way, from the first that is there
+    let mut made: List[Str] = []
+    let mut at = git_path
+    while !reach.folder(at).exists("") {
+        made.push(at)
+        at = places.parent(at)
+    }
+    for p in made.reverse() { write.told(reach.folder(places.parent(p)).make_dir(p.slice((p.last_index_of("/") ?? -1) + 1, p.len())), p)? }
+    let git = reach.folder(git_path)
+    if let Err(e) = fill(reach, git, to, env, wish) {
+        // what was there before stays
+        for p in ["HEAD", "config", "description"] {
+            let _ = git.remove(p)
+        }
+        return Err(e)
+    }
+    Ok("Initialized empty Git repository in {git_path}/")
+}
+
+fn fill(reach: places.Reach, git: Fs, to: Str, env: Env, wish: Wish) -> Result[(), Str] {
+    bones(git)?
+    let wide = if wish.sha256 { 32 } else { 20 }
+    let own = first_config(git, wish.bare, wide)?
+    write.told(git.write("config", own), "config")?
+    let Some(at) = reach.open(to)? else { return Err("{to} did not become a repository") }
+    let all = settings.read(repo.open(reach, at)?, env)?
+    // what a person has every new repository begin with
+    let template = settings.at_home(config.get(all, "init", "", "templatedir"), env.get("HOME") ?? "")
+    if template != "" {
+        let from = reach.folder(places.join(reach.path, template))
+        copy(from, git, "")?
+        let theirs = git.read("config") ?? ""
+        if theirs != own { write.told(git.write("config", "{theirs}{if theirs == "" || theirs.ends_with("\n") { "" } else { "\n" }}{own}"), "config")? }
+    }
+    let set = config.get(all, "init", "", "defaultbranch")
+    let branch = if wish.branch != "" { wish.branch } else if set != "" { set } else { "master" }
+    if !write.is_branch(branch) { return Err("`{branch}` cannot be the name of a branch") }
+    write.told(git.write("HEAD", "ref: refs/heads/{branch}\n"), "HEAD")
+}
+
+// Has what is in one folder be in another as well.
+fn copy(from: Fs, to: Fs, under: Str) -> Result[(), Str] {
+    for i in path.items(from, under).map_error(|e| "init.templateDir: {e.message()}")? {
+        let at = "{under}{i.name}"
+        if let Ok(link) = from.read_link(at) {
+            if to.exists(at) { continue }
+            write.told(path.make_link(to, at, link), at)?
+        } else if i.is_dir {
+            write.make_folders(to, "{at}/x")?
+            copy(from, to, "{at}/")?
+        } else {
+            write.told(to.write(at, write.told(from.read(at), at)?), at)?
+            if i.is_executable { write.told(to.set_executable(at, true), at)? }
+        }
+    }
+    Ok(())
+}

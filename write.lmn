@@ -24,6 +24,36 @@ pub struct Where {
     pub tag: Str,
     // whether to keep the history of branches, `core.logAllRefUpdates`
     pub log: Bool,
+    // when the program began, in milliseconds, or 0 for not to trust what
+    // `last` has
+    pub now: Int,
+    // the index as it was last read, so that it need not be read again
+    pub last: Last,
+}
+
+// Something to remember one reading of an index in.
+pub struct Last {
+    get: fn() -> Option[Read],
+    set: fn(Option[Read]) -> (),
+}
+
+pub fn nothing() -> Last {
+    let kept: Shared[Option[Read]] = shared(None)
+    Last { get: || kept.get(), set: |x| kept.set(x) }
+}
+
+// An index as it was read. Its entries are as versions 2 and 3 have them.
+pub struct Read {
+    pub b: Bytes,
+    pub starts: List[Int],
+    pub written: Int,
+    // the trees that are known, as git wrote it
+    pub raw: Bytes,
+    // some entries are no longer as the file has them, see `parse`
+    pub changed: Bool,
+    size: Int,
+    version: Int,
+    undo: Bytes,
 }
 
 pub fn file_mode(executable: Bool) -> Int {
@@ -181,9 +211,21 @@ fn path_of(self: Stage, i: Int) -> Str {
 
 pub fn open(w: Where) -> Result[Stage, Str] {
     lock(w.git, "index")?
-    let read = read_index(w)
+    let read = read(w)
     if read.is_err() { unlock(w.git, "index") }
-    read
+    read.map(|x| staged(w, x))
+}
+
+fn staged(w: Where, x: Read) -> Stage { { blank(w) with version: x.version, b: x.b, starts: x.starts, raw: x.raw, undo: x.undo } }
+
+// The index as it is, for those that only read.
+pub fn read(w: Where) -> Result[Read, Str] {
+    // One that was written a while before it was read is still the same when
+    // its time is. The clock of a disk goes in steps of up to 10 ms.
+    if let Some(x) = (w.last.get)() && x.written + 12 < w.now && let Ok(i) = w.git.info("index") && i.modified_ms.value() == x.written && i.size == x.size { return Ok(x) }
+    let x = read_index(w)?
+    (w.last.set)(Some(x))
+    Ok(x)
 }
 
 // An index of its own, to make a tree with.
@@ -239,7 +281,7 @@ pub fn below(self: Stage, under: Str) -> List[Kept] {
 }
 
 // The index as it is, not to be saved.
-pub fn peek(w: Where) -> Result[Stage, Str] { read_index(w) }
+pub fn peek(w: Where) -> Result[Stage, Str] { read(w).map(|x| staged(w, x)) }
 
 // Whether there are files in conflict.
 pub fn torn(self: Stage) -> Bool {
@@ -266,8 +308,10 @@ pub fn tear(mut self: Stage, sides: List[Kept]) {
 
 pub fn abandon(self: Stage) { unlock(self.w.git, "index") }
 
-pub fn save(self: Stage) -> Result[(), Str] {
+pub fn save(mut self: Stage) -> Result[(), Str] {
     let git = self.w.git
+    // who holds the old one would have it copied
+    (self.w.last.set)(None)
     let done = put_file(git, "index.lock/new", "index", self.text().to_str())
     unlock(git, "index")
     done
@@ -308,9 +352,8 @@ fn without(b: Bytes, at: Int, end: Int, wide: Int, under: Str, stale: Map[Str, B
     i
 }
 
-fn read_index(w: Where) -> Result[Stage, Str] {
-    let s = blank(w)
-    if !w.git.exists("index") { return Ok(s) }
+fn read_index(w: Where) -> Result[Read, Str] {
+    if !w.git.exists("index") { return Ok(none_yet(0)) }
     let info = told(w.git.info("index"), "index")?
     let b = (told(w.git.read("index"), "index")?).to_bytes()
     let wide = w.wide
@@ -321,8 +364,11 @@ fn read_index(w: Where) -> Result[Stage, Str] {
     parse(w, b, end, info.modified_ms.value())
 }
 
-fn parse(w: Where, b: Bytes, end: Int, written: Int) -> Result[Stage, Str] {
-    let mut s = blank(w)
+fn none_yet(written: Int) -> Read { Read { b: bytes_of(0, 12), starts: [12], written: written, raw: bytes([]), changed: false, size: 0, version: 2, undo: bytes([]) } }
+
+fn parse(w: Where, b: Bytes, end: Int, written: Int) -> Result[Read, Str] {
+    let mut s = none_yet(written)
+    s.size = b.len()
     let wide = w.wide
     let bad = "the index is damaged"
     s.version = b.u32_be(4).to_int()
@@ -343,7 +389,10 @@ fn parse(w: Where, b: Bytes, end: Int, written: Int) -> Result[Stage, Str] {
         starts.push(at)
         // One that changed when the index was written may have changed right
         // after that too. This index will be newer, so say it is not known.
-        if e.u32_be(at + 8).to_int() * 1000 + e.u32_be(at + 12).to_int() / 1000000 >= written { e.put_u32_be(at + 36, 0.to_uint32()) }
+        if e.u32_be(at + 8).to_int() * 1000 + e.u32_be(at + 12).to_int() / 1000000 >= written {
+            e.put_u32_be(at + 36, 0.to_uint32())
+            s.changed = true
+        }
         if e.u32_be(at + 24).to_int() == 16384 { return Err("this repository uses a sparse index, which cannot be written yet") }
         let flags = e.u16_be(at + 40 + wide).to_int()
         let from = at + 42 + wide + (flags >> 14 & 1) * 2
@@ -354,7 +403,6 @@ fn parse(w: Where, b: Bytes, end: Int, written: Int) -> Result[Stage, Str] {
     starts.push(at)
     s.starts = starts
     if s.version != 4 { i = at }
-    e.truncate(at)
     s.b = e
     while i + 8 <= end {
         let name = b.slice(i, i + 4).to_str()
@@ -515,6 +563,8 @@ fn splice(mut self: Stage, out: List[Int], new: List[(Int, Bytes)]) {
     if out.is_empty() && new.is_empty() { return }
     let count = self.count()
     let mut b = bytes([])
+    // with room for what `text` puts after them
+    b.reserve(self.starts[count] + new.fold(0, |n, x| n + x.1.len()) + self.raw.len() + self.undo.len() + 256)
     let mut starts: List[Int] = []
     // what is not copied yet
     let mut from = 0
@@ -615,11 +665,10 @@ fn entry(w: Where, p: Put) -> Bytes {
     b
 }
 
-fn text(self: Stage) -> Bytes {
-    let mut b = if self.version == 4 { self.shortened() } else { self.b }
-    b.put_u32_be(0, 0x44495243.to_uint32())
-    b.put_u32_be(4, self.version.to_uint32())
-    b.put_u32_be(8, self.count().to_uint32())
+// It is done with after that.
+fn text(mut self: Stage) -> Bytes {
+    let count = self.count()
+    let end = self.starts[count]
     let mut trees = bytes([])
     if self.trees.is_none() {
         if !self.raw.is_empty() {
@@ -628,6 +677,13 @@ fn text(self: Stage) -> Bytes {
     } else {
         let _ = self.write_trees(mut trees, self.known(), "", "", 0)
     }
+    let mut b = if self.version == 4 { self.shortened() } else { self.b }
+    // so that nobody else has them, and they need not be copied
+    self.b = bytes([])
+    if self.version != 4 { b.truncate(end) }
+    b.put_u32_be(0, 0x44495243.to_uint32())
+    b.put_u32_be(4, self.version.to_uint32())
+    b.put_u32_be(8, count.to_uint32())
     if !trees.is_empty() {
         b.push_all("TREE".to_bytes())
         push_u32(mut b, trees.len())
@@ -945,6 +1001,36 @@ pub fn unset_ref(w: Where, full: Str, was: Bytes) -> Result[(), Str] {
     Ok(())
 }
 
+// The ref that another one only points to, or "".
+pub fn points(w: Where, full: Str) -> Str {
+    let text = w.shared.read(full) ?? ""
+    if text.starts_with("ref: ") { text.slice(5, text.len()).trim() } else { "" }
+}
+
+// Removes one that only points to another, and its history.
+pub fn drop_pointer(w: Where, full: Str) -> Result[(), Str] {
+    lock(w.shared, full)?
+    let done = told(w.shared.remove(full), full)
+    unlock(w.shared, full)
+    done?
+    tidy_folders(w.shared, full, top(full))
+    let _ = w.shared.remove("logs/{full}")
+    tidy_folders(w.shared, "logs/{full}", "logs/{top(full)}")
+    Ok(())
+}
+
+// Gives a ref that is at `id` another name, and its history with it.
+pub fn rename_ref(w: Where, from: Str, to: Str, id: Bytes, who: Person, note: Str) -> Result[(), Str] {
+    if (value(w, to)?).is_some() { return Err("there is a {to} already") }
+    let past = w.shared.read("logs/{from}")
+    unset_ref(w, from, id)?
+    set_ref({ w with log: false }, to, None, id, who, note)?
+    let Ok(text) = past else { return Ok(()) }
+    make_folders(w.shared, "logs/{to}")?
+    told(w.shared.write("logs/{to}", text), "logs/{to}")?
+    add_log(w, w.shared, to, Some(id), id, who, note)
+}
+
 // `refs/heads` of `refs/heads/a/b`, which stays when it is empty.
 fn top(full: Str) -> Str { full.split("/").take(2).join("/") }
 
@@ -1193,7 +1279,7 @@ pub fn rename_branch(w: Where, old: Str, new: Str, who: Person) -> Result[(), St
     for name in w.shared.list("worktrees") ?? [] { all.push(w.shared.under("worktrees/{name}")) }
     for git in all {
         if (git.read("HEAD") ?? "").trim() == "ref: {from}" {
-            let there = { w with git: git }
+            let there = { w with git: git, last: nothing() }
             // as git tells it: gone from the one, and back at the other
             add_log(there, git, "HEAD", Some(id), bytes_of(0, w.wide), who, note)?
             go(there, to, Some(id), Head { branch: from, id: None }, who, note)?
@@ -1224,7 +1310,7 @@ pub fn follow(w: Where, name: Str, remote: Str, theirs: Str) -> Result[(), Str] 
 
 fn escaped(name: Str) -> Str { name.replace("\\", "\\\\").replace("\"", "\\\"") }
 
-fn edit_config(w: Where, change: fn(Str) -> Str) -> Result[(), Str] {
+pub fn edit_config(w: Where, change: fn(Str) -> Str) -> Result[(), Str] {
     let text = w.shared.read("config") ?? ""
     if change(text) == text { return Ok(()) }
     lock(w.shared, "config")?
@@ -1237,8 +1323,66 @@ fn edit_config(w: Where, change: fn(Str) -> Str) -> Result[(), Str] {
     done
 }
 
+// A name or an address as it is written in the settings.
+pub fn quoted(text: Str) -> Str {
+    let t = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t")
+    if text.contains("#") || text.contains(";") || text.starts_with(" ") || text.ends_with(" ") { "\"{t}\"" } else { t }
+}
+
+fn headed(kind: Str, name: Str) -> Str {
+    if name == "" { "[{kind}]" } else { "[{kind} \"{escaped(name)}\"]" }
+}
+
+// Which lines of the settings are in a part, its head too, and which of them
+// say a key.
+fn lines_of(all: List[Str], kind: Str, name: Str, key: Str) -> (List[Int], List[Int]) {
+    let mut own: List[Int] = []
+    let mut said: List[Int] = []
+    let mut inside = false
+    for (i, l) in all.with_index() {
+        let t = l.trim()
+        if t.starts_with("[") {
+            inside = if name == "" { t.to_lower().starts_with(headed(kind, "")) } else { t.starts_with(headed(kind, name)) }
+        }
+        if !inside || t == "" { continue }
+        own.push(i)
+        if t.slice(0, t.index_of("=") ?? t.len()).trim().to_lower() == key.to_lower() { said.push(i) }
+    }
+    (own, said)
+}
+
+// The settings with one more line, after what is said in that part already.
+pub fn add_key(text: Str, kind: Str, name: Str, key: Str, value: Str) -> Str {
+    let line = "\t{key} = {quoted(value)}\n"
+    let mut all = split_inclusive_lines(text)
+    let (own, _) = lines_of(all, kind, name, key)
+    let Some(last) = own.last() else { return "{text}{if text == "" || text.ends_with("\n") { "" } else { "\n" }}{headed(kind, name)}\n{line}" }
+    if !all[last].ends_with("\n") { all[last] = all[last] + "\n" }
+    all[last] = all[last] + line
+    all.join("")
+}
+
+// The settings with another value for a key, where it was said last.
+pub fn set_key(text: Str, kind: Str, name: Str, key: Str, value: Str) -> Str {
+    let mut all = split_inclusive_lines(text)
+    let (_, said) = lines_of(all, kind, name, key)
+    let Some(at) = said.last() else { return add_key(text, kind, name, key, value) }
+    all[at] = "\t{key} = {quoted(value)}\n"
+    all.join("")
+}
+
+// The settings without a key, and without the part it was in when that says
+// nothing else.
+pub fn drop_key(text: Str, kind: Str, name: Str, key: Str) -> Str {
+    let all = split_inclusive_lines(text)
+    let (own, said) = lines_of(all, kind, name, key)
+    if said.is_empty() { return text }
+    let out = if own.all(|i| said.contains(i) || all[i].trim().starts_with("[")) { own } else { said }
+    all.with_index().filter(|l| !out.contains(l.0)).map(|l| l.1).join("")
+}
+
 // The settings with a part `[kind "name"]` called something else, or gone.
-fn section(text: Str, kind: Str, name: Str, new: Option[Str]) -> Str {
+pub fn section(text: Str, kind: Str, name: Str, new: Option[Str]) -> Str {
     let head = "[{kind} \"{escaped(name)}\"]"
     let mut out = ""
     let mut inside = false
@@ -1493,7 +1637,7 @@ fn fill_tree(w: Where, p: Plan, read: fn(List[Bytes]) -> Result[List[Bytes], Str
     for f in p.files {
         if f.mode >> 12 != 8 { puts.push(Put { path: f.path, mode: f.mode, id: f.id, seen: unseen() }) }
     }
-    let there = { w with git: git }
+    let there = { w with git: git, last: nothing() }
     let mut s = open(there)?
     if let Err(e) = s.change(puts, []) {
         s.abandon()
@@ -1537,7 +1681,7 @@ pub fn remove_tree(w: Where, to: Fs, locked_too: Bool = false) -> Result[(), Str
     if !locked_too && let Ok(why) = w.shared.read("{own}/locked") { return Err("this worktree is locked{if why.trim() == "" { "" } else { ": {why.trim()}" }}") }
     // Limen before 0.9.23 does not remove links that lead out, so those go
     // first: when they cannot, everything is as it was
-    let files = read_index({ w with git: w.shared.under(own) }).map(|s| s.below("")) ?? []
+    let files = peek({ w with git: w.shared.under(own), last: nothing() }).map(|s| s.below("")) ?? []
     for f in files {
         if f.mode == link_mode() && to.read_link(f.path).is_ok() && to.full_path(f.path).is_err() { told(to.remove(f.path), f.path)? }
     }
@@ -1628,7 +1772,7 @@ fn place(fs: Fs) -> Where {
         let _ = fs.make_dir(d)
     }
     let _ = fs.write("HEAD", "ref: refs/heads/main\n")
-    Where { git: fs, shared: fs, wide: 20, has: |_| false, tag: "t", log: true }
+    Where { git: fs, shared: fs, wide: 20, has: |_| false, tag: "t", log: true, now: 0, last: nothing() }
 }
 
 fn someone() -> Person { Person { name: "A U Thor", mail: "a@example.com", at: 1700000000, zone: -210 } }

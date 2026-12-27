@@ -1,0 +1,389 @@
+// A file against several older ones at once, as git prints what a merge did:
+// only what is in it as in none of them.
+use changes
+use index
+use lines
+use patch
+use path as paths
+use renames
+use repo
+use write as writes
+
+// A file that is not as in any of the parents.
+pub struct Joined {
+    pub path: Str,
+    pub mode: Int,
+    pub id: Bytes,
+    // how it came about from each parent, and what that one has
+    pub from: List[changes.Change],
+}
+
+// What of a commit is as in none of its parents.
+pub fn find(mut r: repo.Repo, parents: List[Bytes], tree: Bytes, moves: Bool) -> Result[List[Joined], Str] {
+    let mut out: List[Joined] = []
+    for (n, p) in parents.with_index() {
+        let mut all = changes.shown(r, changes.trees(mut r, p, tree)?)
+        // once nothing is left there is nothing to look for
+        if n > 0 && out.is_empty() { return Ok(out) }
+        if moves { all = renames.find(mut r, all, false)? }
+        if n == 0 {
+            out = all.map(|c| Joined { path: c.path, mode: c.new_mode, id: c.new, from: [c] })
+            continue
+        }
+        let by = map(all.map(|c| (c.path, c)))
+        let mut both: List[Joined] = []
+        for j in out {
+            if let Some(c) = by.get(j.path) { both.push({ j with from: j.from + [c] }) }
+        }
+        out = both
+    }
+    Ok(out)
+}
+
+// A line that is in some of the parents and not in the file.
+struct Lost {
+    text: Bytes,
+    // a bit for each parent that had it
+    of: Int,
+}
+
+struct Rows {
+    // for each line of the file, a bit for each parent that lacks it, and
+    // whether to print it, and what comes before it
+    flags: List[Int],
+    lost: List[List[Lost]],
+    // where each line is in each parent, from 1
+    places: List[List[Int]],
+    // how many lines the file has
+    count: Int,
+    parents: Int,
+}
+
+fn context() -> Int { 3 }
+
+fn text(mut out: Bytes, s: Str) { out.push_all(s.to_bytes()) }
+
+fn octal(mode: Int) -> Str { (0..<6).map(|k| "{mode >> ((5 - k) * 3) & 7}").join("") }
+
+// A file in conflict as it is on the disk, against both sides: none when one
+// of them has no such file.
+pub fn torn(r: repo.Repo, path: Str, sides: List[index.Known]) -> Option[Joined] {
+    let ours = sides.find(|f| f.path == path && f.stage == 2)
+    let theirs = sides.find(|f| f.path == path && f.stage == 3)
+    let (Some(a), Some(b)) = (ours, theirs) else { return None }
+    let mut mode = 0
+    if r.work.read_link(path).is_ok() { mode = writes.link_mode() } else if r.work.exists(path) && !r.work.is_dir(path) {
+        let cut = (path.last_index_of("/") ?? -1) + 1
+        let runs = (paths.items(r.work, path.slice(0, cut), only: Some([path.slice(cut, path.len())])) ?? []).any(|i| i.is_executable)
+        mode = if r.modes { writes.file_mode(runs) } else { a.mode }
+    }
+    let from = |f: index.Known| changes.Change { path: path, how: "M", old: f.id, new: bytes([]), old_mode: f.mode, new_mode: mode, from: "", score: 0, dirty: false }
+    Some(Joined { path: path, mode: mode, id: bytes([]), from: [from(a), from(b)] })
+}
+
+// Adds a file to what is printed. `disk` says that it is as it is there.
+pub fn write(mut out: Bytes, mut r: repo.Repo, j: Joined, disk: Bool = false) -> Result[(), Str] {
+    let new = if j.mode == 0 { bytes([]) } else if disk { patch.on_disk(r, j.from[0])? } else { patch.side(mut r, j.id, j.mode)? }
+    let mut olds: List[Bytes] = []
+    let mut binary = !patch.is_text(r, j.path, j.mode, new)
+    for c in j.from {
+        let old = if c.old_mode == 0 { bytes([]) } else { patch.side(mut r, c.old, c.old_mode)? }
+        binary = binary || !patch.is_text(r, j.path, c.old_mode, old)
+        olds.push(old)
+    }
+    let modes = j.from.any(|c| c.old_mode != j.mode)
+    if binary {
+        head(mut out, mut r, j, modes, false)
+        text(mut out, "Binary files differ\n")
+        return Ok(())
+    }
+    let mut s = compared(olds, new)
+    let any = choose(mut s)
+    if !any && !modes && !disk { return Ok(()) }
+    head(mut out, mut r, j, modes, true)
+    // what is gone from the disk is not told line by line, unless a folder is
+    // there now
+    if !disk || j.mode != 0 || r.work.is_dir(j.path) { print(mut out, s, new) }
+    Ok(())
+}
+
+fn head(mut out: Bytes, mut r: repo.Repo, j: Joined, modes: Bool, names: Bool) {
+    text(mut out, "diff --cc {patch.quoted("", j.path)}\nindex ")
+    let zeros = "00000000000000000000000000000000".slice(0, r.store.digits())
+    let mut olds: List[Str] = []
+    for c in j.from {
+        olds.push(if c.old_mode == 0 { zeros } else { r.store.brief(c.old) })
+    }
+    text(mut out, "{olds.join(",")}..{if j.id.is_empty() || j.mode == 0 { zeros } else { r.store.brief(j.id) }}\n")
+    // new if no parent had it
+    let fresh = j.mode != 0 && j.from.all(|c| c.old_mode == 0)
+    if modes {
+        text(mut out, if fresh { "new file mode {octal(j.mode)}\n" } else { "{if j.mode == 0 { "deleted file " } else { "" }}mode {j.from.map(|c| octal(c.old_mode)).join(",")}{if j.mode == 0 { "" } else { "..{octal(j.mode)}" }}\n" })
+    }
+    if !names { return }
+    let tab = if j.path.contains(" ") { "\t" } else { "" }
+    text(mut out, if fresh && modes { "--- /dev/null\n" } else { "--- {patch.quoted("a/", j.path)}{tab}\n" })
+    text(mut out, if j.mode == 0 { "+++ /dev/null\n" } else { "+++ {patch.quoted("b/", j.path)}{tab}\n" })
+}
+
+fn starts(b: Bytes) -> List[Int] {
+    let mut out = [0]
+    for i in 0..<b.len() {
+        if b[i] == 10 { out.push(i + 1) }
+    }
+    if !b.is_empty() && b[b.len() - 1] != 10 { out.push(b.len()) }
+    out
+}
+
+fn compared(olds: List[Bytes], new: Bytes) -> Rows {
+    let count = starts(new).len() - 1
+    let none: List[Lost] = []
+    let mut s = Rows { flags: (0..<count + 2).map(|_| 0), lost: (0..<count + 2).map(|_| none), places: [], count: count, parents: olds.len() }
+    for (n, old) in olds.with_index() {
+        // one that is the same as another before it was compared already
+        if let Some(k) = olds.take(n).position_of(old) {
+            for i in 0..<count + 2 {
+                if s.flags[i] >> k & 1 == 1 { s.flags[i] = s.flags[i] | 1 << n }
+                if !s.lost[i].is_empty() {
+                    s.lost[i] = s.lost[i].map(|l| if l.of >> k & 1 == 1 { { l with of: l.of | 1 << n } } else { l })
+                }
+            }
+            s.places.push(s.places[k])
+            continue
+        }
+        // git leaves out here how the files end when that is the same, in
+        // pieces of 1,024 bytes, which can change what it finds
+        let same = shared_end(old, new)
+        let d = lines.compare(old.slice(0, old.len() - same), new.slice(0, new.len() - same))
+        for x in d.runs {
+            let at = d.before + x.b
+            for i in at..<at + x.m { s.flags[i] = s.flags[i] | 1 << n }
+            if x.n > 0 {
+                let mut gone: List[Bytes] = []
+                for i in x.a..<x.a + x.n {
+                    let line = d.old.part(i, 1)
+                    gone.push(if line[line.len() - 1] == 10 { line.slice(0, line.len() - 1) } else { line })
+                }
+                s.lost[at] = merged(s.lost[at], gone, n)
+            }
+        }
+        let mut places: List[Int] = []
+        let mut p = 1
+        for i in 0..<count + 1 {
+            places.push(p)
+            for l in s.lost[i] {
+                if l.of >> n & 1 == 1 { p = p + 1 }
+            }
+            if i < count && s.flags[i] >> n & 1 == 0 { p = p + 1 }
+        }
+        places.push(p)
+        s.places.push(places)
+    }
+    s
+}
+
+fn shared_end(a: Bytes, b: Bytes) -> Int {
+    let mut n = 0
+    while n + 1024 <= a.len().min(b.len()) && a.slice(a.len() - n - 1024, a.len() - n) == b.slice(b.len() - n - 1024, b.len() - n) { n = n + 1024 }
+    // up to the end of a line
+    let from = a.len() - n
+    let mut more = 0
+    while more < n {
+        more = more + 1
+        if a[from + more - 1] == 10 { break }
+    }
+    n - more
+}
+
+fn position_of(self: List[Bytes], one: Bytes) -> Option[Int] {
+    for (i, b) in self.with_index() {
+        if b == one { return Some(i) }
+    }
+    None
+}
+
+// The lines that several parents lost at one place, those they share once.
+fn merged(base: List[Lost], gone: List[Bytes], n: Int) -> List[Lost] {
+    if base.is_empty() { return gone.map(|t| Lost { text: t, of: 1 << n }) }
+    let (a, b) = (base.len(), gone.len())
+    let wide = b + 1
+    let mut best = (0..<(a + 1) * wide).map(|_| 0)
+    // 0 is shared, 1 only in the new and 2 only in those before
+    let mut way = (0..<(a + 1) * wide).map(|i| if i < wide { 1 } else { 2 })
+    for i in 1..<a + 1 {
+        for j in 1..<b + 1 {
+            let at = i * wide + j
+            if base[i - 1].text == gone[j - 1] {
+                best[at] = best[at - wide - 1] + 1
+                way[at] = 0
+            } else if best[at - 1] >= best[at - wide] {
+                best[at] = best[at - 1]
+                way[at] = 1
+            } else { best[at] = best[at - wide] }
+        }
+    }
+    let mut out: List[Lost] = []
+    let mut i = a
+    let mut j = b
+    while i > 0 || j > 0 {
+        let w = way[i * wide + j]
+        if w == 1 {
+            out.push(Lost { text: gone[j - 1], of: 1 << n })
+            j = j - 1
+        } else {
+            out.push(if w == 0 { { base[i - 1] with of: base[i - 1].of | 1 << n } } else { base[i - 1] })
+            if w == 0 { j = j - 1 }
+            i = i - 1
+        }
+    }
+    out.reverse()
+}
+
+// ---------- which lines to print ----------
+
+fn mark(self: Rows) -> Int { 1 << self.parents }
+
+fn marked(self: Rows, i: Int) -> Bool { self.flags[i] & self.mark() != 0 }
+
+// The last line of some that change is not printed for itself alone.
+fn tail(self: Rows, begin: Int, i: Int) -> Int {
+    if begin + 1 <= i && self.flags[i - 1] & (self.mark() - 1) == 0 { i - 1 } else { i }
+}
+
+fn next(self: Rows, from: Int, want: Bool) -> Int {
+    let mut i = from
+    while i <= self.count && self.marked(i) != want { i = i + 1 }
+    i
+}
+
+// Marks what is to be printed, and says whether that is anything.
+fn choose(mut s: Rows) -> Bool {
+    let mark = s.mark()
+    let all = mark - 1
+    for i in 0..<s.count + 1 {
+        if s.flags[i] & all != 0 || !s.lost[i].is_empty() { s.flags[i] = s.flags[i] | mark }
+    }
+    // what is as in one of only two versions was no work of the merge
+    let mut i = 0
+    while i <= s.count {
+        i = s.next(i, true)
+        if i > s.count { break }
+        let begin = i
+        let mut j = i + 1
+        while j <= s.count {
+            if !s.marked(j) {
+                let mut far = (s.tail(begin, j) + context()).min(s.count + 1)
+                let mut more = false
+                while far > 0 {
+                    far = far - 1
+                    if j > far { break }
+                    if s.marked(far) {
+                        more = true
+                        break
+                    }
+                }
+                if !more { break }
+                j = far
+            }
+            j = j + 1
+        }
+        let mut same = 0
+        let mut two = true
+        for k in begin..<j {
+            for of in [s.flags[k] & all] + s.lost[k].map(|l| l.of) {
+                if of == 0 { continue }
+                if same == 0 { same = of } else if same != of { two = false }
+            }
+            if !two { break }
+        }
+        if two && same != all {
+            for k in begin..<j { s.flags[k] = s.flags[k] & ~mark }
+        }
+        i = j
+    }
+    around(mut s)
+}
+
+// Marks some lines around those that are to be printed.
+fn around(mut s: Rows) -> Bool {
+    let mark = s.mark()
+    // what comes before a line that is only there to be around is not printed
+    let alone = mark << 1
+    let mut i = s.next(0, true)
+    if i > s.count { return false }
+    while i <= s.count {
+        for j in (i - context()).max(0)..<i {
+            if !s.marked(j) { s.flags[j] = s.flags[j] | alone }
+            s.flags[j] = s.flags[j] | mark
+        }
+        let mut j = 0
+        let mut k = 0
+        while true {
+            j = s.next(i, false)
+            if j > s.count { return true }
+            k = s.next(j, true)
+            j = s.tail(i, j)
+            if k >= j + context() { break }
+            for x in j..<k { s.flags[x] = s.flags[x] | mark }
+            i = k
+        }
+        i = k
+        for x in j..<(j + context()).min(s.count + 1) { s.flags[x] = s.flags[x] | mark }
+    }
+    true
+}
+
+fn print(mut out: Bytes, s: Rows, new: Bytes) {
+    let at = starts(new)
+    let line = |i: Int| {
+        let end = at[i + 1]
+        new.slice(at[i], if new[end - 1] == 10 { end - 1 } else { end })
+    }
+    let mut i = 0
+    while true {
+        let mut title = bytes([])
+        while i <= s.count && !s.marked(i) {
+            if i < s.count {
+                let c = new[at[i]]
+                if c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 || c == 36 { title = line(i) }
+            }
+            i = i + 1
+        }
+        if i > s.count { return }
+        let end = s.next(i, false)
+        let signs = (0..<s.parents + 1).map(|_| "@").join("")
+        text(mut out, signs)
+        for p in s.places { text(mut out, " -{p[i]},{p[end] - p[i]}") }
+        text(mut out, " +{i + 1},{end - i - if end > s.count { 1 } else { 0 }} {signs}")
+        let mut stop = 0
+        for k in 0..<title.len().min(40) {
+            if title[k] != 32 && (title[k] < 9 || title[k] > 13) { stop = k }
+        }
+        // git leaves out the last letter
+        if stop > 0 {
+            out.push(32)
+            out.push_all(title.slice(0, stop))
+        }
+        out.push(10)
+        while i < end {
+            let flags = s.flags[i]
+            if flags & (s.mark() << 1) == 0 {
+                for l in s.lost[i] {
+                    for n in 0..<s.parents {
+                        out.push(if l.of >> n & 1 == 1 { 45 } else { 32 })
+                    }
+                    out.push_all(l.text)
+                    out.push(10)
+                }
+            }
+            if i < s.count {
+                for n in 0..<s.parents {
+                    out.push(if flags >> n & 1 == 1 { 43 } else { 32 })
+                }
+                out.push_all(line(i))
+                out.push(10)
+            }
+            i = i + 1
+        }
+    }
+}

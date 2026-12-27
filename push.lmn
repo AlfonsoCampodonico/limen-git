@@ -7,6 +7,7 @@ use hooks
 use packs
 use remotes
 use repo
+use refspecs
 use stage
 use store
 use wire
@@ -71,7 +72,7 @@ pub fn run(d: stage.Desk, exec: Exec, wish: Push) -> Result[(Str, Str, Str), Str
     // git does too since 2.56
     let same = d.settings.filter(|e| e.section == "remote" && e.key == "url" && e.value == name).map(|e| e.name).distinct()
     let known = if to.name == "" && same.len() == 1 { same[0] } else { to.name }
-    let own = d.settings.filter(|e| e.section == "remote" && e.name == known && known != "" && e.key == "fetch").map(|e| remotes.spec(e.value))
+    let own = d.settings.filter(|e| e.section == "remote" && e.name == known && known != "" && e.key == "fetch").map(|e| refspecs.spec(e.value))
     let plan = planned(d, mut r, wish, name, on, theirs, mine)?
     let mut moves = plan.moves
     judge(mut r, wish, own, mine, mut moves)?
@@ -95,7 +96,7 @@ pub fn run(d: stage.Desk, exec: Exec, wish: Push) -> Result[(Str, Str, Str), Str
         if m.state != "" && m.state != "same" || wish.dry { continue }
         // what is known of the remote here
         for s in own {
-            let Some(part) = remotes.star(s.from, m.to) else { continue }
+            let Some(part) = refspecs.star(s.from, m.to) else { continue }
             let at = s.to.replace("*", part)
             if s.to == "" || !write.is_ref(at) { continue }
             let was = mine.get(at)
@@ -160,29 +161,29 @@ fn meant(names: List[Str], short: Str) -> List[Str] {
 }
 
 fn planned(d: stage.Desk, mut r: repo.Repo, wish: Push, name: Str, on: Str, theirs: List[remotes.Theirs], mine: Map[Str, Bytes]) -> Result[Going, Str] {
-    let mut specs = wish.specs.map(|s| remotes.spec(s))
+    let mut specs = wish.specs.map(|s| refspecs.spec(s))
     // `main` alone and `:main` differ, which a refspec does not show
     let mut bare = wish.specs.map(|s| !s.contains(":"))
     let mut follow = false
     if wish.branches {
-        specs.push(remotes.spec("refs/heads/*:refs/heads/*"))
+        specs.push(refspecs.spec("refs/heads/*:refs/heads/*"))
         bare.push(false)
     }
     if wish.tags {
-        specs.push(remotes.spec("refs/tags/*:refs/tags/*"))
+        specs.push(refspecs.spec("refs/tags/*:refs/tags/*"))
         bare.push(false)
     }
     if specs.is_empty() {
         for e in d.settings {
             if e.section == "remote" && e.name == name && name != "" && e.key == "push" {
-                specs.push(remotes.spec(e.value))
+                specs.push(refspecs.spec(e.value))
                 bare.push(!e.value.contains(":"))
             }
         }
     }
     if specs.is_empty() {
         let own = own_way(d, name, on)?
-        specs.push(remotes.spec(own.0))
+        specs.push(refspecs.spec(own.0))
         bare.push(false)
         follow = own.1
     }
@@ -191,7 +192,7 @@ fn planned(d: stage.Desk, mut r: repo.Repo, wish: Push, name: Str, on: Str, thei
     let there = theirs.map(|t| t.name)
     let none = bytes([])
     let mut moves: List[Move] = []
-    let mut stars: List[remotes.Spec] = []
+    let mut stars: List[refspecs.Spec] = []
     let mut both: Option[Bool] = None
     for (k, s) in specs.with_index() {
         let force = s.force || wish.force
@@ -238,8 +239,8 @@ fn planned(d: stage.Desk, mut r: repo.Repo, wish: Push, name: Str, on: Str, thei
     // the first `*` that a ref fits is the one that counts, and `:` is for the
     // other branches that both have
     for n in names {
-        if let Some(s) = stars.find(|s| remotes.star(s.from, n).is_some()) {
-            let to = if s.to == "" { n } else { s.to.replace("*", remotes.star(s.from, n) ?? "") }
+        if let Some(s) = stars.find(|s| refspecs.star(s.from, n).is_some()) {
+            let to = if s.to == "" { n } else { s.to.replace("*", refspecs.star(s.from, n) ?? "") }
             moves.push(Move { from: n, to: to, old: none, new: mine[n], force: s.force, state: "", forced: false, exact: false })
         } else if let Some(force) = both && n.starts_with("refs/heads/") && known.contains(n) { moves.push(Move { from: n, to: n, old: none, new: mine[n], force: force, state: "", forced: false, exact: false }) }
     }
@@ -300,7 +301,7 @@ fn own_way(d: stage.Desk, name: Str, on: Str) -> Result[(Str, Bool), Str] {
 }
 
 // What is not to go, and why.
-fn judge(mut r: repo.Repo, wish: Push, own: List[remotes.Spec], mine: Map[Str, Bytes], mut moves: List[Move]) -> Result[(), Str] {
+fn judge(mut r: repo.Repo, wish: Push, own: List[refspecs.Spec], mine: Map[Str, Bytes], mut moves: List[Move]) -> Result[(), Str] {
     for i in 0..<moves.len() {
         let m = moves[i]
         if m.new == m.old && !m.new.is_empty() {
@@ -318,7 +319,7 @@ fn judge(mut r: repo.Repo, wish: Push, own: List[remotes.Spec], mine: Map[Str, B
                 if k + 1 < lease.len() { want = r.resolve(lease.slice(k + 1, lease.len()))? }
             } else {
                 for s in own {
-                    if let Some(part) = remotes.star(s.from, m.to) && s.to != "" {
+                    if let Some(part) = refspecs.star(s.from, m.to) && s.to != "" {
                         want = mine.get(s.to.replace("*", part)) ?? bytes([])
                         break
                     }
@@ -371,11 +372,15 @@ fn send(d: stage.Desk, mut r: repo.Repo, line: wire.Line, mut far: wire.Far, the
         wire.say(mut q, "{id(m.old)} {id(m.new)} {m.to}{does}")
     }
     wire.flush(mut q)
+    let mut back: Option[Bytes] = None
     if moves.any(|m| !m.new.is_empty()) {
         let all = new_to(d, mut r, moves.filter(|m| !m.new.is_empty()).map(|m| m.new), there.refs.map(|t| t.id))?
-        q.push_all(packs.make(r.store, all)?)
+        // a large one goes while it is made
+        if all.len() >= 3000 && !far.is_web() {
+            back = Some(line.ask_while(far, "receive-pack", |give| if give(q) { packs.make_parts(r.store, all, give) } else { Ok(()) })?)
+        } else { q.push_all(packs.make(r.store, all)?) }
     }
-    let back = line.ask(mut far, "receive-pack", q, false, false)?
+    let back = if let Some(b) = back { b } else { line.ask(mut far, "receive-pack", q, false, false)? }
     let mut l = wire.lines(back)
     if !far.is_web() {
         // what its refs were comes first
@@ -442,6 +447,8 @@ fn new_to(d: stage.Desk, mut r: repo.Repo, tips: List[Bytes], theirs: List[Bytes
             from.push(c)
         }
     }
+    // with nothing of this there, all of it goes
+    if from.is_empty() { r.store.read_ahead() }
     let mut after: List[packs.Going] = []
     for t in tips {
         let mut id = t
@@ -511,20 +518,47 @@ struct Item {
     id: Bytes,
 }
 
-fn items(mut r: repo.Repo, id: Bytes) -> Result[List[Item], Str] {
-    let b = r.store.read_as(id, 2)?
-    let mut out: List[Item] = []
+// Where an entry starts that is not in both of two trees at the same place,
+// and how much is the same at their ends.
+fn apart(a: Bytes, b: Bytes, wide: Int) -> (Int, Int) {
+    let most = a.len().min(b.len())
+    let mut same = 0
+    while same + 8 <= most && a.i64_le(same) == b.i64_le(same) { same = same + 8 }
+    while same < most && a[same] == b[same] { same = same + 1 }
     let mut i = 0
-    while i < b.len() {
+    while i < same {
+        let next = write.zero(a, i) + 1 + wide
+        if next > same { break }
+        i = next
+    }
+    let mut end = 0
+    while end + 8 <= most - same && a.i64_le(a.len() - end - 8) == b.i64_le(b.len() - end - 8) { end = end + 8 }
+    // the rest has to begin with an entry in both
+    if a.len() - rest(a, i, end, wide) != b.len() - rest(b, i, end, wide) { end = 0 }
+    (i, end)
+}
+
+// Where the first entry starts that is in the last `end` bytes.
+fn rest(b: Bytes, from: Int, end: Int, wide: Int) -> Int {
+    let mut i = from
+    while i < b.len() - end { i = write.zero(b, i) + 1 + wide }
+    i
+}
+
+// The entries of a tree from a place on, up to where the rest is `end` long.
+fn items(b: Bytes, id: Bytes, wide: Int, from: Int = 0, end: Int = 0) -> Result[List[Item], Str] {
+    let mut out: List[Item] = []
+    let mut i = from
+    while i < b.len() - end {
         let mut mode = 0
         while i < b.len() && b[i] != 32 {
             mode = mode << 3 | b[i] & 7
             i = i + 1
         }
         let end = write.zero(b, i)
-        if end + 1 + r.wide > b.len() { return Err("the tree {hex.encode(id)} is damaged") }
-        out.push(Item { kind: mode >> 12, name: b.slice(i + 1, end), id: b.slice(end + 1, end + 1 + r.wide) })
-        i = end + 1 + r.wide
+        if end + 1 + wide > b.len() { return Err("the tree {hex.encode(id)} is damaged") }
+        out.push(Item { kind: mode >> 12, name: b.slice(i + 1, end), id: b.slice(end + 1, end + 1 + wide) })
+        i = end + 1 + wide
     }
     Ok(out)
 }
@@ -538,8 +572,20 @@ fn tree(mut r: repo.Repo, mut p: Pick, id: Bytes, before: List[Bytes]) -> Result
     if !like.is_empty() && !p.goes.contains(like) { p.had[like] = true }
     p.out.push(packs.Going { id: id, like: like })
     let mut olds: List[Map[Bytes, Item]] = []
-    for t in before.distinct() { olds.push(map((items(mut r, t)?).map(|x| (x.name, x)))) }
-    for x in items(mut r, id)? {
+    let b = r.store.read_as(id, 2)?
+    let mut from = 0
+    let mut end = 0
+    for (k, t) in before.distinct().with_index() {
+        let o = r.store.read_as(t, 2)?
+        // what the first one has as well does not go
+        if k == 0 {
+            let same = apart(b, o, r.wide)
+            from = same.0
+            end = same.1
+        }
+        olds.push(map((items(o, t, r.wide, if k == 0 { from } else { 0 }, if k == 0 { end } else { 0 })?).map(|x| (x.name, x))))
+    }
+    for x in items(b, id, r.wide, from, end)? {
         // a submodule is somewhere else
         if x.kind == 14 { continue }
         let mut was: List[Bytes] = []

@@ -543,8 +543,9 @@ pub fn stop(d: stage.Desk, work: Fs) -> Result[(), Str] {
 // Takes the files and the index to a tree, over what is in conflict.
 pub fn back(d: stage.Desk, work: Fs, tree: Bytes) -> Result[(), Str] {
     let paths = (write.files(d.w, tree, d.reader())?).map(|f| f.path)
+    let known = d.index_of()?
     // attributes that only the other side has go before the files are written
-    let torn = (d.index_of()?).files().filter(|f| f.stage > 0 && f.path.ends_with(".gitattributes") && !paths.contains(f.path))
+    let torn = if known.torn { known.files() } else { [] }.filter(|f| f.stage > 0 && f.path.ends_with(".gitattributes") && !paths.contains(f.path))
     let rules = branches.rules_of(d, tree, paths, torn.map(|f| (f.path.slice(0, f.path.len() - 14), "")))?
     turn.back(d.w, branches.tree_of(d, work, rules), tree)
 }

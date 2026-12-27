@@ -7,18 +7,11 @@ use packs
 use places
 use repo
 use settings
+use refspecs
 use stage
 use store
 use wire
 use write
-
-// `+refs/heads/*:refs/remotes/origin/*`
-pub struct Spec {
-    pub force: Bool,
-    pub from: Str,
-    // "" for none
-    pub to: Str,
-}
 
 // What is at the other end.
 pub struct Theirs {
@@ -34,23 +27,6 @@ pub struct Remote {
     // "" for one that is only an address
     pub name: Str,
     pub far: wire.Far,
-}
-
-pub fn spec(text: Str) -> Spec {
-    let force = text.starts_with("+")
-    let t = if force { text.slice(1, text.len()) } else { text }
-    let k = t.index_of(":") ?? t.len()
-    Spec { force: force, from: t.slice(0, k), to: t.slice((k + 1).min(t.len()), t.len()) }
-}
-
-// The part of a name that a `*` stands for, `None` when it does not fit.
-pub fn star(pattern: Str, name: Str) -> Option[Str] {
-    let Some(k) = pattern.index_of("*") else {
-        return if pattern == name { Some("") } else { None }
-    }
-    let (before, after) = (pattern.slice(0, k), pattern.slice(k + 1, pattern.len()))
-    if name.len() < before.len() + after.len() || !name.starts_with(before) || !name.ends_with(after) { return None }
-    Some(name.slice(k, name.len() - after.len()))
 }
 
 pub fn line_to(d: stage.Desk, exec: Exec) -> wire.Line {
@@ -78,19 +54,7 @@ pub fn remote(d: stage.Desk, name: Str, push: Bool) -> Result[Remote, Str] {
         if !name.contains("/") && !name.contains(":") && name != "." && name != ".." { return Err("there is no remote {name}") }
         url = name
     }
-    // an address can be written short, and be another one to push to
-    let mut keys = ["insteadof"]
-    if push && own.is_empty() { keys = ["pushinsteadof", "insteadof"] }
-    for key in keys {
-        let mut best = config.Entry { section: "", name: "", key: "", value: "" }
-        for e in d.settings {
-            if e.section == "url" && e.key == key && url.starts_with(e.value) && e.value.len() > best.value.len() { best = e }
-        }
-        if best.value != "" {
-            url = best.name + url.slice(best.value.len(), url.len())
-            break
-        }
-    }
+    url = refspecs.spelled(d.settings, url, push && own.is_empty())
     let mut far = wire.far(url)?
     if far.is_here() {
         far = far.at_path(places.join(if d.r.at.root == "" { d.r.at.git_path } else { d.r.at.root }, far.path_of()))
@@ -163,8 +127,8 @@ pub fn fetch(d: stage.Desk, exec: Exec, wish: Fetch) -> Result[(Str, Bool), Str]
     let from = remote(d, name, false)?
     let line = line_to(d, exec)
     let mut far = from.far
-    let own = d.settings.filter(|e| e.section == "remote" && e.name == from.name && from.name != "" && e.key == "fetch").map(|e| spec(e.value))
-    let asked = wish.specs.map(|s| spec(s))
+    let own = d.settings.filter(|e| e.section == "remote" && e.name == from.name && from.name != "" && e.key == "fetch").map(|e| refspecs.spec(e.value))
+    let asked = wish.specs.map(|s| refspecs.spec(s))
     if (own + asked).any(|s| s.from.starts_with("^")) { return Err("a refspec that leaves refs out is not known here: use git for it") }
     let tagopt = if from.name == "" { "" } else { config.get(d.settings, "remote", from.name, "tagopt") }
     let every = wish.tags ?? (tagopt == "--tags")
@@ -193,11 +157,11 @@ pub fn fetch(d: stage.Desk, exec: Exec, wish: Fetch) -> Result[(Str, Bool), Str]
         None
     }
     // those that a `*` stands for, or the one
-    let named = |s: Spec, rank: Int| {
+    let named = |s: refspecs.Spec, rank: Int| {
         let mut out: List[Move] = []
         if s.from.contains("*") {
             for t in there.refs {
-                if let Some(part) = star(s.from, t.name) { out.push(Move { from: t.name, to: s.to.replace("*", part), id: t.id, force: s.force || wish.force, rank: rank, late: false, last: false }) }
+                if let Some(part) = refspecs.star(s.from, t.name) { out.push(Move { from: t.name, to: s.to.replace("*", part), id: t.id, force: s.force || wish.force, rank: rank, late: false, last: false }) }
             }
             return Ok(out)
         }
@@ -216,8 +180,8 @@ pub fn fetch(d: stage.Desk, exec: Exec, wish: Fetch) -> Result[(Str, Bool), Str]
                 moves.push({ m with rank: if merge != "" && m.from == merge || merge == "" && k == 0 && !s.from.contains("*") { 0 } else { 1 } })
             }
         }
-        if merge != "" && !moves.any(|m| m.from == merge) { moves = moves + named(spec(merge), 0)? }
-        if own.is_empty() && merge == "" { moves = named(spec("HEAD"), 0)? }
+        if merge != "" && !moves.any(|m| m.from == merge) { moves = moves + named(refspecs.spec(merge), 0)? }
+        if own.is_empty() && merge == "" { moves = named(refspecs.spec("HEAD"), 0)? }
     }
     for s in asked { moves = moves + named(s, 0)? }
     let tags = there.refs.filter(|t| t.name.starts_with("refs/tags/"))
@@ -228,7 +192,7 @@ pub fn fetch(d: stage.Desk, exec: Exec, wish: Fetch) -> Result[(Str, Bool), Str]
         // where the settings have such a one go too
         for m in moves {
             for s in own {
-                if let Some(part) = star(s.from, m.from) && s.to != "" { moves.push(Move { from: m.from, to: s.to.replace("*", part), id: m.id, force: s.force || wish.force, rank: 2, late: false, last: false }) }
+                if let Some(part) = refspecs.star(s.from, m.from) && s.to != "" { moves.push(Move { from: m.from, to: s.to.replace("*", part), id: m.id, force: s.force || wish.force, rank: 2, late: false, last: false }) }
             }
         }
     }
@@ -287,7 +251,7 @@ pub fn fetch(d: stage.Desk, exec: Exec, wish: Fetch) -> Result[(Str, Bool), Str]
         let specs = if asked.is_empty() { own } else { asked }.filter(|s| s.to != "")
         for ref in mine.keys().sort() {
             for s in specs {
-                let Some(part) = star(s.to, ref) else { continue }
+                let Some(part) = refspecs.star(s.to, ref) else { continue }
                 if there.refs.any(|t| t.name == s.from.replace("*", part)) || moves.any(|m| m.to == ref) { continue }
                 if r.at.shared.read(ref).map(|t| t.starts_with("ref: ")) ?? false { continue }
                 write.unset_ref(d.w, ref, mine.get(ref) ?? bytes([]))?
@@ -600,13 +564,22 @@ pub fn get(d: stage.Desk, line: wire.Line, mut far: wire.Far, there: Answer, wan
         for id in haves { wire.say(mut q, "have {hex.encode(id)}\n") }
         wire.say(mut q, "done\n")
     }
-    let (pack, cuts) = pack_in(line.ask(mut far, "upload-pack", q, false, new)?, wide)?
+    // it is read while it still comes
+    let over = shared(false)
+    let ahead: Chan[packs.Reading] = channel(1)
+    let mut answer: Result[Bytes, Str] = Err("")
+    group g {
+        g.go(|| ahead.send(follow(line, d.clock, over, wide)))
+        answer = line.ask(mut far, "upload-pack", q, false, new)
+        over.set(true)
+    }
+    let (pack, cuts) = pack_in(answer?, wide)?
     if pack.is_empty() { return Err("the remote sent nothing") }
     let most = config.get(d.settings, "fetch", "", "unpacklimit").parse_int() ?? (config.get(d.settings, "transfer", "", "unpacklimit").parse_int() ?? 100)
     if whole {
         for id in cuts { ends[id] = true }
     }
-    let t = packs.take(pack, wide, if whole { -1 } else { most - 1 }, ends)?
+    let t = packs.take(pack, wide, if whole { -1 } else { most - 1 }, ends, before: ahead.recv())?
     let came = map(t.ids.map(|id| (id, true)))
     for id in t.needs {
         if !there_is(mut r, id) { return Err("the remote left out {hex.encode(id)}, which what it sent needs; nothing was changed") }
@@ -616,6 +589,43 @@ pub fn get(d: stage.Desk, line: wire.Line, mut far: wire.Far, there: Answer, wan
     }
     packs.keep(t, d.w)?
     Ok(cuts)
+}
+
+// Goes through the pack of an answer that is still being written, until that
+// is `over`. It is only ahead of `packs.take`, which has the last word: where
+// this makes nothing of the answer it stops.
+fn follow(line: wire.Line, clock: Clock, over: Shared[Bool], wide: Int) -> packs.Reading {
+    let mut out = packs.reading()
+    let mut rest = bytes([])
+    let mut at = 0
+    let mut inside = false
+    while true {
+        let last = over.get()
+        let part = line.so_far(at)
+        if part.is_empty() {
+            if last { return out }
+            clock.sleep(2ms)
+            continue
+        }
+        at = at + part.len()
+        rest.push_all(part)
+        let mut l = wire.lines(rest)
+        let mut pack = bytes([])
+        while let Ok(said) = l.next() {
+            match said {
+                Text(b) => {
+                    if b.is_empty() || b[0] != 1 { continue }
+                    inside = inside || b.len() > 4 && b.slice(1, 5).to_str() == "PACK"
+                    if inside { pack.push_all(b.slice(1, b.len())) }
+                },
+                End(_) => {},
+                Over => { break },
+            }
+        }
+        rest = rest.slice(l.at, rest.len())
+        if !pack.is_empty() { out.more(pack, wide) }
+    }
+    out
 }
 
 // The pack in an answer, and the commits it says to be cut off at.

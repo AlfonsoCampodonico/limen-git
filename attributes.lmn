@@ -47,6 +47,21 @@ pub fn open(r: repo.Repo, settings: List[config.Entry], own: Str) -> Attributes 
     Attributes { work: r.work, stored: stored(r), first: lines(own, ""), last: lines(r.at.shared.read("info/attributes") ?? "", ""), folders: map(), auto: auto == "input" || config.yes(auto), windows: config.yes(auto) || eol == "crlf" && auto != "input", settings: settings }
 }
 
+// Whether the index seems to have a `.gitattributes`. It is read a part at a
+// time, each in the memory of the last.
+fn named(git: Fs) -> Bool {
+    let size = 120000
+    let mut at = 0
+    while true {
+        // parts have a little in common
+        let part = git.read_at("index", at, size + 16) ?? bytes([])
+        if part.to_str().contains("ttributes\0") { return true }
+        if part.len() < size + 16 { return false }
+        at = at + size
+    }
+    false
+}
+
 // The `.gitattributes` of the index, read when they are asked for.
 fn stored(r: repo.Repo) -> fn() -> Map[Str, Str] {
     let known: Shared[Option[Map[Str, Str]]] = shared(None)
@@ -55,7 +70,7 @@ fn stored(r: repo.Repo) -> fn() -> Map[Str, Str] {
         let mut out: Map[Str, Str] = map()
         // most have none, which the bytes of the index tell at once; a part
         // of the name can be left out where the file before begins alike
-        if (r.git.read("index") ?? "").contains("ttributes\0") && let Ok(i) = index.read(r.git, r.wide) {
+        if named(r.git) && let Ok(i) = index.read(r.git, r.wide) {
             let had = kept(r)
             for f in i.files() {
                 if f.stage == 0 && (f.path == ".gitattributes" || f.path.ends_with("/.gitattributes")) { out[f.path.slice(0, f.path.len() - 14)] = had(f.id).to_str() }
@@ -98,6 +113,12 @@ pub fn after(r: repo.Repo, settings: List[config.Entry], own: Str, others: Map[S
     }
     for (under, text) in others.entries() { folders[under] = lines(text ?? "", under) }
     { a with stored: if disk { a.stored } else { || map() }, folders: folders }
+}
+
+// Whether some rule speaks of filters, which are what Git LFS goes by.
+pub fn filters(self: Attributes) -> Bool {
+    let of = |all: List[Line]| all.any(|l| l.says.any(|w| w.starts_with("filter=")))
+    of(self.first) || of(self.last) || self.folders.values().any(of)
 }
 
 fn lines(text: Str, under: Str) -> List[Line] {
