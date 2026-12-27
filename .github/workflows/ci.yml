@@ -59,21 +59,21 @@ jobs:
 
       - name: Write as git does
         run: |
-          for seed in 1 2 3 4 5 6 100 101 102 103 200 201 202 203 204 205 300 301 302 303 304 305; do python3 dev/writes.py build/limen-git $seed 50; done
-          for seed in 1 2 3 4 5 6 100 101; do python3 dev/merges.py build/limen-git $seed 40; done
-          for seed in 1 2 3 4 5 6 7 8 9 10 11 12; do python3 dev/picks.py build/limen-git $seed 40; done
+          printf '%s\n' 1 2 3 4 5 6 100 101 102 103 200 201 202 203 204 205 300 301 302 303 304 305 | xargs -P 4 -I SEED python3 dev/writes.py build/limen-git SEED 50
+          printf '%s\n' 1 2 3 4 5 6 100 101 | xargs -P 4 -I SEED python3 dev/merges.py build/limen-git SEED 40
+          printf '%s\n' 1 2 3 4 5 6 7 8 9 10 11 12 | xargs -P 4 -I SEED python3 dev/picks.py build/limen-git SEED 40
           for kind in sha1 sha256; do python3 dev/worktree_writes.py build/limen-git $kind; done
           sh dev/choices_repo.sh build/limen-git
 
       - name: Clone, fetch, pull and push as git does
         run: |
           failed=0
-          for seed in 1 2 3 4; do python3 dev/remotes.py build/limen-git-remote $seed 30 || failed=1; done
-          for seed in 1 2 3 4; do python3 dev/pushes.py build/limen-git-remote $seed 30 || failed=1; done
-          for seed in 5 6; do SSH=1 python3 dev/remotes.py build/limen-git-remote $seed 20 || failed=1; done
-          for seed in 5 6; do SSH=1 python3 dev/pushes.py build/limen-git-remote $seed 20 || failed=1; done
-          for seed in 1 2 3 4 5 6; do python3 dev/clones.py build/limen-git-remote $seed 15 || failed=1; done
-          for seed in 1 2 3 4 5 6; do python3 dev/pulls.py build/limen-git-remote $seed 15 || failed=1; done
+          printf '%s\n' 1 2 3 4 | xargs -P 4 -I SEED python3 dev/remotes.py build/limen-git-remote SEED 30 || failed=1
+          printf '%s\n' 1 2 3 4 | xargs -P 4 -I SEED python3 dev/pushes.py build/limen-git-remote SEED 30 || failed=1
+          printf '%s\n' 5 6 | SSH=1 xargs -P 4 -I SEED python3 dev/remotes.py build/limen-git-remote SEED 20 || failed=1
+          printf '%s\n' 5 6 | SSH=1 xargs -P 4 -I SEED python3 dev/pushes.py build/limen-git-remote SEED 20 || failed=1
+          printf '%s\n' 1 2 3 4 5 6 | xargs -P 4 -I SEED python3 dev/clones.py build/limen-git-remote SEED 15 || failed=1
+          printf '%s\n' 1 2 3 4 5 6 | xargs -P 4 -I SEED python3 dev/pulls.py build/limen-git-remote SEED 15 || failed=1
           python3 dev/clone_cases.py build/limen-git-remote || failed=1
           python3 dev/over_http.py build/limen-git-remote || failed=1
           exit $failed
