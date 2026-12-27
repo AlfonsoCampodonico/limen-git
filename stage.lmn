@@ -220,7 +220,7 @@ fn gather(self: Desk, given: List[Str], known_only: Bool) -> Result[Gathered, St
                 met = true
             }
         }
-        if met || known.files().any(|f| covers(target, f.path)) { continue }
+        if met || !known.under(target).is_empty() { continue }
         let target = bare(target)
         if !r.work.exists(target) && r.work.read_link(target).is_err() { return Err("`{text}` matches no files") }
         // it is there and nobody spoke of it: ignored, or a folder without files
@@ -342,7 +342,6 @@ fn keep(r: repo.Repo, w: write.Where, k: Keeping, todo: List[(Str, Option[change
 // it and what to take out. Whether each of them met a file is in `met`.
 pub fn away(self: Desk, mut r: repo.Repo, known: index.Index, root: Bytes, targets: List[Str], mut met: Map[Str, Bool]) -> Result[(List[write.Put], List[Str]), Str] {
     let staged = changes.staged(mut r, root, known)?
-    let mut files: Option[List[index.Known]] = None
     let mut puts: Map[Str, write.Put] = map()
     let mut drops: Map[Str, Bool] = map()
     for target in targets {
@@ -353,9 +352,7 @@ pub fn away(self: Desk, mut r: repo.Repo, known: index.Index, root: Bytes, targe
             if c.old_mode == 0 { drops[c.path] = true } else { puts[c.path] = write.Put { path: c.path, mode: c.old_mode, id: c.old, seen: write.unseen() } }
         }
         if !known.torn && met.contains(target) { continue }
-        if files.is_none() { files = Some(known.files()) }
-        for f in files ?? [] {
-            if f.stage == 0 && !f.coming && met.contains(target) || !covers(target, f.path) { continue }
+        for f in known.under(target) {
             met[target] = true
             if f.stage == 0 && !f.coming { continue }
             match changes.file_in(mut r, root, f.path)? {

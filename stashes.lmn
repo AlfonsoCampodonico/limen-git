@@ -39,7 +39,7 @@ pub fn push(d: stage.Desk, work: Fs, wish: Push) -> Result[Str, Str] {
     let Some(head) = was.id else { return Err("there is no commit yet to set anything aside from") }
     let last = (r.commit(head)?).tree
     let known = index.read(r.git, r.wide)?
-    if known.files().any(|f| f.stage > 0) { return Err("there are conflicts: put them right and add them first") }
+    if known.torn && known.files().any(|f| f.stage > 0) { return Err("there are conflicts: put them right and add them first") }
     let mut targets: List[Str] = []
     for p in wish.paths { targets.push(d.path_of(p)?) }
     let ours = |path: Str| targets.is_empty() || targets.any(|t| stage.covers(t, path))
@@ -60,7 +60,7 @@ pub fn push(d: stage.Desk, work: Fs, wish: Push) -> Result[Str, Str] {
         }
     }
     for (k, t) in targets.with_index() {
-        if !wish.all && t != "" && !known.files().any(|f| stage.covers(t, f.path)) { return Err("`{wish.paths[k]}` matches no files that git knows") }
+        if !wish.all && t != "" && known.under(t).is_empty() { return Err("`{wish.paths[k]}` matches no files that git knows") }
     }
     // git stops half way, once it is set aside
     for c in if targets.is_empty() { [] } else { changed } {
@@ -101,7 +101,7 @@ pub fn push(d: stage.Desk, work: Fs, wish: Push) -> Result[Str, Str] {
     for path in strange { write.tidy_folders(work, path, d.here()) }
     if targets.is_empty() {
         if wish.all {
-            for path in cleans.find(d, cleans.Wish { folders: true, ignored: "no", nested: false, paths: [] })? {
+            for path in cleans.find(d, cleans.Wish { folders: true, ignored: "no", nested: false, careful: false, unsaid: false, paths: [] })? {
                 if path.ends_with("/") { cleans.empty(work, path.slice(0, path.len() - 1), d.here()) }
             }
         }

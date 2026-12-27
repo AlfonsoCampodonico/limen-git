@@ -945,6 +945,36 @@ pub fn unset_ref(w: Where, full: Str, was: Bytes) -> Result[(), Str] {
     Ok(())
 }
 
+// The ref that another one only points to, or "".
+pub fn points(w: Where, full: Str) -> Str {
+    let text = w.shared.read(full) ?? ""
+    if text.starts_with("ref: ") { text.slice(5, text.len()).trim() } else { "" }
+}
+
+// Removes one that only points to another, and its history.
+pub fn drop_pointer(w: Where, full: Str) -> Result[(), Str] {
+    lock(w.shared, full)?
+    let done = told(w.shared.remove(full), full)
+    unlock(w.shared, full)
+    done?
+    tidy_folders(w.shared, full, top(full))
+    let _ = w.shared.remove("logs/{full}")
+    tidy_folders(w.shared, "logs/{full}", "logs/{top(full)}")
+    Ok(())
+}
+
+// Gives a ref that is at `id` another name, and its history with it.
+pub fn rename_ref(w: Where, from: Str, to: Str, id: Bytes, who: Person, note: Str) -> Result[(), Str] {
+    if (value(w, to)?).is_some() { return Err("there is a {to} already") }
+    let past = w.shared.read("logs/{from}")
+    unset_ref(w, from, id)?
+    set_ref({ w with log: false }, to, None, id, who, note)?
+    let Ok(text) = past else { return Ok(()) }
+    make_folders(w.shared, "logs/{to}")?
+    told(w.shared.write("logs/{to}", text), "logs/{to}")?
+    add_log(w, w.shared, to, Some(id), id, who, note)
+}
+
 // `refs/heads` of `refs/heads/a/b`, which stays when it is empty.
 fn top(full: Str) -> Str { full.split("/").take(2).join("/") }
 
@@ -1224,7 +1254,7 @@ pub fn follow(w: Where, name: Str, remote: Str, theirs: Str) -> Result[(), Str] 
 
 fn escaped(name: Str) -> Str { name.replace("\\", "\\\\").replace("\"", "\\\"") }
 
-fn edit_config(w: Where, change: fn(Str) -> Str) -> Result[(), Str] {
+pub fn edit_config(w: Where, change: fn(Str) -> Str) -> Result[(), Str] {
     let text = w.shared.read("config") ?? ""
     if change(text) == text { return Ok(()) }
     lock(w.shared, "config")?
@@ -1237,8 +1267,66 @@ fn edit_config(w: Where, change: fn(Str) -> Str) -> Result[(), Str] {
     done
 }
 
+// A name or an address as it is written in the settings.
+pub fn quoted(text: Str) -> Str {
+    let t = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t")
+    if text.contains("#") || text.contains(";") || text.starts_with(" ") || text.ends_with(" ") { "\"{t}\"" } else { t }
+}
+
+fn headed(kind: Str, name: Str) -> Str {
+    if name == "" { "[{kind}]" } else { "[{kind} \"{escaped(name)}\"]" }
+}
+
+// Which lines of the settings are in a part, its head too, and which of them
+// say a key.
+fn lines_of(all: List[Str], kind: Str, name: Str, key: Str) -> (List[Int], List[Int]) {
+    let mut own: List[Int] = []
+    let mut said: List[Int] = []
+    let mut inside = false
+    for (i, l) in all.with_index() {
+        let t = l.trim()
+        if t.starts_with("[") {
+            inside = if name == "" { t.to_lower().starts_with(headed(kind, "")) } else { t.starts_with(headed(kind, name)) }
+        }
+        if !inside || t == "" { continue }
+        own.push(i)
+        if t.slice(0, t.index_of("=") ?? t.len()).trim().to_lower() == key.to_lower() { said.push(i) }
+    }
+    (own, said)
+}
+
+// The settings with one more line, after what is said in that part already.
+pub fn add_key(text: Str, kind: Str, name: Str, key: Str, value: Str) -> Str {
+    let line = "\t{key} = {quoted(value)}\n"
+    let mut all = split_inclusive_lines(text)
+    let (own, _) = lines_of(all, kind, name, key)
+    let Some(last) = own.last() else { return "{text}{if text == "" || text.ends_with("\n") { "" } else { "\n" }}{headed(kind, name)}\n{line}" }
+    if !all[last].ends_with("\n") { all[last] = all[last] + "\n" }
+    all[last] = all[last] + line
+    all.join("")
+}
+
+// The settings with another value for a key, where it was said last.
+pub fn set_key(text: Str, kind: Str, name: Str, key: Str, value: Str) -> Str {
+    let mut all = split_inclusive_lines(text)
+    let (_, said) = lines_of(all, kind, name, key)
+    let Some(at) = said.last() else { return add_key(text, kind, name, key, value) }
+    all[at] = "\t{key} = {quoted(value)}\n"
+    all.join("")
+}
+
+// The settings without a key, and without the part it was in when that says
+// nothing else.
+pub fn drop_key(text: Str, kind: Str, name: Str, key: Str) -> Str {
+    let all = split_inclusive_lines(text)
+    let (own, said) = lines_of(all, kind, name, key)
+    if said.is_empty() { return text }
+    let out = if own.all(|i| said.contains(i) || all[i].trim().starts_with("[")) { own } else { said }
+    all.with_index().filter(|l| !out.contains(l.0)).map(|l| l.1).join("")
+}
+
 // The settings with a part `[kind "name"]` called something else, or gone.
-fn section(text: Str, kind: Str, name: Str, new: Option[Str]) -> Str {
+pub fn section(text: Str, kind: Str, name: Str, new: Option[Str]) -> Str {
     let head = "[{kind} \"{escaped(name)}\"]"
     let mut out = ""
     let mut inside = false

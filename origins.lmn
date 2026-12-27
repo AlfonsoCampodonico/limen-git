@@ -1,0 +1,129 @@
+// `remote`: the names of other repositories. Nothing is asked of them.
+use config
+use settings
+use refspecs
+use stage
+use write
+
+// The remotes there are, by name.
+pub fn names(d: stage.Desk) -> List[Str] { d.settings.filter(|e| e.section == "remote" && e.name != "").map(|e| e.name).distinct().sort() }
+
+fn values(d: stage.Desk, name: Str, key: Str) -> List[Str] { d.settings.filter(|e| e.section == "remote" && e.name == name && e.key == key).map(|e| e.value) }
+
+// Where a remote is, to fetch from or to push to, with the short ways to write
+// an address written out.
+pub fn urls(d: stage.Desk, name: Str, push: Bool) -> Result[List[Str], Str] {
+    if !names(d).contains(name) { return Err("there is no remote {name}") }
+    let all = values(d, name, "url")
+    let own = if push { values(d, name, "pushurl") } else { [] }
+    Ok(if !own.is_empty() { own.map(|u| refspecs.spelled(d.settings, u, false)) } else { all.map(|u| refspecs.spelled(d.settings, u, push)) })
+}
+
+// As `git remote -v`.
+pub fn list(d: stage.Desk, long: Bool) -> Result[Str, Str] {
+    let mut out = ""
+    for n in names(d) {
+        if !long {
+            out = out + "{n}\n"
+            continue
+        }
+        for (k, u) in (urls(d, n, false)?).with_index() {
+            if k == 0 { out = out + "{n}\t{u} (fetch)\n" }
+        }
+        for u in urls(d, n, true)? { out = out + "{n}\t{u} (push)\n" }
+    }
+    Ok(out)
+}
+
+pub fn add(d: stage.Desk, name: Str, url: Str, tags: Option[Bool]) -> Result[(), Str] {
+    if !write.is_ref("refs/remotes/{name}/x") || name.contains("\n") { return Err("`{name}` cannot be the name of a remote") }
+    if names(d).contains(name) { return Err("there is a remote {name} already") }
+    write.edit_config(d.w, |text| {
+        let mut t = write.set_key(text, "remote", name, "url", url)
+        t = write.set_key(t, "remote", name, "fetch", "+refs/heads/*:refs/remotes/{name}/*")
+        if let Some(all) = tags {
+            t = write.set_key(t, "remote", name, "tagOpt", if all { "--tags" } else { "--no-tags" })
+        }
+        t
+    })
+}
+
+pub fn set_url(d: stage.Desk, name: Str, url: Str, push: Bool) -> Result[(), Str] {
+    if !names(d).contains(name) { return Err("there is no remote {name}") }
+    let key = if push { "pushurl" } else { "url" }
+    if values(d, name, key).len() > 1 { return Err("{name} has more than one {key}, which is for git to change") }
+    write.edit_config(d.w, |text| write.set_key(text, "remote", name, key, url))
+}
+
+// The refs that a remote's branches are kept in here.
+fn kept(d: stage.Desk, name: Str) -> List[Str] {
+    let to = |n: Str| values(d, n, "fetch").map(|s| refspecs.spec(s).to).filter(|t| t != "")
+    let has = |all: List[Str], ref: Str| all.any(|t| t == ref || refspecs.star(t, ref).is_some())
+    let (mine, others) = (to(name), names(d).filter(|n| n != name).flat_map(to))
+    d.r.refs().keys().filter(|ref| ref.starts_with("refs/remotes/") && has(mine, ref) && !has(others, ref)).sort()
+}
+
+// The branches that follow one, and those that are pushed to it.
+fn followers(d: stage.Desk, name: Str, key: Str) -> List[Str] { d.settings.filter(|e| e.section == "branch" && e.key == key && e.value == name).map(|e| e.name).distinct() }
+
+pub fn drop(d: stage.Desk, name: Str) -> Result[(), Str] {
+    if !names(d).contains(name) { return Err("there is no remote {name}") }
+    let refs = kept(d, name)
+    let (on, to) = (followers(d, name, "remote"), followers(d, name, "pushremote"))
+    let usual = config.get(d.settings, "remote", "", "pushdefault") == name
+    write.edit_config(d.w, |text| {
+        let mut t = text
+        for b in on {
+            for key in ["remote", "merge"] { t = write.drop_key(t, "branch", b, key) }
+        }
+        for b in to { t = write.drop_key(t, "branch", b, "pushremote") }
+        if usual { t = write.drop_key(t, "remote", "", "pushdefault") }
+        write.section(t, "remote", name, None)
+    })?
+    for ref in refs {
+        if write.points(d.w, ref) != "" { write.drop_pointer(d.w, ref)? } else if let Some(id) = d.r.ref(ref) { write.unset_ref(d.w, ref, id)? }
+    }
+    Ok(())
+}
+
+pub fn rename(d: stage.Desk, old: Str, new: Str) -> Result[(), Str] {
+    if !names(d).contains(old) { return Err("there is no remote {old}") }
+    if old == new { return Ok(()) }
+    if names(d).contains(new) { return Err("there is a remote {new} already") }
+    if !write.is_ref("refs/remotes/{new}/x") || new.contains("\n") { return Err("`{new}` cannot be the name of a remote") }
+    let refs = d.r.refs().keys().filter(|ref| ref.starts_with("refs/remotes/{old}/")).sort()
+    let (from, to) = ("refs/remotes/{old}/", "refs/remotes/{new}/")
+    let specs = values(d, old, "fetch")
+    let moved = specs.map(|s| s.replace(":{from}", ":{to}"))
+    let (on, pushed) = (followers(d, old, "remote"), followers(d, old, "pushremote"))
+    let usual = config.get(d.settings, "remote", "", "pushdefault") == old
+    write.edit_config(d.w, |text| {
+        let mut t = write.section(text, "remote", old, Some(new))
+        if moved != specs {
+            t = write.drop_key(t, "remote", new, "fetch")
+            for s in moved { t = write.add_key(t, "remote", new, "fetch", s) }
+        }
+        for b in on { t = write.set_key(t, "branch", b, "remote", new) }
+        for b in pushed { t = write.set_key(t, "branch", b, "pushRemote", new) }
+        if usual { t = write.set_key(t, "remote", "", "pushDefault", new) }
+        t
+    })?
+    if moved == specs { return Ok(()) }
+    let who = settings.anyone(d.settings, d.env, d.clock)
+    let to_there = |ref: Str| to + ref.slice(from.len(), ref.len())
+    let pointers = refs.map(|ref| (ref, write.points(d.w, ref))).filter(|p| p.1 != "")
+    for (ref, _) in pointers { write.drop_pointer(d.w, ref)? }
+    for ref in refs {
+        if pointers.any(|p| p.0 == ref) { continue }
+        if let Some(id) = d.r.ref(ref) { write.rename_ref(d.w, ref, to_there(ref), id, who, "remote: renamed {ref} to {to_there(ref)}")? }
+    }
+    for (ref, at) in pointers {
+        let goal = if at.starts_with(from) { to_there(at) } else { at }
+        let mut id = bytes([])
+        for name in [goal, ref] {
+            if let Some(there) = d.r.ref(name) { id = there }
+        }
+        write.point_ref(d.w, to_there(ref), goal, None, id, who, "remote: renamed {ref} to {to_there(ref)}")?
+    }
+    Ok(())
+}

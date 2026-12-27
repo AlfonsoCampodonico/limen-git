@@ -162,6 +162,20 @@ pub fn resolve(mut self: Repo, text: Str) -> Result[Bytes, Str] {
     while i < b.len() {
         let up = b[i] == 126
         i = i + 1
+        if !up && i < b.len() && b[i] == 123 {
+            // `^{tree}`: what it leads to
+            let to = text.slice(i, i + (text.slice(i, b.len()).index_of("}") ?? -1) + 1)
+            i = i + to.len()
+            id = match to {
+                "" => { return Err("`{text}` names nothing in this repository") },
+                "\{commit\}" => self.peel(id, 1)?,
+                "\{tree\}" => self.peel(id, 2)?,
+                "\{object\}" => id,
+                "\{\}" => self.bare(id)?,
+                _ => { return Err("`^{to}` is not known here") },
+            }
+            continue
+        }
         let from = i
         while i < b.len() && b[i] >= 48 && b[i] <= 57 { i = i + 1 }
         let n = if i == from { 1 } else { text.slice(from, i).parse_int() ?? 1 }
@@ -206,6 +220,17 @@ fn before(self: Repo, name: Str, how: Str) -> Result[Bytes, Str] {
     let at = if n == all.len() { 0 } else { self.wide * 2 + 1 }
     let id = hex.decode(line.slice(at.min(line.len()), (at + self.wide * 2).min(line.len()))) ?? bytes([])
     if id.is_empty() || id.to_list().all(|b| b == 0) { return Err("{full} was moved only {all.len()} times that are known of") }
+    Ok(id)
+}
+
+// What a tag is of, or the object itself.
+fn bare(mut self: Repo, from: Bytes) -> Result[Bytes, Str] {
+    let mut id = from
+    while true {
+        let o = self.store.read(id)?
+        if o.kind != 4 { break }
+        id = store.unhex(o.data, 7, self.wide)
+    }
     Ok(id)
 }
 

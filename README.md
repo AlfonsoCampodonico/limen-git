@@ -82,11 +82,24 @@ Writing, in the same two repositories:
 | `cherry-pick` of 20 | 83 | 233 | 128 | 573 |
 | `revert` of one commit | 19 | 19 | 47 | 57 |
 | `rebase` of 20 commits over 50 | 133 | 408 | 191 | 774 |
+| `rm` of one file | 9 | 8 | 29 | 26 |
+| `rm -r` of a big folder | 222 | 561 | 52 | 133 |
+| `mv` of one file | 8 | 7 | 30 | 24 |
+| `mv` of a big folder | 31 | 91 | 35 | 55 |
+| `clean`, 1,000 files | 24 | 27 | 42 | 44 |
+| `tag` | 3 | 2 | 2 | 2 |
+| `tag -m` | 3 | 2 | 2 | 2 |
+| `show` | 4 | 2 | 5 | 2 |
+| `remote -v` | 3 | 2 | 2 | 1 |
+| `remote rename` | 3 | 2 | 2 | 2 |
+| `init` | 2 | 2 | 2 | 3 |
 | `worktree add` | 192 | 222 | 853 | 1,139 |
 | `worktree remove` | 235 | 346 | 448 | 662 |
 
-What is still slower than git, or no faster, is what touches one file or none: there most
-of the time goes into reading the whole index and writing it again.
+The big folder has 7,586 files in the first and 2,000 in the second. What is
+still slower than git, or no faster, is what touches a few files or none: there most of
+the time goes into reading the whole index and writing it again, or, where it is two or
+three milliseconds, into starting.
 
 Cloning, fetching and pushing limen-lang (26,500 objects), in milliseconds, with git at
 the other end in a folder of the same machine, unless it says GitHub:
@@ -117,7 +130,9 @@ Building it takes Limen 0.9.23 or later.
 ```sh
 sh dev/build.sh            # makes build/limen-git and build/limen-git-remote
 cd SOME/REPO
-limen-git log [-n N] [--oneline] [-p] [COMMIT...]
+limen-git init [-b BRANCH] [--bare] [--object-format=sha256] [FOLDER]
+limen-git log [-n N] [--oneline] [-p | --stat | --name-only | --name-status] [COMMIT...]
+limen-git show [-s | --stat | --name-only | --name-status] [--oneline] [COMMIT | TAG | COMMIT:PATH...]
 limen-git status
 limen-git diff                       # files against the index
 limen-git diff --cached [COMMIT]     # the index against a commit
@@ -134,6 +149,13 @@ limen-git stash list | show [-p] [STASH] | clear
 limen-git stash pop | apply [--index] [STASH]
 limen-git stash drop [STASH]
 limen-git commit -m MESSAGE [-a] [--amend] [--allow-empty] [--no-verify] [--no-gpg-sign]
+limen-git rm [-r] [-f] [-n] [--cached] PATH...
+limen-git mv [-f] [-k] [-n] [-v] PATH... TO
+limen-git clean -f | -n [-d] [-x | -X] [PATH...]
+limen-git tag [-l] [PATTERN...]
+limen-git tag [-f] [-m MESSAGE] NAME [COMMIT] | -d NAME...
+limen-git remote [-v] | add NAME URL | remove NAME | rename OLD NEW
+limen-git remote get-url [--push] [--all] NAME | set-url [--push] NAME URL
 limen-git branch [NAME [COMMIT]] | -d NAME | -D NAME | -m [OLD] NEW
 limen-git switch BRANCH | - | -c NEW [COMMIT] | --detach COMMIT
 limen-git merge [-m MESSAGE] [--no-ff | --ff-only] BRANCH
@@ -155,13 +177,14 @@ limen-git-remote push [-u] [REMOTE [REFSPEC...]] [--force | --force-with-lease[=
 ```
 
 Files that moved are shown as such, as git does; `--no-renames` leaves that
-out in any of them.
+out in any of them. `show` of a merge, and `diff` while there are conflicts,
+print what is in the file as in neither side, as git's combined diff.
 
 Start it anywhere in a repository: in a subfolder, a linked worktree, a
 submodule or a bare repository too.
 
 `limen-git` can write files as git can, and it can neither reach the network nor start a
-program; the system's sandbox holds it to that. `log`, `status`, `diff`,
+program; the system's sandbox holds it to that. `log`, `show`, `status`, `diff`,
 `blame` and `worktree list` give up the right to write before they begin. The others write
 only to the git data of the repository they are for, and to the files of the
 worktree they switch, make or remove. It may use the whole disk because a linked worktree keeps its
@@ -233,6 +256,13 @@ file, and stops where git would lose one: with paths given, when a file is in
 the place of a folder it needs. `reset --keep` and `--merge`, `stash -a`, `-S`,
 `-p` and `stash branch` are left to git.
 
+`rm` and `mv` stop where git would, before anything that is nowhere else is
+lost, and `clean` takes `-f` unless `clean.requireForce` says otherwise. They
+go by paths and folders, not by patterns such as `*.o`. Where a file is gone
+halfway, `mv` puts back what it moved. Left to git are submodules, files added
+with `add -N` in `mv`, `clean -i` and `-e`, tags that are signed, `tag` in
+another order than by name, and `show` of ranges or of some files only.
+
 `merge` puts files together line by line as git does, follows files that one
 side moved, and leaves conflicts in the files and the index the way git does,
 so either can finish it. `commit` without `-m` takes the message of the merge.
@@ -272,9 +302,9 @@ Who makes a commit is read as git reads it: the `GIT_AUTHOR_*` and
 
 ## The same as git
 
-`dev/compare.py` holds it against git. `log`, `log --oneline`, `blame` and
-`status` print the same bytes as `git log`, `git log --oneline`, `git blame`
-and `git status --porcelain`. A diff can be right in more ways than one, and
+`dev/compare.py` holds it against git. `log`, `log --oneline`, `show`, `blame` and
+`status` print the same bytes as `git log`, `git log --oneline`, `git show`,
+`git blame` and `git status --porcelain`. A diff can be right in more ways than one, and
 these are git's too: all 8,014 patches of limen-lang's last 300 commits are the
 same to the byte. `dev/hard_repo.sh` makes a small
 repository of what is awkward to read, in SHA-1 and SHA-256, and
@@ -291,7 +321,8 @@ and stages, unstages, commits, amends, resets, restores, sets aside, makes, rena
 goes between them with git in one and limen-git in the other. After each
 command the files, the index, the status, the commits with their names and the
 history of the branches have to be the same, and `git fsck --strict` has to
-find nothing.
+find nothing. With a seed of 300 and more it is mostly about `rm`, `mv`, `clean`,
+`tag`, `remote` and `show`, and what they print has to be the same too.
 `dev/merges.py` grows branches at random and merges them in both, conflicts and
 all, and asks both who changed the lines. The two differ only where several equal files could be the one that moved,
 and each takes another of them. With a seed of 100 and more both have files
@@ -337,15 +368,18 @@ What it does not do:
 | `merge.lmn` | two changes to one file put together; to copy with `lines.lmn` |
 | `blame.lmn` | who last changed each line; to copy with `lines.lmn` |
 | `stage.lmn`, `branches.lmn`, `merges.lmn`, `worktrees.lmn` | the commands that write |
+| `moves.lmn`, `tags.lmn`, `origins.lmn`, `births.lmn` | `rm` and `mv`, `tag`, `remote`, `init` |
 | `picks.lmn` | `cherry-pick`, `revert` and `rebase` |
-| `undo.lmn`, `stashes.lmn`, `cleans.lmn` | `reset` and `restore`, `stash`, and what git does not know cleared away |
+| `undo.lmn`, `stashes.lmn`, `cleans.lmn` | `reset` and `restore`, `stash`, `clean` |
 | `limen_git_remote.lmn`, `remotes.lmn`, `push.lmn` | `fetch` and `push` |
+| `refspecs.lmn` | how settings write what a remote has and where it is |
 | `clones.lmn`, `pulls.lmn` | `clone` and `pull` |
 | `hooks.lmn` | hooks, and asking Git LFS for files |
 | `wire.lmn` | what is said to a remote, over https, ssh or a folder |
 | `packs.lmn` | packs looked through and put together |
 | `settings.lmn`, `attributes.lmn` | who you are, and what is to be done to a file |
 | `convert.lmn` | line ends, `$Id$` and Git LFS; it uses only Limen's library |
+| `shows.lmn`, `combined.lmn` | commits with what they changed, and what a merge did |
 | `lines.lmn`, `patch.lmn`, `stats.lmn`, `log.lmn` | lines compared, and what is printed |
 
 `ignore.lmn` and the search in `lines.lmn` come from

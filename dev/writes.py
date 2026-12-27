@@ -10,7 +10,8 @@ the files, the index, the status, every commit with its message, the branches,
 their history and the settings, and has git check all of it.
 Nothing outside that folder is touched.
 
-With a seed of 100 and more the files are ones that git changes on the way in
+With a seed of 300 and more most of it is about `rm`, `mv`, `clean`, `tag`,
+`remote` and `show`. With a seed of 100 to 199 the files are ones that git changes on the way in
 and out: line ends, `$Id$`, and Git LFS where that is installed.
 """
 import difflib, hashlib, os, random, shutil, subprocess, sys, tempfile
@@ -22,7 +23,11 @@ rng = random.Random(seed)
 # in every other run most of it is about branches
 branchy = 0.15 if seed % 2 else 0.6
 # from 200 on it is mostly about what is set aside
-stashy = 0.75 if seed >= 200 else 0.2
+stashy = 0.75 if 300 > seed >= 200 else 0.2
+# and from 300 on about all the small commands
+small = 0.7 if seed >= 300 else 0.03
+if seed >= 300:
+    branchy = 0.3
 kind = "sha256" if seed % 3 == 0 else "sha1"
 version = str(2 + seed % 3)
 top = os.path.realpath(tempfile.mkdtemp(prefix="writes"))
@@ -252,7 +257,33 @@ def stashing():
     return ["stash"] + rng.choice([["list"], ["show"] + n, ["show", "-p"] + n, ["pop"], ["pop"], ["pop"] + p, ["pop", "--index"] + p, ["apply"] + n, ["apply", "--index"] + n, ["drop"] + n, ["clear"]])
 
 
+def tidying():
+    """Files that go or move, names for commits, and looks at them."""
+    if changing:
+        return ["tag"]
+    there = files() + known() + ["deep", "a", "b"]
+    some = lambda n: [rng.choice(there + [some_path()]) for _ in range(rng.randint(1, n))]
+    marks = lambda *m: [x for x in m if rng.random() < 0.3]
+    tag, other = rng.sample(["v1", "v1.1", "x/y", "main", "v2", "é", "-x", "a..b"], 2)
+    far, new = rng.sample(["origin", "up", "a/b", "x y", "o"], 2)
+    at = rng.choice(["HEAD", "HEAD~1", "main", "v1", "v2", "one", "nowhere", "HEAD^{tree}"])
+    what = rng.random()
+    if what < 0.2:
+        return ["rm", *marks("-r", "-r", "-f", "--cached", "-n", "-q", "--ignore-unmatch"), "--", *some(3)]
+    if what < 0.4:
+        return ["mv", *marks("-f", "-k", "-n", "-v"), "--", *some(2), rng.choice(["deep", "deep/", "new", "a", "deep/new", "nowhere/", some_path(), "."])]
+    if what < 0.55:
+        return ["clean", *rng.choice([["-f"], ["-f"], ["-n"], [], ["-ff"]]), *marks("-d", "-d", "-q"), *rng.choice([[], ["-x"], ["-X"]]), *rng.choice([[], [], ["--", *some(2)]])]
+    if what < 0.7:
+        return ["tag", *rng.choice([[tag], [tag, at], ["-f", tag], ["-f", tag, at], ["-a", "-m", "Some\n# not this\n\n\nmore ", tag], ["-m", "a", "-m", "b", tag, at], ["-f", "-m", "x", tag], ["-d", tag], ["-d", tag, other], [], ["-l"], ["-l", "v*"], ["-l", "*y", "v?"], ["-l", "[!v]*"], ["-m", "", tag]])]
+    if what < 0.82:
+        return ["remote", *rng.choice([[], ["-v"], ["add", far, "/some where/" + str(n)], ["add", far, "https://example.com/x#y"], ["add", "--no-tags", far, "x"], ["remove", far], ["rename", far, new], ["rename", far, new], ["get-url", far], ["get-url", "--push", far], ["get-url", "--all", far], ["set-url", far, "../b;c"], ["set-url", "--push", far, '"q"\\']])]
+    return ["show", *rng.choice([[], [], ["-s"], ["--stat"], ["--name-only"], ["--name-status"], ["--no-renames"]]), *marks("--oneline"), *rng.choice([[], [at], [at], [at, tag], [tag, "HEAD"], ["HEAD:" + rng.choice(there)], [":" + rng.choice(there)], ["HEAD:"], ["HEAD:./"]])]
+
+
 def command():
+    if rng.random() < small:
+        return tidying()
     if rng.random() < branchy:
         return turning()
     if rng.random() < 0.35:
@@ -343,6 +374,16 @@ for n in range(rounds):
             a = run(mine, *same, sub=sub)
     if (c[0] == "reset" or c[0] == "stash" and "pop" not in c and "apply" not in c) and a.returncode == b.returncode == 0 and a.stdout != b.stdout.replace(b"Refusing to remove current working directory\n", b""):
         a.returncode, a.stderr = 99, a.stdout + b"rather than\n" + b.stdout
+    if c[0] == "mv" and "-n" in c:
+        # what it says on the way
+        b.stdout = b"".join(l for l in b.stdout.splitlines(True) if not l.startswith(b"Checking rename"))
+        if b"there is no folder" in a.stderr and b.returncode == 0:
+            # which git finds out only when it is to do it
+            a.returncode, a.stdout = 0, b.stdout
+    if c[0] == "mv" and coming and "-k" in c:
+        b.stdout = a.stdout
+    if c[0] in ("rm", "mv", "clean", "tag", "remote", "show") and b"o remove current working" not in b.stdout and b"efuse to remove" not in b.stdout and b"Refusing to remove" not in b.stdout and a.returncode == b.returncode == 0 and a.stdout != b.stdout:
+        a.returncode, a.stderr = 99, b"\n".join(l.encode() for l in difflib.unified_diff(b.stdout.decode("utf8", "replace").splitlines(), a.stdout.decode("utf8", "replace").splitlines(), "git", "here", n=1, lineterm=""))[:3000]
     if c == ["branch"] and a.stdout != b.stdout:
         a.returncode, a.stderr = 99, a.stdout + b"rather than\n" + b.stdout
     counts[c[0], b.returncode == 0] = counts.get((c[0], b.returncode == 0), 0) + 1
@@ -352,8 +393,6 @@ for n in range(rounds):
         # git takes a file in conflict for one that another was moved to
         plain = ["--no-renames"] if git(mine, "ls-files", "-u") else []
         for asks, same in (["status", *plain], ["status", "--porcelain", *plain]), (["diff"], ["diff"]):
-            if asks == ["diff"] and git(mine, "ls-files", "-u"):
-                continue
             p, q = run(mine, tool, *asks), run(mine, "git", "--no-optional-locks", *same)
             # this has Git LFS keep what it reads
             run(theirs, "git", "--no-optional-locks", *same)
@@ -384,6 +423,28 @@ for n in range(rounds):
         apart = "git drops a file from the index for one in a folder of that name"
     elif c[0] == "stash" and b"pathspec ':/' did not match" in b.stderr:
         apart = "git sets nothing aside when it knows no files"
+    elif changing and c[0] == "add" and any(p.endswith(".gitattributes") and p not in now for p in knew):
+        apart = "git goes by rules that go with the same command, for some files"
+    elif c[0] == "rm" and any(p[:i] in knew for p in knew for i, x in enumerate(p) if x == "/"):
+        apart = "git knew a file and a folder of one name"
+    elif c[0] in ("rm", "mv") and (b"is in conflict" in a.stderr or b"is a folder now" in a.stderr):
+        apart = "git goes on where a folder is in the place of a file, or a conflict is in the way"
+    elif c[0] == "mv" and any(os.path.islink(os.path.join(theirs, c[-1][:i])) for i, x in enumerate(c[-1]) if x == "/"):
+        apart = "git moves files to beyond a link"
+    elif c[:2] == ["remote", "rename"] and b"root <" in b"".join(state(theirs).values()):
+        apart = "git takes no name from the settings there"
+    elif c[0] == "mv" and b"is in index and no submodule" in b.stderr:
+        apart = "git moves no folder where it knows a file"
+    elif c[0] == "mv" and b"bad source" in b.stderr and a.returncode == 0:
+        apart = "git moves no folder that a file is gone from"
+    elif c[0] == "clean" and sub in knew:
+        apart = "git takes the folder it is in for the file it knows by that name"
+    elif c[0] == "clean" and "-X" in c and "--" in c:
+        apart = "git takes away what only begins with what was named"
+    elif c[0] == "show" and b"names nothing" in a.stderr:
+        apart = "git takes it for a file, whose commits it shows"
+    elif b"is only announced" in a.stderr or c[0] == "mv" and coming and "-k" in c:
+        apart = "this moves nothing that was added with -N"
     elif b"is the folder this was started in" in a.stderr:
         apart = "this keeps the folder it is in"
     elif c[0] == "stash" and b"which is for git to merge" in a.stderr:

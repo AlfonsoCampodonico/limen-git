@@ -3,7 +3,7 @@
 
     python3 dev/compare.py LIMEN_GIT REPO [COMMITS]
 
-`log`, `log --oneline` and `status` must print the same bytes. A diff can be
+`log`, `log --oneline`, `status` and `show` of merges must print the same bytes. A diff can be
 right in more ways than one, so for each file changed in the last COMMITS
 commits (200 unless given) the patch must be git's to the byte or, when it is
 not, lead from the old file to the new one with `git apply`. How many are not
@@ -115,6 +115,15 @@ for how in ([], ["--no-renames"]):
     if head:
         patches("diff --cached" + also, run(tool, "diff", "--cached", *how), run("git", "diff", "--cached", *how), None, None)
 if head:
+    merges = run("git", "log", "--merges", "--format=%H", "-n", commits).decode().split()
+    others = run("git", "log", "--no-merges", "--format=%H", "-n", "30").decode().split()
+    for how in [], ["--no-renames"], ["--name-status"], ["--name-only", "--oneline"], ["--stat"]:
+        # the patches of the others are looked at below
+        for c in merges + (others if how and how != ["--no-renames"] else []):
+            a, b = run(tool, "show", *how, c), run("git", "show", *how, c)
+            if a != b:
+                same(" ".join(["show", *how, c]), a, b)
+    print(f"show: {len(merges)} merges, {len(others)} other commits")
     for l in run("git", "log", "--no-merges", "--format=%H %T %P", "-n", commits).decode().splitlines():
         c = l.split()
         if len(c) < 3:

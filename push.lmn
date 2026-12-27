@@ -7,6 +7,7 @@ use hooks
 use packs
 use remotes
 use repo
+use refspecs
 use stage
 use store
 use wire
@@ -71,7 +72,7 @@ pub fn run(d: stage.Desk, exec: Exec, wish: Push) -> Result[(Str, Str, Str), Str
     // git does too since 2.56
     let same = d.settings.filter(|e| e.section == "remote" && e.key == "url" && e.value == name).map(|e| e.name).distinct()
     let known = if to.name == "" && same.len() == 1 { same[0] } else { to.name }
-    let own = d.settings.filter(|e| e.section == "remote" && e.name == known && known != "" && e.key == "fetch").map(|e| remotes.spec(e.value))
+    let own = d.settings.filter(|e| e.section == "remote" && e.name == known && known != "" && e.key == "fetch").map(|e| refspecs.spec(e.value))
     let plan = planned(d, mut r, wish, name, on, theirs, mine)?
     let mut moves = plan.moves
     judge(mut r, wish, own, mine, mut moves)?
@@ -95,7 +96,7 @@ pub fn run(d: stage.Desk, exec: Exec, wish: Push) -> Result[(Str, Str, Str), Str
         if m.state != "" && m.state != "same" || wish.dry { continue }
         // what is known of the remote here
         for s in own {
-            let Some(part) = remotes.star(s.from, m.to) else { continue }
+            let Some(part) = refspecs.star(s.from, m.to) else { continue }
             let at = s.to.replace("*", part)
             if s.to == "" || !write.is_ref(at) { continue }
             let was = mine.get(at)
@@ -160,29 +161,29 @@ fn meant(names: List[Str], short: Str) -> List[Str] {
 }
 
 fn planned(d: stage.Desk, mut r: repo.Repo, wish: Push, name: Str, on: Str, theirs: List[remotes.Theirs], mine: Map[Str, Bytes]) -> Result[Going, Str] {
-    let mut specs = wish.specs.map(|s| remotes.spec(s))
+    let mut specs = wish.specs.map(|s| refspecs.spec(s))
     // `main` alone and `:main` differ, which a refspec does not show
     let mut bare = wish.specs.map(|s| !s.contains(":"))
     let mut follow = false
     if wish.branches {
-        specs.push(remotes.spec("refs/heads/*:refs/heads/*"))
+        specs.push(refspecs.spec("refs/heads/*:refs/heads/*"))
         bare.push(false)
     }
     if wish.tags {
-        specs.push(remotes.spec("refs/tags/*:refs/tags/*"))
+        specs.push(refspecs.spec("refs/tags/*:refs/tags/*"))
         bare.push(false)
     }
     if specs.is_empty() {
         for e in d.settings {
             if e.section == "remote" && e.name == name && name != "" && e.key == "push" {
-                specs.push(remotes.spec(e.value))
+                specs.push(refspecs.spec(e.value))
                 bare.push(!e.value.contains(":"))
             }
         }
     }
     if specs.is_empty() {
         let own = own_way(d, name, on)?
-        specs.push(remotes.spec(own.0))
+        specs.push(refspecs.spec(own.0))
         bare.push(false)
         follow = own.1
     }
@@ -191,7 +192,7 @@ fn planned(d: stage.Desk, mut r: repo.Repo, wish: Push, name: Str, on: Str, thei
     let there = theirs.map(|t| t.name)
     let none = bytes([])
     let mut moves: List[Move] = []
-    let mut stars: List[remotes.Spec] = []
+    let mut stars: List[refspecs.Spec] = []
     let mut both: Option[Bool] = None
     for (k, s) in specs.with_index() {
         let force = s.force || wish.force
@@ -238,8 +239,8 @@ fn planned(d: stage.Desk, mut r: repo.Repo, wish: Push, name: Str, on: Str, thei
     // the first `*` that a ref fits is the one that counts, and `:` is for the
     // other branches that both have
     for n in names {
-        if let Some(s) = stars.find(|s| remotes.star(s.from, n).is_some()) {
-            let to = if s.to == "" { n } else { s.to.replace("*", remotes.star(s.from, n) ?? "") }
+        if let Some(s) = stars.find(|s| refspecs.star(s.from, n).is_some()) {
+            let to = if s.to == "" { n } else { s.to.replace("*", refspecs.star(s.from, n) ?? "") }
             moves.push(Move { from: n, to: to, old: none, new: mine[n], force: s.force, state: "", forced: false, exact: false })
         } else if let Some(force) = both && n.starts_with("refs/heads/") && known.contains(n) { moves.push(Move { from: n, to: n, old: none, new: mine[n], force: force, state: "", forced: false, exact: false }) }
     }
@@ -300,7 +301,7 @@ fn own_way(d: stage.Desk, name: Str, on: Str) -> Result[(Str, Bool), Str] {
 }
 
 // What is not to go, and why.
-fn judge(mut r: repo.Repo, wish: Push, own: List[remotes.Spec], mine: Map[Str, Bytes], mut moves: List[Move]) -> Result[(), Str] {
+fn judge(mut r: repo.Repo, wish: Push, own: List[refspecs.Spec], mine: Map[Str, Bytes], mut moves: List[Move]) -> Result[(), Str] {
     for i in 0..<moves.len() {
         let m = moves[i]
         if m.new == m.old && !m.new.is_empty() {
@@ -318,7 +319,7 @@ fn judge(mut r: repo.Repo, wish: Push, own: List[remotes.Spec], mine: Map[Str, B
                 if k + 1 < lease.len() { want = r.resolve(lease.slice(k + 1, lease.len()))? }
             } else {
                 for s in own {
-                    if let Some(part) = remotes.star(s.from, m.to) && s.to != "" {
+                    if let Some(part) = refspecs.star(s.from, m.to) && s.to != "" {
                         want = mine.get(s.to.replace("*", part)) ?? bytes([])
                         break
                     }

@@ -1,22 +1,30 @@
 // Some of git's commands, in Limen. dev/build.sh builds it with what it needs:
 // the folder it is started in, the rest of the disk for a repository that is
 // not all there, and the few variables that tell git who a person is.
+use births
 use blames
 use branches
 use changes
+use cleans
+use combined
+use config
 use hex
 use index
 use log
 use merges
+use moves
+use origins
 use patch
 use picks
 use places
 use renames
 use repo
 use settings
+use shows
 use stage
 use stashes
 use stats
+use tags
 use undo
 use worktrees
 
@@ -25,12 +33,13 @@ fn main(root: Root) -> Result[(), Str] {
     let (here, disk) = (root.fs, root.folder("disk"))
     // all but the commands that write have only this
     let reach = places.reach(here.read_only(), disk.read_only())
-    let mut r = repo.open(reach, reach.find(reach.path)?)?
     let rest = args.skip(1)
+    if args.get(0) == Some("init") { return init(root.stdout, places.reach(here, disk), root.env, rest) }
+    let mut r = repo.open(reach, reach.find(reach.path)?)?
     let few = args.get(0) != Some("worktree") && rest.len() <= 8 && (rest.contains("--soft") || !rest.any(|a| a.starts_with("-")))
     let desk = || stage.desk(r, places.reach(here, disk), root.env, root.clock, few: few)
     match args.get(0) ?? "" {
-        "log" => show_log(root.stdout, if rest.contains("-p") { own(r, root.env, soon: true) } else { r }, rest),
+        "log" => show_log(root.stdout, if rest.any(|a| ["-p", "-u", "--patch", "--stat"].contains(a)) { own(r, root.env, soon: true) } else { r }, rest),
         "status" => show_status(root.stdout, own(r, root.env), rest),
         "diff" => show_diff(root.stdout, own(r, root.env), rest),
         "worktree" => match rest.get(0) ?? "" {
@@ -52,6 +61,12 @@ fn main(root: Root) -> Result[(), Str] {
         "cherry-pick" | "revert" => pick(root.stdout, desk()?, places.reach(here, disk), rest, args[0] == "revert"),
         "rebase" => rebase(root.stdout, desk()?, places.reach(here, disk), rest),
         "commit" => commit(root.stdout, desk()?, rest),
+        "show" => show(root.stdout, stage.dressed(r, root.env, settings.read(r, root.env) ?? [], soon: true), rest),
+        "tag" => tag(root.stdout, desk()?, rest),
+        "remote" => remote(root.stdout, desk()?, rest),
+        "rm" => remove(root.stdout, desk()?, places.reach(here, disk), rest),
+        "mv" => move(root.stdout, desk()?, places.reach(here, disk), rest),
+        "clean" => clean(root.stdout, desk()?, places.reach(here, disk), rest),
         "fetch" | "push" => Err("this cannot reach the network: use `limen-git-remote {args[0]}`, which can"),
         _ => Err(usage()),
     }
@@ -65,7 +80,7 @@ fn own(r: repo.Repo, env: Env, soon: Bool = false) -> repo.Repo {
 
 fn usage() -> Str {
     [
-        "usage: limen-git log [-n N] [--oneline] [-p] [COMMIT...]",
+        "usage: limen-git log [-n N] [--oneline] [-p | --stat | --name-only | --name-status] [COMMIT...]",
         "       limen-git status",
         "       limen-git diff [--cached] [COMMIT [COMMIT]]",
         "       limen-git add PATH... | -A | -u",
@@ -83,12 +98,235 @@ fn usage() -> Str {
         "       limen-git rebase [--onto COMMIT] [--force-rebase] [UPSTREAM [BRANCH]]",
         "       limen-git cherry-pick | revert | rebase --continue | --skip | --abort | --quit",
         "       limen-git blame [-L FIRST,LAST] [COMMIT] [--] FILE",
+        "       limen-git show [-s | --stat | --name-only | --name-status] [--oneline] [COMMIT | TAG | COMMIT:PATH...]",
+        "       limen-git tag [-l] [PATTERN...] | [-f] [-m MESSAGE] NAME [COMMIT] | -d NAME...",
+        "       limen-git remote [-v] | add NAME URL | remove NAME | rename OLD NEW",
+        "       limen-git remote get-url [--push] [--all] NAME | set-url [--push] NAME URL",
+        "       limen-git rm [-r] [-f] [-n] [--cached] PATH...",
+        "       limen-git mv [-f] [-k] [-n] [-v] PATH... TO",
+        "       limen-git clean -f | -n [-d] [-x | -X] [PATH...]",
+        "       limen-git init [-b BRANCH] [--bare] [--object-format=sha256] [FOLDER]",
         "       limen-git worktree list [--porcelain]",
         "       limen-git worktree add [-b BRANCH | --detach] [--no-verify] PATH [COMMIT]",
         "       limen-git worktree remove [--force] PATH",
         "       limen-git-remote fetch | push: see `limen-git-remote`",
         "--no-renames goes with the first three",
     ].join("\n")
+}
+
+// The letters of marks written together, as in `-rf`, each on its own.
+fn apart(args: List[Str], letters: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    let mut plain = false
+    for a in args {
+        plain = plain || a == "--"
+        let some = a.len() > 2 && a.starts_with("-") && !a.starts_with("--") && a.slice(1, a.len()).chars().all(|c| letters.contains("{c}"))
+        if some && !plain { out = out + a.slice(1, a.len()).chars().map(|c| "-{c}") } else { out.push(a) }
+    }
+    out
+}
+
+fn init(out: Stdout, reach: places.Reach, env: Env, args: List[Str]) -> Result[(), Str] {
+    let mut wish = births.Wish { folder: "", branch: "", bare: false, sha256: false }
+    let mut quiet = false
+    let mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        i = i + 1
+        match a {
+            "--bare" => { wish.bare = true },
+            "-q" | "--quiet" => { quiet = true },
+            "-b" | "--initial-branch" if i < args.len() => {
+                wish.branch = args[i]
+                i = i + 1
+            },
+            _ if a.starts_with("--initial-branch=") => { wish.branch = a.slice(17, a.len()) },
+            "--object-format=sha256" => { wish.sha256 = true },
+            "--object-format=sha1" => {},
+            _ if a.starts_with("-") => { return Err("init does not know {a}") },
+            _ if wish.folder != "" => { return Err("init takes one folder") },
+            _ => { wish.folder = a },
+        }
+    }
+    let said = births.run(reach, env, wish)?
+    if !quiet { out.print(said) }
+    Ok(())
+}
+
+fn tag(out: Stdout, d: stage.Desk, args: List[Str]) -> Result[(), Str] {
+    let mut wish = tags.Wish { name: "", at: "", message: "", noted: false, force: false, no_sign: false }
+    let mut names: List[Str] = []
+    let mut parts: List[Str] = []
+    let mut how = ""
+    let mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        i = i + 1
+        match a {
+            "-l" | "--list" => { how = "list" },
+            "-d" | "--delete" => { how = "drop" },
+            "-f" | "--force" => { wish.force = true },
+            "-a" | "--annotate" => { wish.noted = true },
+            "--no-sign" => { wish.no_sign = true },
+            "-m" | "-am" | "--message" if i < args.len() => {
+                parts.push(args[i])
+                i = i + 1
+            },
+            _ if a.starts_with("-m") && a.len() > 2 => parts.push(a.slice(2, a.len())),
+            _ if a.starts_with("--message=") => parts.push(a.slice(10, a.len())),
+            _ if a.starts_with("-") => { return Err("tag does not know {a}") },
+            _ => names.push(a),
+        }
+    }
+    if how == "list" || how == "" && names.is_empty() && !wish.noted && parts.is_empty() {
+        out.write(tags.list(d, names)?)
+        return Ok(())
+    }
+    if how == "drop" {
+        let (said, missed) = tags.drop(d, names)?
+        for s in said { out.print(s) }
+        return if missed.is_empty() { Ok(()) } else { Err("there is no tag {missed.join(", nor ")}") }
+    }
+    if names.is_empty() || names.len() > 2 { return Err("tag takes a name, and a commit after it if you want another than HEAD") }
+    if wish.noted && parts.is_empty() { return Err("a tag with a message takes it with -m: this opens no editor") }
+    wish.noted = !parts.is_empty()
+    wish.message = parts.join("\n\n")
+    wish.name = names[0]
+    wish.at = names.get(1) ?? ""
+    let said = tags.make(d, wish)?
+    if said != "" { out.print(said) }
+    Ok(())
+}
+
+fn remote(out: Stdout, d: stage.Desk, args: List[Str]) -> Result[(), Str] {
+    let marks = args.filter(|a| a.starts_with("-"))
+    let names = args.filter(|a| !a.starts_with("-"))
+    let what = names.get(0) ?? ""
+    let rest = names.skip(1)
+    let fine = match what {
+        "" => ["-v", "--verbose"],
+        "get-url" => ["--push", "--all"],
+        "set-url" => ["--push"],
+        "add" => ["--tags", "--no-tags"],
+        _ => [],
+    }
+    if let Some(a) = marks.find(|a| !fine.contains(a)) { return Err("remote {what}{if what == "" { "" } else { " " }}does not know {a}") }
+    match what {
+        "" => out.write(origins.list(d, !marks.is_empty())?),
+        "add" if rest.len() == 2 => {
+            return origins.add(d, rest[0], rest[1], if marks.is_empty() { None } else { Some(marks.last() == Some("--tags")) })
+        },
+        "remove" | "rm" if rest.len() == 1 => { return origins.drop(d, rest[0]) },
+        "rename" if rest.len() == 2 => { return origins.rename(d, rest[0], rest[1]) },
+        "get-url" if rest.len() == 1 => {
+            let all = origins.urls(d, rest[0], marks.contains("--push"))?
+            for u in if marks.contains("--all") { all } else { all.take(1) } { out.print(u) }
+        },
+        "set-url" if rest.len() == 2 => { return origins.set_url(d, rest[0], rest[1], marks.contains("--push")) },
+        _ => { return Err("remote takes add NAME URL, remove NAME, rename OLD NEW, get-url NAME, set-url NAME URL, or -v") },
+    }
+    Ok(())
+}
+
+fn remove(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Result[(), Str] {
+    let mut wish = moves.Remove { paths: [], folders: false, force: false, cached: false, dry: false, lax: false }
+    let mut quiet = false
+    let mut plain = false
+    for a in apart(args, "rfnq") {
+        match a {
+            _ if plain => wish.paths.push(a),
+            "--" => { plain = true },
+            "-r" => { wish.folders = true },
+            "-f" | "--force" => { wish.force = true },
+            "-n" | "--dry-run" => { wish.dry = true },
+            "-q" | "--quiet" => { quiet = true },
+            "--cached" => { wish.cached = true },
+            "--ignore-unmatch" => { wish.lax = true },
+            _ if a.starts_with("-") => { return Err("rm does not know {a}") },
+            _ => wish.paths.push(a),
+        }
+    }
+    if wish.paths.is_empty() { return Err("rm takes the files to remove") }
+    let said = moves.remove(d, reach.folder(d.r.at.root), wish)?
+    if !quiet { out.write(said) }
+    Ok(())
+}
+
+fn move(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Result[(), Str] {
+    let mut wish = moves.Move { from: [], to: "", force: false, lax: false, dry: false, tell: false }
+    let mut names: List[Str] = []
+    let mut plain = false
+    for a in apart(args, "fknv") {
+        match a {
+            _ if plain => names.push(a),
+            "--" => { plain = true },
+            "-f" | "--force" => { wish.force = true },
+            "-k" => { wish.lax = true },
+            "-n" | "--dry-run" => { wish.dry = true },
+            "-v" | "--verbose" => { wish.tell = true },
+            _ if a.starts_with("-") => { return Err("mv does not know {a}") },
+            _ => names.push(a),
+        }
+    }
+    if names.len() < 2 { return Err("mv takes what is to move, and where to") }
+    wish.from = names.take(names.len() - 1)
+    wish.to = names[names.len() - 1]
+    out.write(moves.shift(d, reach.folder(d.r.at.root), wish)?)
+    Ok(())
+}
+
+fn clean(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Result[(), Str] {
+    let mut wish = cleans.Wish { folders: false, ignored: "no", nested: false, careful: true, unsaid: false, paths: [] }
+    let mut force = 0
+    let mut dry = false
+    let mut quiet = false
+    let mut plain = false
+    let mut names: List[Str] = []
+    for a in apart(args, "fndqxX") {
+        match a {
+            _ if plain => names.push(a),
+            "--" => { plain = true },
+            "-f" | "--force" => { force = force + 1 },
+            "-n" | "--dry-run" => { dry = true },
+            "-d" => { wish.folders = true },
+            "-q" | "--quiet" => { quiet = true },
+            "-x" => {
+                wish.ignored = if wish.ignored == "only" { "both" } else { "too" }
+            },
+            "-X" => {
+                wish.ignored = if wish.ignored == "too" { "both" } else { "only" }
+            },
+            _ if a.starts_with("-") => { return Err("clean does not know {a}") },
+            _ => names.push(a),
+        }
+    }
+    if wish.ignored == "both" { return Err("clean takes -x or -X, not both") }
+    let must = config.get(d.settings, "clean", "", "requireforce")
+    if force == 0 && !dry && (must == "" || config.yes(must)) { return Err("clean takes files away for good: say -f to do it, or -n to see which") }
+    if names.is_empty() {
+        names = ["."]
+        wish.unsaid = true
+    }
+    for n in names { wish.paths.push(d.path_of(n)?) }
+    wish.nested = force > 1
+    let here = d.here()
+    let work = reach.folder(d.r.at.root)
+    let all = cleans.apart(work, here, cleans.find(d, wish)?)
+    if !dry { cleans.away(d, work, all)? }
+    if !quiet { out.write(all.map(|p| "{if dry { "Would remove" } else { "Removing" }} {patch.quoted("", seen_from(here, p))}\n").join("")) }
+    Ok(())
+}
+
+// A path as it is from a folder.
+fn seen_from(here: Str, path: Str) -> Str {
+    let mut up = ""
+    let mut at = here
+    while at != "" && !path.starts_with("{at}/") {
+        up = "../{up}"
+        at = at.slice(0, at.last_index_of("/") ?? 0)
+    }
+    let rest = if at == "" { path } else { path.slice(at.len() + 1, path.len()) }
+    if up + rest == "" { "./" } else { up + rest }
 }
 
 fn add(d: stage.Desk, args: List[Str]) -> Result[(), Str] {
@@ -175,7 +413,7 @@ fn reset(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Re
     if !plain {
         for p in paths {
             let at = d.path_of(p)?
-            if at != "" && !d.r.work.exists(at) && d.r.work.read_link(at).is_err() && !(d.index_of()?).files().any(|f| stage.covers(at, f.path)) { return Err("`{p}` is neither a commit nor a file here") }
+            if at != "" && !d.r.work.exists(at) && d.r.work.read_link(at).is_err() && (d.index_of()?).under(at).is_empty() { return Err("`{p}` is neither a commit nor a file here") }
         }
     }
     d.unstage(paths, tree, strict: false)?
@@ -475,12 +713,42 @@ fn commit(out: Stdout, d: stage.Desk, args: List[Str]) -> Result[(), Str] {
     Ok(())
 }
 
+// Whether a mark is one that says how to show commits, and then what it says.
+fn marked(a: Str, mut how: shows.How) -> Bool {
+    match a {
+        "-p" | "-u" | "--patch" => { how.what = "patch" },
+        "-s" | "--no-patch" => { how.what = "" },
+        "--stat" => { how.what = "stat" },
+        "--name-only" => { how.what = "names" },
+        "--name-status" => { how.what = "states" },
+        "--no-renames" => { how.moves = false },
+        "--oneline" => { how.short = true },
+        _ => { return false },
+    }
+    true
+}
+
+fn show(out: Stdout, r: repo.Repo, args: List[Str]) -> Result[(), Str] {
+    let mut r = r
+    let mut how = shows.How { short: false, what: "patch", moves: true, merges: true }
+    let mut names: List[Str] = []
+    for a in args {
+        if a == "--" { return Err("show takes no files on their own: name them as COMMIT:PATH") }
+        if marked(a, mut how) { continue }
+        if a.starts_with("-") { return Err("show does not know {a}") }
+        names.push(a)
+    }
+    let own = "{r.at.root}/"
+    let at = "{r.reach.path}/"
+    let here = if r.at.root != "" && at.len() > own.len() && at.starts_with(own) { at.slice(own.len(), at.len() - 1) } else { "" }
+    if names.is_empty() { names = ["HEAD"] }
+    shows.write(mut r, names, here, how, |t| out.write(t))
+}
+
 fn show_log(out: Stdout, r: repo.Repo, args: List[Str]) -> Result[(), Str] {
     let mut r = r
     let mut most = 0x7fff_ffff_ffff
-    let mut short = false
-    let mut patches = false
-    let mut moves = true
+    let mut how = shows.How { short: false, what: "", moves: true, merges: false }
     let mut from: List[Bytes] = []
     let mut i = 0
     while i < args.len() {
@@ -491,12 +759,7 @@ fn show_log(out: Stdout, r: repo.Repo, args: List[Str]) -> Result[(), Str] {
             i = i + 1
         } else if a.starts_with("-n") {
             most = a.slice(2, a.len()).parse_int() ?? 0
-        } else if a == "-p" {
-            patches = true
-        } else if a == "--no-renames" {
-            moves = false
-        } else if a == "--oneline" {
-            short = true
+        } else if marked(a, mut how) {
         } else if a.starts_with("-") && a.slice(1, a.len()).parse_int().is_some() {
             most = a.slice(1, a.len()).parse_int() ?? 0
         } else if a.starts_with("-") {
@@ -511,7 +774,8 @@ fn show_log(out: Stdout, r: repo.Repo, args: List[Str]) -> Result[(), Str] {
         from.push(h)
     }
     let ends = r.shallow()
-    if (patches || short) && most > 16 { r.store.warm() }
+    let patches = how.what != ""
+    if (patches || how.short) && most > 16 { r.store.warm() }
     let mut w = r.walk(from)?
     // commits are written by several tasks at once, a batch at a time: small
     // ones first, for whoever reads only the start
@@ -530,14 +794,14 @@ fn show_log(out: Stdout, r: repo.Repo, args: List[Str]) -> Result[(), Str] {
         let start = first
         if batch.len() <= if patches { 1 } else { 64 } {
             // not worth starting tasks for
-            out.write((write_commits(shared, batch, short, patches, moves, start)?).to_str())
+            out.write((shows.commits(shared, batch, how, start)?).to_str())
             first = false
             size = 512
             continue
         }
         let texts = group g {
             for (k, piece) in batch.chunks(((batch.len() + 15) / 16).max(16)).with_index() {
-                g.go(|| write_commits(shared, piece, short, patches, moves, start && k == 0))
+                g.go(|| shows.commits(shared, piece, how, start && k == 0))
             }
         }
         for t in texts { out.write((t?).to_str()) }
@@ -545,32 +809,6 @@ fn show_log(out: Stdout, r: repo.Repo, args: List[Str]) -> Result[(), Str] {
         size = (size * 8).min(if patches { 1024 } else { 8192 })
     }
     Ok(())
-}
-
-fn write_commits(shared: repo.Repo, commits: List[repo.Commit], short: Bool, patches: Bool, moves: Bool, first: Bool) -> Result[Bytes, Str] {
-    let mut r = shared.fork()
-    let mut text = bytes([])
-    for (i, c) in commits.with_index() {
-        if short {
-            let name = r.store.brief(c.id)
-            log.write_line(mut text, c, name)
-        } else {
-            if i > 0 || !first { text.push(10) }
-            let mut brief: List[Str] = []
-            if c.parents.len() > 1 {
-                for p in c.parents { brief.push(r.store.brief(p)) }
-            }
-            log.write(mut text, c, brief)
-        }
-        if patches && c.parents.len() < 2 {
-            let before = if c.parents.is_empty() { bytes([]) } else { (r.commit(c.parents[0])?).tree }
-            let found = changes.shown(r, changes.trees(mut r, before, c.tree)?)
-            let all = if moves { renames.find(mut r, found, false)? } else { found }
-            if !all.is_empty() && !short { text.push(10) }
-            for x in all { patch.write(mut text, mut r, x, false)? }
-        }
-    }
-    Ok(text)
 }
 
 // As `git status --porcelain`.
@@ -648,6 +886,7 @@ fn show_diff(out: Stdout, r: repo.Repo, args: List[Str]) -> Result[(), Str] {
     }
     let mut all: List[changes.Change] = []
     let mut disk = false
+    let mut sides: List[index.Known] = []
     if of.len() == 2 && !cached {
         all = changes.trees(mut r, of[0], of[1])?
     } else if cached && of.len() < 2 {
@@ -659,12 +898,23 @@ fn show_diff(out: Stdout, r: repo.Repo, args: List[Str]) -> Result[(), Str] {
         let known = index.read(r.git, r.wide)?
         all = (changes.disk(r, known, false)?).changed
         disk = true
+        if known.torn { sides = known.files().filter(|f| f.stage != 0) }
     } else {
         return Err("diff takes --cached with a commit or none, two commits, or nothing")
     }
     all = changes.shown(r, all)
     if !all.is_empty() { r.store.warm() }
     if moves { all = renames.find(mut r, all, disk)? }
+    // conflicts come first, as git has it
+    if !sides.is_empty() {
+        let mut text = bytes([])
+        let mut others: List[changes.Change] = []
+        for c in all {
+            if c.how.len() == 2 && let Some(j) = combined.torn(r, c.path, sides) { combined.write(mut text, mut r, j, disk: true)? } else { others.push(c) }
+        }
+        out.write(text.to_str())
+        all = others
+    }
     // a batch of files at a time, by several tasks at once
     for batch in all.chunks(1024) {
         let shared = r

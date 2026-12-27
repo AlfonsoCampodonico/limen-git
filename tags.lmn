@@ -1,0 +1,123 @@
+// `tag`: names for commits that stay where they are.
+use config
+use hex
+use repo
+use settings
+use stage
+use write
+
+pub struct Wish {
+    pub name: Str,
+    // "" for HEAD
+    pub at: Str,
+    // with a message it is an object of its own
+    pub message: Str,
+    pub noted: Bool,
+    pub force: Bool,
+    pub no_sign: Bool,
+}
+
+// The names of all of them, or of those that fit one of some patterns.
+pub fn list(d: stage.Desk, patterns: List[Str]) -> Result[Str, Str] {
+    let sort = config.get(d.settings, "tag", "", "sort")
+    if sort != "" && sort != "refname" { return Err("tag.sort is `{sort}`, which is for git to do") }
+    let mut all = d.r.refs().keys().filter(|n| n.starts_with("refs/tags/")).map(|n| n.slice(10, n.len())).sort()
+    if !patterns.is_empty() { all = all.filter(|n| patterns.any(|p| fits(p.to_bytes(), 0, n.to_bytes(), 0))) }
+    Ok(all.map(|n| "{n}\n").join(""))
+}
+
+// Whether a name is one that signs stand for: here `*` is any part of it.
+fn fits(sign: Bytes, at: Int, s: Bytes, from: Int) -> Bool {
+    let mut i = at
+    let mut j = from
+    while i < sign.len() {
+        if sign[i] == 42 {
+            for k in j..<s.len() + 1 {
+                if fits(sign, i + 1, s, k) { return true }
+            }
+            return false
+        }
+        if j >= s.len() { return false }
+        if sign[i] == 91 {
+            let (ok, end) = one_of(sign, i, s[j])
+            if !ok { return false }
+            i = end
+        } else if sign[i] != 63 {
+            if sign[i] == 92 && i + 1 < sign.len() { i = i + 1 }
+            if sign[i] != s[j] { return false }
+        }
+        i = i + 1
+        j = j + 1
+    }
+    j == s.len()
+}
+
+// Whether `[...]` has the byte, and where its `]` is.
+fn one_of(sign: Bytes, at: Int, c: Int) -> (Bool, Int) {
+    let mut i = at + 1
+    let not = i < sign.len() && (sign[i] == 33 || sign[i] == 94)
+    if not { i = i + 1 }
+    let first = i
+    let mut found = false
+    while i < sign.len() && (sign[i] != 93 || i == first) {
+        if i + 2 < sign.len() && sign[i + 1] == 45 && sign[i + 2] != 93 {
+            found = found || c >= sign[i] && c <= sign[i + 2]
+            i = i + 3
+        } else {
+            found = found || c == sign[i]
+            i = i + 1
+        }
+    }
+    (i < sign.len() && found != not, i)
+}
+
+// Makes one, and gives what git says of it.
+pub fn make(d: stage.Desk, wish: Wish) -> Result[Str, Str] {
+    let mut r = d.r
+    let full = "refs/tags/{wish.name}"
+    if !write.is_ref(full) || wish.name.starts_with("-") || wish.name == "HEAD" { return Err("`{wish.name}` cannot be the name of a tag") }
+    let set = config.get(d.settings, "tag", "", "gpgsign")
+    if !wish.no_sign && config.yes(set) { return Err("git would sign this tag, and this does not: use git, or --no-sign to go without") }
+    if wish.noted && !wish.no_sign && config.yes(config.get(d.settings, "tag", "", "forcesignannotated")) { return Err("git would sign this tag, and this does not: use git, or --no-sign to go without") }
+    let to = r.resolve(if wish.at == "" { "HEAD" } else { wish.at }).map_error(|e| if wish.at == "" { "there is no commit yet to tag" } else { e })?
+    let was = r.ref(full)
+    if was.is_some() && !wish.force { return Err("there is a tag {wish.name} already") }
+    let mut id = to
+    if wish.noted {
+        // lines that begin with a # are notes to who writes it
+        let message = write.tidy(wish.message.split("\n").filter(|l| !l.starts_with("#")).join("\n"))
+        if message == "" && wish.message.trim() != "" { return Err("nothing is left of the message without its comments") }
+        let kind = ["commit", "tree", "blob", "tag"][(r.store.read(to)?).kind - 1]
+        let who = settings.person(d.settings, d.env, d.clock, "committer")?
+        id = write.object(d.w, "tag", "object {hex.encode(to)}\ntype {kind}\ntag {wish.name}\ntagger {who.line()}\n\n{message}".to_bytes())?
+    }
+    if was != Some(id) { write.set_ref(d.w, full, was, id, settings.anyone(d.settings, d.env, d.clock), "")? }
+    Ok(if let Some(w) = was && w != id { "Updated tag '{wish.name}' (was {r.store.brief(w)})" } else { "" })
+}
+
+// Removes some, and gives what git says, and which are not there.
+pub fn drop(d: stage.Desk, names: List[Str]) -> Result[(List[Str], List[Str]), Str] {
+    let mut r = d.r
+    let mut said: List[Str] = []
+    let mut missed: List[Str] = []
+    for n in names {
+        let Some(id) = r.ref("refs/tags/{n}") else {
+            missed.push(n)
+            continue
+        }
+        write.unset_ref(d.w, "refs/tags/{n}", id)?
+        said.push("Deleted tag '{n}' (was {r.store.brief(id)})")
+    }
+    Ok((said, missed))
+}
+
+test "patterns" for (sign, name, want) in [
+    ("v*", "v1.0", true),
+    ("v*", "a/v1", false),
+    ("*", "a/v1", true),
+    ("v?.[0-3]", "v1.2", true),
+    ("v?.[!0-3]", "v1.2", false),
+    ("v\\*", "v1", false),
+] {
+    assert_eq(fits(sign.to_bytes(), 0, name.to_bytes(), 0), want)
+}

@@ -201,9 +201,28 @@ pub fn files(self: Index) -> List[Known] {
     let parts = group g {
         for piece in self.pieces { g.go(|| self.some(piece)) }
     }
-    let mut all: List[Known] = []
-    for part in parts { all = all + part }
-    all
+    parts.flat_map(|p| p)
+}
+
+// The files at a path and under it, in the order of paths: "" is all of them,
+// and one that ends in a slash only what is under it.
+pub fn under(self: Index, target: Str) -> List[Known] {
+    if target == "" { return self.files() }
+    let folder = if target.ends_with("/") { target } else { "{target}/" }
+    // what sorts right after all that is in the folder
+    let end = "{folder.slice(0, folder.len() - 1)}0"
+    let mut out: List[Known] = []
+    let first = (self.pieces.partition_point(|p| self.path_of(p.at) < target) - 1).max(0)
+    for piece in self.pieces.skip(first) {
+        let mut at = piece.at
+        if self.path_of(at) >= end { break }
+        for _ in 0..<piece.count {
+            let path = self.path_of(at)
+            if path == target || path.starts_with(folder) { out.push(self.entry(at).0) }
+            at = self.path(at).2
+        }
+    }
+    out
 }
 
 pub fn some(self: Index, piece: Piece) -> List[Known] {

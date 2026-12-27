@@ -119,5 +119,28 @@ for source in sys.argv[2:]:
         row("`revert` of one commit", front, ["revert", "--no-gpg-sign", "HEAD~3"], ["revert", "--no-edit", "HEAD~3"], 7)
         row("`rebase` of 20 commits over 50", lambda: (front(), git("switch", "-q", "many"), git("reset", "-q", "--hard", "all"), git("status")), ["rebase", "--no-gpg-sign", "front"], ["rebase", "-q", "front"], 5)
         git("switch", "-q", "front")
+        # the top folder with the most files
+        tops = [p.split("/")[0] for p in plain if "/" in p]
+        up = max(sorted(set(tops)), key=tops.count)
+        row("`rm` of one file", front, ["rm", plain[0]], ["rm", plain[0]], 7)
+        row("`rm -r` of a big folder", front, ["rm", "-r", up], ["rm", "-r", up], 5)
+        row("`mv` of one file", front, ["mv", plain[0], "moved"], ["mv", plain[0], "moved"], 7)
+        row("`mv` of a big folder", front, ["mv", up, "moved"], ["mv", up, "moved"], 5)
+
+        def strange():
+            front()
+            for p in plain[:: max(1, len(plain) // 1000)][:1000]:
+                with open(f"{repo}/{p}.new", "w") as f:
+                    f.write("new")
+        row("`clean`, 1,000 files", strange, ["clean", "-fd"], ["clean", "-fdq"], 5)
+        front()
+        row("`tag`", lambda: git("tag", "-f", "x"), ["tag", "-f", "new"], ["tag", "-f", "new"], 7)
+        row("`tag -m`", lambda: git("tag", "-f", "x"), ["tag", "-f", "-m", "x", "new"], ["tag", "-f", "-m", "x", "new"], 7)
+        row("`show`", lambda: None, ["show"], ["show"], 7)
+        row("`remote -v`", lambda: None, ["remote", "-v"], ["remote", "-v"], 7)
+        row("`remote rename`", lambda: (subprocess.run([*quiet, "remote", "remove", "away"], cwd=repo, stderr=subprocess.DEVNULL), git("remote", "add", "far", "/x")), ["remote", "rename", "far", "away"], ["remote", "rename", "far", "away"], 7)
+        shutil.rmtree(side, ignore_errors=True)
+        row("`init`", lambda: shutil.rmtree(side, ignore_errors=True), ["init", side], ["init", side], 7)
+        shutil.rmtree(side, ignore_errors=True)
         row("`worktree add`", no_tree, ["worktree", "add", "--detach", side], ["worktree", "add", "-q", "--detach", side], 3)
         row("`worktree remove`", tree, ["worktree", "remove", side], ["worktree", "remove", side], 3)

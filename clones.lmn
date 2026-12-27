@@ -1,5 +1,6 @@
 // `clone`: a new repository with all that another has. What git copies from
 // its templates beside what is needed, hooks that do nothing, is left out.
+use births
 use branches
 use config
 use hex
@@ -122,43 +123,12 @@ struct After {
     note: Str,
 }
 
-// The settings a new repository begins with, which say what this disk can do.
-fn first_config(git: Fs, bare: Bool, wide: Int) -> Result[Str, Str] {
-    let probe = "limen_probe"
-    write.told(git.write(probe, ""), probe)?
-    let mut modes = git.set_executable(probe, true).is_ok()
-    let is = |fs: Fs| (path.items(fs, "", only: Some([probe])) ?? []).any(|i| i.is_executable)
-    modes = modes && is(git) && git.set_executable(probe, false).is_ok() && !is(git)
-    let folds = git.exists("LIMEN_PROBE")
-    write.told(git.remove(probe), probe)?
-    // a disk of a Mac takes one letter for the same letter and its accent
-    let (one, two) = ("limen_\u{c4}", "limen_A\u{308}")
-    write.told(git.write(one, ""), one)?
-    let joins = git.exists(two)
-    write.told(git.remove(one), one)?
-    let mut out = "[core]\n\trepositoryformatversion = {if wide == 32 { 1 } else { 0 }}\n\tfilemode = {modes}\n\tbare = {bare}\n"
-    if !bare { out = out + "\tlogallrefupdates = true\n" }
-    if folds { out = out + "\tignorecase = true\n" }
-    if joins { out = out + "\tprecomposeunicode = true\n" }
-    if wide == 32 { out = out + "[extensions]\n\tobjectformat = sha256\n" }
-    Ok(out)
-}
-
-// A name or an address as it is written in the settings.
-fn quoted(text: Str) -> Str {
-    let t = text.replace("\\", "\\\\").replace("\"", "\\\"")
-    if text.contains("#") || text.contains(";") || text.starts_with(" ") || text.ends_with(" ") { "\"{t}\"" } else { t }
-}
-
 fn fill(to: Fs, path: Str, reach: places.Reach, exec: Exec, env: Env, clock: Clock, wish: Wish) -> Result[After, Str] {
     let git = if wish.bare { to } else { to.under(".git") }
-    let own = if wish.bare { "" } else { ".git/" }
-    for folder in ["objects/pack", "objects/info", "refs/heads", "refs/tags", "info", "hooks"] { write.make_folders(to, "{own}{folder}/x")? }
-    write.told(git.write("HEAD", "ref: refs/heads/main\n"), "HEAD")?
-    write.told(git.write("info/exclude", "# What git is to leave alone in this clone only, as in a .gitignore.\n"), "info/exclude")?
-    write.told(git.write("description", "Unnamed repository; edit this file 'description' to name the repository.\n"), "description")?
+    if !wish.bare { write.make_folders(to, ".git/x")? }
+    births.bones(git)?
     let mut wide = 20
-    let mut core = first_config(git, wish.bare, wide)?
+    let mut core = births.first_config(git, wish.bare, wide)?
     write.told(git.write("config", core), "config")?
     let open = || {
         let there = places.reach(to, reach.folder("/"))
@@ -189,7 +159,7 @@ fn fill(to: Fs, path: Str, reach: places.Reach, exec: Exec, env: Env, clock: Clo
     let mut asked = remotes.ask_refs(line, mut far, "upload-pack", starts, wide)
     if asked == Err(remotes.other_names()) {
         wide = 32
-        core = core.replace(first_config(git, wish.bare, 20)?, first_config(git, wish.bare, wide)?)
+        core = core.replace(births.first_config(git, wish.bare, 20)?, births.first_config(git, wish.bare, wide)?)
         write.told(git.write("config", core), "config")?
         d = open()?
         asked = remotes.ask_refs(line, mut far, "upload-pack", starts, wide)
@@ -234,7 +204,7 @@ fn fill(to: Fs, path: Str, reach: places.Reach, exec: Exec, env: Env, clock: Clo
     let spec = if wish.bare && !single { "" } else if !single { "+refs/heads/*:{under}*" } else if let Some(t) = on {
         if t.name.starts_with("refs/tags/") { "+{t.name}:{t.name}" } else { "+{t.name}:{under}{remotes.short(t.name)}" }
     } else { "" }
-    let mut text = "{core}[remote \"{quoted_name(name)}\"]\n\turl = {quoted(wish.from)}\n"
+    let mut text = "{core}[remote \"{quoted_name(name)}\"]\n\turl = {write.quoted(wish.from)}\n"
     if spec != "" && !wish.bare { text = "{text}\tfetch = {spec}\n" }
     if wish.no_tags { text = "{text}\ttagOpt = --no-tags\n" }
     write.told(git.write("config", text), "config")?

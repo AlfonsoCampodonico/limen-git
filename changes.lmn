@@ -182,12 +182,10 @@ pub fn at_paths(mut r: repo.Repo, root: Bytes, paths: List[Str]) -> Result[Map[S
 }
 
 fn find_in(mut r: repo.Repo, id: Bytes, under: Str, paths: List[Str], mut out: Map[Str, (Int, Bytes)]) -> Result[(), Str] {
-    let mut below: Map[Str, List[Str]] = map()
-    for p in paths {
+    let below = paths.group_by(|p| {
         let rest = p.slice(under.len(), p.len())
-        let name = rest.slice(0, rest.index_of("/") ?? rest.len())
-        below[name] = (below.get(name) ?? []) + [p]
-    }
+        rest.slice(0, rest.index_of("/") ?? rest.len())
+    })
     let mut c = cursor(mut r, id)?
     while c.mode != 0 {
         if let Some(some) = below.get(c.name()) {
@@ -560,16 +558,16 @@ fn holds(work: Fs, under: Str, rules: ignore.Rules) -> Bool {
 }
 
 // A folder of a piece, before it is looked at.
-struct Folder {
+pub struct Folder {
     // its path, "" or ending in a slash, is what a path in the index has here
-    from: Int,
-    to: Int,
+    pub from: Int,
+    pub to: Int,
     // the entries of its files, and their names
     files: List[Int],
-    names: List[Str],
+    pub names: List[Str],
     // the folders in it, and their names
     inner: List[Int],
-    inner_names: List[Str],
+    pub inner_names: List[Str],
 }
 
 fn starts(b: Bytes, folder: Folder, from: Int, to: Int) -> Bool {
@@ -593,7 +591,7 @@ fn on_the_way(index: index.Index) -> List[Str] {
     out.keys()
 }
 
-fn folders_of(index: index.Index, piece: index.Piece) -> List[Folder] {
+pub fn folders_of(index: index.Index, piece: index.Piece) -> List[Folder] {
     let b = index.data
     let mut out = [Folder { from: 0, to: 0, files: [], names: [], inner: [], inner_names: [] }]
     // the folders on the way to the file, the outermost first
