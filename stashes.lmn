@@ -64,8 +64,9 @@ pub fn push(d: stage.Desk, work: Fs, wish: Push) -> Result[Str, Str] {
     }
     // git stops half way, once it is set aside
     for c in if targets.is_empty() { [] } else { changed } {
-        if c.how != "D" { continue }
-        if let Some((k, _)) = write.ends(c.path).find(|e| r.work.exists(c.path.slice(0, e.0)) && !r.work.is_dir(c.path.slice(0, e.0))) { return Err("{c.path.slice(0, k)} is a file now, where {c.path} has to go: move it away first") }
+        if c.how != "D" || (changes.file_in(mut r, last, c.path)?).is_none() { continue }
+        if !wish.all && r.work.is_dir(c.path) && r.work.read_link(c.path).is_err() && !(changes.fresh(r, c.path)? ?? []).is_empty() { return Err("{c.path} is a folder now, with files in it that git does not know: move them away first, or set them aside too with -u") }
+        if let Some((k, _)) = write.ends(c.path).find(|e| !strange.contains(c.path.slice(0, e.0)) && r.work.exists(c.path.slice(0, e.0)) && !r.work.is_dir(c.path.slice(0, e.0))) { return Err("{c.path.slice(0, k)} is a file now, where {c.path} has to go: move it away first") }
     }
     if changed.is_empty() && strange.is_empty() && !staged.any(|c| ours(c.path)) { return Ok("No local changes to save") }
 

@@ -361,44 +361,55 @@ for n in range(rounds):
                 print(f"seed {seed}, round {n}: {asks} is not the same: - is git's, + is here {p.stderr.decode()}")
                 print("\n".join(difflib.unified_diff(q.stdout.decode("utf8", "replace").splitlines(), p.stdout.decode("utf8", "replace").splitlines(), n=0, lineterm=""))[:1500])
                 sys.exit(f"left in {top}")
-    # git minds the ends of lines in a file that is as it was, and stages a
-    # file in what the index has as a file, though the rules leave it out
-    if b"unable to stat" in b.stderr and a.returncode == 0 or changing and a.returncode != b.returncode and (b"would be replaced by" in b.stderr or b"commit checked out" in b.stderr or b"left out, as the rules" in a.stderr and b.returncode == 0):
-        rounds = n
-        break
-    # git takes a folder it has just written away again, for a file that was there
-    if c[:2] == ["restore", "-s"] and any(os.path.isdir(os.path.join(mine, p)) and not os.path.islink(os.path.join(mine, p)) for p in knew):
-        rounds = n
-        break
-    # and can have both a file and a folder of one name in the index
+    # what git does in some odd places is not done here on purpose
+    apart = ""
     now = set(known())
-    if any(p[:i] in now for p in now for i, x in enumerate(p) if x == "/"):
-        rounds = n
-        break
+    if b"unable to stat" in b.stderr and a.returncode == 0:
+        apart = "git trips over a file that is gone"
+    elif changing and a.returncode != b.returncode and (b"would be replaced by" in b.stderr or b"commit checked out" in b.stderr or b"left out, as the rules" in a.stderr and b.returncode == 0):
+        apart = "git minds the ends of lines in a file that is as it was, and stages a file in what the index has as a file, though the rules leave it out"
+    elif c[:2] == ["restore", "-s"] and any(os.path.isdir(os.path.join(mine, p)) and not os.path.islink(os.path.join(mine, p)) for p in knew):
+        apart = "git takes a folder it has just written away again, for a file that was there"
+    elif any(p[:i] in now for p in now for i, x in enumerate(p) if x == "/"):
+        apart = "git has a file and a folder of one name in the index"
+    elif c[0] == "reset" and b"Refusing to remove" in b.stderr:
+        apart = "git stays off the folder it is in, though it need not go"
+    elif c[0] == "stash" and (b"Not a directory" in b.stderr or b"Directory not empty" in b.stderr):
+        apart = "git finds out half way that a file is where a folder has to be, or a folder where a file has"
+    elif c[:2] in (["stash", "pop"], ["stash", "apply"]) and b"would be overwritten" in b.stderr and a.returncode == 0 and coming:
+        apart = "git brings nothing back over what is only coming"
+    elif c[0] == "stash" and (b"Cannot save the current" in b.stderr or b"No valid patches" in b.stderr):
+        apart = "git sets nothing aside from behind a link, nor with `add -N`"
+    elif c[0] == "stash" and b"appears as both a file and as a directory" in b.stderr:
+        apart = "git drops a file from the index for one in a folder of that name"
+    elif c[0] == "stash" and b"pathspec ':/' did not match" in b.stderr:
+        apart = "git sets nothing aside when it knows no files"
+    elif b"is the folder this was started in" in a.stderr:
+        apart = "this keeps the folder it is in"
+    elif c[0] == "stash" and b"which is for git to merge" in a.stderr:
+        apart = "this leaves some conflicts to git"
+    elif c[0] == "stash" and (b"would be overwritten" in b.stderr or b"would lose untracked files" in b.stderr) and a.returncode:
+        apart = "git may have brought back some of it by then"
+    elif c[0] == "stash" and b"could not restore untracked files" in b.stderr:
+        apart = "git brings back what it did not know first, where a file is still in the way"
+    elif c[0] == "stash" and b"unable to unlink" in b.stderr:
+        apart = "git leaves a file that it has set aside, in a folder where a file was"
     if c[0] == "stash" and "-u" in c:
         # it leaves some folders with nothing in them
         both(lambda w: [os.path.isdir(d) and not os.listdir(d) and os.rmdir(d) for d in sorted((d for d, _, _ in os.walk(w) if ".git" not in d.split("/") and d != os.path.join(w, "deep")), reverse=True)])
-    # git stays off the folder it is in, though it need not go
-    if c[0] == "reset" and b"Refusing to remove" in b.stderr:
-        rounds = n
-        break
-    # it finds out half way that a file is where a folder has to be
-    if c[0] == "stash" and b"Not a directory" in b.stderr and a.returncode:
-        rounds = n
-        break
-    # nor does it bring anything back over what is only coming
-    if c[:2] in (["stash", "pop"], ["stash", "apply"]) and b"would be overwritten" in b.stderr and a.returncode == 0 and coming:
-        rounds = n
-        break
-    # git sets nothing aside from behind a link, nor with `add -N`
-    if c[0] == "stash" and (b"Cannot save the current" in b.stderr or b"No valid patches" in b.stderr) and a.returncode == 0:
-        rounds = n
-        break
     x, y = state(mine), state(theirs)
     wrong = [k for k in y if x.get(k) != y[k]]
     # git stages a file that it knows in an ignored folder, and complains of it
     fine = b"pathspec '.' did not match" in b.stderr or c[0] == "add" and b"ignored by one of" in b.stderr and a.returncode == 0
-    if (a.returncode == 0) != (b.returncode == 0) and not fine or wrong:
+    if apart and ((a.returncode == 0) != (b.returncode == 0) or wrong):
+        # and on from there with two that are the same again
+        print(f"seed {seed}, round {n}: {c} not held against git: {apart}")
+        rounds -= 1
+        run(theirs, "git", "reset", "-q", "--hard")
+        shutil.rmtree(mine)
+        shutil.copytree(theirs, mine, symlinks=True)
+        run(mine, "git", "update-index", "-q", "--refresh")
+    elif (a.returncode == 0) != (b.returncode == 0) and not fine or wrong:
         print(f"seed {seed}, round {n}: {c} in '{sub}'\n  here: {a.returncode} {a.stderr.decode()}  git:  {b.returncode} {b.stderr.decode()}")
         for k in wrong:
             old, new = (v.get(k, b"").decode("utf8", "replace").splitlines() for v in (y, x))

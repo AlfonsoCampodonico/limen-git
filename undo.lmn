@@ -56,14 +56,20 @@ fn with_files(d: stage.Desk) -> Result[(), Str] {
 }
 
 // The files that differ from the index now, as git tells of them here: other
-// than elsewhere it follows links to folders, and puts no name in quotes.
+// than elsewhere it puts no name in quotes.
 pub fn left(r: repo.Repo) -> Result[Str, Str] {
-    let disk = changes.disk(r, index.read(r.git, r.wide, trees: false)?, false, by_size: true)?
+    let known = index.read(r.git, r.wide, trees: false)?
+    let disk = changes.disk(r, known, false, by_size: true)?
     let mut out: List[Str] = []
+    let coming = |path: Str| known.find(path).map(|f| f.coming) ?? false
     for c in changes.shown(r, disk.changed) {
         let mut how = if c.how.len() == 2 { "U" } else { c.how }
-        if how == "D" {
-            if write.ends(c.path).any(|e| r.work.exists(c.path.slice(0, e.0)) && !r.work.is_dir(c.path.slice(0, e.0))) { how = "M" } else if r.work.is_dir(c.path) { how = "T" } else if let Ok(text) = r.work.read(c.path) {
+        if how == "D" && !write.ends(c.path).any(|e| r.work.read_link(c.path.slice(0, e.0)).is_ok()) {
+            if write.ends(c.path).any(|e| r.work.exists(c.path.slice(0, e.0)) && !r.work.is_dir(c.path.slice(0, e.0))) {
+                how = if coming(c.path) { "A" } else { "M" }
+            } else if r.work.is_dir(c.path) {
+                how = if coming(c.path) { "A" } else { "T" }
+            } else if let Ok(text) = r.work.read(c.path) {
                 let mut store = r.store.fork()
                 if (r.keeps)(c.path, text.to_bytes(), c.old) == store.read(c.old).map(|o| o.data) ?? bytes([]) { continue }
                 how = "M"
@@ -170,10 +176,10 @@ fn put_back(d: stage.Desk, work: Fs, tree: Bytes, of_tree: Bool, staged: Bool, t
                 let Some(k) = known.find(c.path) else { continue }
                 f = write.File { path: c.path, mode: k.mode, id: k.id }
                 coming[c.path] = true
-            }
+            } else if c.how == "D" && (known.find(c.path).map(|k| k.coming) ?? false) { coming[c.path] = true }
             steps.push(turn.Step { path: c.path, old: Some(f), new: Some(f), torn: None })
         }
-        let made = turn.force(branches.tree_of(d, work, d.rules()), steps)?
+        let made = turn.force(branches.tree_of(d, work, branches.rules_after(d, steps, disk: true)?), steps)?
         d.save(if coming.is_empty() { made } else { made.filter(|p| !coming.contains(p.path)) }, [])?
         return Ok(-1)
     }
@@ -233,7 +239,8 @@ fn put_back(d: stage.Desk, work: Fs, tree: Bytes, of_tree: Bool, staged: Bool, t
         let Some(f) = known.find(path) else { continue }
         steps.push(turn.Step { path: path, old: Some(file(f)), new: Some(file(f)), torn: None })
     }
-    let made = turn.force(t, steps.sort_by(|x| x.path))?
+    // one that is brought back goes before the files that it is about
+    let made = turn.force(branches.tree_of(d, work, branches.rules_after(d, steps, disk: true)?), steps.sort_by(|x| x.path))?
     if staged {
         d.save(puts + made, drops)?
     } else if !of_tree {

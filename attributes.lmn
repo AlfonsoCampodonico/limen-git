@@ -90,12 +90,14 @@ pub fn of_tree(r: repo.Repo, settings: List[config.Entry], own: Str, texts: Map[
 
 // The same once some of the `.gitattributes` in the index are others: their
 // texts by folder, `None` for those that go.
-pub fn after(r: repo.Repo, settings: List[config.Entry], own: Str, others: Map[Str, Option[Str]]) -> Attributes {
+pub fn after(r: repo.Repo, settings: List[config.Entry], own: Str, others: Map[Str, Option[Str]], disk: Bool) -> Attributes {
     let a = open(r, settings, own)
     let mut folders: Map[Str, List[Line]] = map()
-    for (under, text) in (a.stored)().entries() { folders[under] = lines(text, under) }
+    if !disk {
+        for (under, text) in (a.stored)().entries() { folders[under] = lines(text, under) }
+    }
     for (under, text) in others.entries() { folders[under] = lines(text ?? "", under) }
-    { a with stored: || map(), folders: folders }
+    { a with stored: if disk { a.stored } else { || map() }, folders: folders }
 }
 
 fn lines(text: Str, under: Str) -> List[Line] {
