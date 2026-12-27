@@ -1,15 +1,16 @@
 # limen-git
 
 Git's `log`, `status`, `diff`, `blame`, `add`, `commit`, `branch`,
-`switch`, `merge`, `worktree`, `clone`, `fetch`, `pull` and `push`, written in
+`switch`, `merge`, `reset`, `restore`, `stash`, `worktree`, `clone`, `fetch`, `pull` and `push`, written in
 [Limen](https://github.com/AlfonsoCampodonico/limen-lang) to see how fast that
 can be. It reads and writes `.git` itself: packs, deltas, the index and zlib's
 compression are all done in Limen, with no C library, and `limen-git` never
 starts another program. The last four are in a second one, which does.
 
 It is as fast as git on many of these and up to 2.6 times as fast where work
-can be shared out over the processor's cores. `switch`,
-a short `log` and patches of small commits still take git less time.
+can be shared out over the processor's cores. A
+short `log`, patches of small commits and `add`, `restore` or `reset` of next
+to nothing still take git less time.
 
 ## How fast
 
@@ -62,13 +63,26 @@ Writing, in the same two repositories:
 | | limen-git | git | limen-git | git |
 |---|---|---|---|---|
 | | 9,447 files | | 50,000 files | |
-| `add` of one file | 9 | 10 | 33 | 32 |
-| `add -A`, 1,000 files changed | 107 | 119 | 202 | 179 |
-| `commit` of 1,000 files | 62 | 91 | 135 | 179 |
-| `switch` to 50 commits back | 205 | 149 | 236 | 167 |
-| `merge`, 50 files on each side | 50 | 67 | 111 | 185 |
-| `worktree add` | 329 | 324 | 1,445 | 1,448 |
-| `worktree remove` | 289 | 352 | 655 | 721 |
+| `add` one file | 11 | 9 | 33 | 27 |
+| `add -A`, 1,000 files changed | 119 | 116 | 128 | 154 |
+| `commit`, 1,000 files staged | 64 | 87 | 109 | 155 |
+| `restore` one file | 11 | 9 | 35 | 26 |
+| `restore .`, 1,000 files changed | 48 | 52 | 86 | 110 |
+| `restore --staged .`, 1,000 files | 22 | 21 | 65 | 62 |
+| `reset --soft HEAD~1` | 6 | 5 | 12 | 7 |
+| `reset HEAD~50` | 36 | 138 | 80 | 55 |
+| `reset --hard HEAD~50` | 67 | 77 | 83 | 95 |
+| `stash`, 1 file changed | 39 | 69 | 200 | 220 |
+| `stash`, 1,000 files changed | 193 | 257 | 409 | 452 |
+| `stash pop`, 1 file | 19 | 45 | 66 | 137 |
+| `stash pop`, 1,000 files | 79 | 138 | 167 | 268 |
+| `switch`, 50 commits back | 47 | 86 | 55 | 64 |
+| `merge`, 50 files on each side | 34 | 54 | 69 | 144 |
+| `worktree add` | 198 | 233 | 846 | 1,096 |
+| `worktree remove` | 265 | 360 | 462 | 740 |
+
+What is still slower than git is what touches one file or none: there the whole index is
+read, its checksum checked and written again, and git does not check it.
 
 Cloning, fetching and pushing limen-lang (26,500 objects), in milliseconds, with git at
 the other end in a folder of the same machine, unless it says GitHub:
@@ -108,7 +122,13 @@ limen-git blame [-L FIRST,LAST] [COMMIT] FILE
 limen-git worktree list [--porcelain]
 
 limen-git add PATH... | -A | -u
-limen-git restore --staged PATH...
+limen-git restore [--source COMMIT] [--staged] [--worktree] PATH...
+limen-git reset [--soft | --mixed | --hard] [-q] [COMMIT]
+limen-git reset [-q] [COMMIT] [--] PATH...
+limen-git stash [push] [-u] [-k] [-m MESSAGE] [-- PATH...]
+limen-git stash list | show [-p] [STASH] | clear
+limen-git stash pop | apply [--index] [STASH]
+limen-git stash drop [STASH]
 limen-git commit -m MESSAGE [-a] [--amend] [--allow-empty] [--no-verify] [--no-gpg-sign]
 limen-git branch [NAME [COMMIT]] | -d NAME | -D NAME | -m [OLD] NEW
 limen-git switch BRANCH | - | -c NEW [COMMIT] | --detach COMMIT
@@ -198,6 +218,12 @@ folder where git makes a file, and either stops the other.
 files in the way, and writes nothing when there are any. Changes to files that
 are the same on both sides come along, as with git.
 
+`reset --hard` and `restore` write over changes, as they do in git: there is no
+way back but the history. `stash` keeps what it sets aside before it touches a
+file, and stops where git would lose one: with paths given, when a file is in
+the place of a folder it needs. `reset --keep` and `--merge`, `stash -a`, `-S`,
+`-p` and `stash branch` are left to git.
+
 `merge` puts files together line by line as git does, follows files that one
 side moved, and leaves conflicts in the files and the index the way git does,
 so either can finish it. `commit` without `-m` takes the message of the merge.
@@ -244,7 +270,7 @@ call. git counts a last line with no line break at its end since version 2.44,
 and so does this, so an older git gives a few files another percentage.
 
 What is written is held against git too. `dev/writes.py` makes two equal repositories, changes files in both at random,
-and stages, unstages, commits, amends, makes, renames and removes branches and
+and stages, unstages, commits, amends, resets, restores, sets aside, makes, renames and removes branches and
 goes between them with git in one and limen-git in the other. After each
 command the files, the index, the status, the commits with their names and the
 history of the branches have to be the same, and `git fsck --strict` has to
@@ -288,6 +314,7 @@ What it does not do:
 | `merge.lmn` | two changes to one file put together; to copy with `lines.lmn` |
 | `blame.lmn` | who last changed each line; to copy with `lines.lmn` |
 | `stage.lmn`, `branches.lmn`, `merges.lmn`, `worktrees.lmn` | the commands that write |
+| `undo.lmn`, `stashes.lmn`, `cleans.lmn` | `reset` and `restore`, `stash`, and what git does not know cleared away |
 | `limen_git_remote.lmn`, `remotes.lmn`, `push.lmn` | `fetch` and `push` |
 | `clones.lmn`, `pulls.lmn` | `clone` and `pull` |
 | `hooks.lmn` | hooks, and asking Git LFS for files |
@@ -295,7 +322,7 @@ What it does not do:
 | `packs.lmn` | packs looked through and put together |
 | `settings.lmn`, `attributes.lmn` | who you are, and what is to be done to a file |
 | `convert.lmn` | line ends, `$Id$` and Git LFS; it uses only Limen's library |
-| `lines.lmn`, `patch.lmn`, `log.lmn` | lines compared, and what is printed |
+| `lines.lmn`, `patch.lmn`, `stats.lmn`, `log.lmn` | lines compared, and what is printed |
 
 `ignore.lmn` and the search in `lines.lmn` come from
 [limen-code](https://github.com/AlfonsoCampodonico/limen-code).
