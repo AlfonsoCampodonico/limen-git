@@ -79,6 +79,7 @@ jobs:
           for seed in 1 2 3 4 5 6; do python3 dev/pulls.py build/limen-git-remote $seed 15 || failed=1; done
           for seed in 1 2 3 4 5 6; do python3 dev/partial.py build/limen-git-remote $seed 20 || failed=1; done
           python3 dev/submodules.py build/limen-git-remote || failed=1
+          for seed in 1 2 3 4 5 6 7 8; do python3 dev/reftables.py build/limen-git-remote $seed 100 || failed=1; done
           python3 dev/clone_cases.py build/limen-git-remote || failed=1
           python3 dev/over_http.py build/limen-git-remote || failed=1
           exit $failed

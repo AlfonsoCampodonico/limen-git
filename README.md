@@ -22,27 +22,27 @@ limen-lang's own repository: 9,447 files, 989 commits
 
 | | limen-git | on one thread | git | git / limen-git | processor time |
 |---|---|---|---|---|---|
-| `log` | 18.1 | 18.4 | 13.8 | 0.8x | 21 / 13 |
-| `log --oneline` | 17.8 | 17.1 | 12.8 | 0.7x | 20 / 12 |
-| `log -n 10` | 2.4 | - | 2.3 | 0.9x | 2 / 2 |
-| `log -p -n 500` | 845.5 | 2421.4 | 2191.7 | **2.6x** | 2701 / 2184 |
-| `diff HEAD~500 HEAD` | 417.4 | 687.2 | 515.6 | 1.2x | 1010 / 513 |
-| `status`, nothing changed | 36.2 | 70.3 | 40.9 | 1.1x | 83 / 61 |
-| `status`, 200 files changed | 36.0 | 73.3 | 43.1 | 1.2x | 83 / 64 |
-| `diff`, 200 files changed | 26.9 | 52.9 | 26.2 | 1.0x | 75 / 46 |
+| `log` | 17.0 | 17.4 | 13.1 | 0.8x | 19 / 13 |
+| `log --oneline` | 16.7 | 16.3 | 12.3 | 0.7x | 18 / 12 |
+| `log -n 10` | 2.2 | - | 2.0 | 0.9x | 2 / 2 |
+| `log -p -n 500` | 709.5 | 2116.8 | 1868.8 | **2.6x** | 2228 / 1868 |
+| `diff HEAD~500 HEAD` | 286.5 | 606.8 | 483.0 | **1.7x** | 672 / 482 |
+| `status`, nothing changed | 23.4 | 55.7 | 31.8 | 1.4x | 59 / 51 |
+| `status`, 200 files changed | 25.7 | 58.2 | 36.2 | 1.4x | 64 / 56 |
+| `diff`, 200 files changed | 20.4 | 49.5 | 24.1 | 1.2x | 57 / 43 |
 
 A made-up large one (`dev/big_repo.py`): 50,000 files, 40,000 commits
 
 | | limen-git | on one thread | git | git / limen-git | processor time |
 |---|---|---|---|---|---|
-| `log` | 230.7 | 407.9 | 287.0 | 1.2x | 449 / 286 |
-| `log --oneline` | 220.2 | 403.1 | 264.2 | 1.2x | 438 / 264 |
-| `log -n 10` | 2.2 | - | 1.8 | 0.8x | 2 / 1 |
-| `log -p -n 500` | 93.6 | 178.5 | 79.2 | 0.8x | 262 / 78 |
-| `diff HEAD~500 HEAD` | 65.4 | 107.4 | 64.4 | 1.0x | 147 / 63 |
-| `status`, nothing changed | 52.3 | 154.7 | 88.1 | **1.7x** | 173 / 166 |
-| `status`, 200 files changed | 55.6 | 161.3 | 95.9 | **1.7x** | 182 / 177 |
-| `diff`, 200 files changed | 57.0 | 153.2 | 59.4 | 1.0x | 190 / 133 |
+| `log` | 157.6 | 350.9 | 260.7 | **1.7x** | 352 / 260 |
+| `log --oneline` | 149.9 | 334.6 | 228.1 | **1.5x** | 338 / 227 |
+| `log -n 10` | 2.1 | - | 1.8 | 0.9x | 2 / 1 |
+| `log -p -n 500` | 60.4 | 148.7 | 69.4 | 1.1x | 183 / 69 |
+| `diff HEAD~500 HEAD` | 47.4 | 90.0 | 56.4 | 1.2x | 103 / 56 |
+| `status`, nothing changed | 27.4 | 81.6 | 48.4 | **1.8x** | 82 / 79 |
+| `status`, 200 files changed | 28.8 | 80.7 | 49.5 | **1.7x** | 86 / 79 |
+| `diff`, 200 files changed | 32.0 | 80.1 | 34.1 | 1.1x | 96 / 67 |
 
 What to make of it:
 
@@ -63,38 +63,38 @@ Writing, in the same two repositories:
 | | limen-git | git | limen-git | git |
 |---|---|---|---|---|
 | | 9,447 files | | 50,000 files | |
-| `add` one file | 8 | 10 | 23 | 28 |
-| `add -A`, 1,000 files changed | 106 | 114 | 128 | 153 |
-| `commit`, 1,000 files staged | 46 | 79 | 93 | 159 |
-| `restore` one file | 9 | 9 | 25 | 26 |
-| `restore .`, 1,000 files changed | 41 | 49 | 75 | 108 |
-| `restore --staged .`, 1,000 files | 20 | 19 | 57 | 61 |
-| `reset --soft HEAD~1` | 4 | 5 | 7 | 8 |
-| `reset HEAD~50` | 33 | 138 | 57 | 52 |
-| `reset --hard HEAD~50` | 62 | 77 | 72 | 94 |
-| `stash`, 1 file changed | 33 | 62 | 183 | 214 |
-| `stash`, 1,000 files changed | 176 | 241 | 361 | 453 |
-| `stash pop`, 1 file | 16 | 47 | 51 | 128 |
-| `stash pop`, 1,000 files | 81 | 141 | 141 | 255 |
-| `switch`, 50 commits back | 49 | 85 | 54 | 67 |
-| `merge`, 50 files on each side | 31 | 53 | 62 | 144 |
-| `cherry-pick` of one commit | 22 | 22 | 49 | 58 |
-| `cherry-pick` of 20 | 83 | 233 | 128 | 573 |
-| `revert` of one commit | 19 | 19 | 47 | 57 |
-| `rebase` of 20 commits over 50 | 133 | 408 | 191 | 774 |
-| `rm` of one file | 9 | 9 | 24 | 26 |
-| `rm -r` of a big folder | 222 | 561 | 52 | 133 |
-| `mv` of one file | 8 | 8 | 25 | 25 |
-| `mv` of a big folder | 31 | 91 | 35 | 55 |
-| `clean`, 1,000 files | 24 | 27 | 42 | 44 |
+| `add` one file | 8 | 9 | 23 | 27 |
+| `add -A`, 1,000 files changed | 91 | 122 | 170 | 158 |
+| `commit`, 1,000 files staged | 47 | 90 | 129 | 156 |
+| `restore` one file | 9 | 9 | 23 | 25 |
+| `restore .`, 1,000 files changed | 41 | 52 | 71 | 120 |
+| `restore --staged .`, 1,000 files | 19 | 19 | 51 | 59 |
+| `reset --soft HEAD~1` | 4 | 4 | 7 | 7 |
+| `reset HEAD~50` | 29 | 134 | 53 | 50 |
+| `reset --hard HEAD~50` | 55 | 73 | 65 | 94 |
+| `stash`, 1 file changed | 26 | 63 | 70 | 210 |
+| `stash`, 1,000 files changed | 168 | 251 | 329 | 459 |
+| `stash pop`, 1 file | 15 | 44 | 41 | 127 |
+| `stash pop`, 1,000 files | 79 | 137 | 136 | 255 |
+| `switch`, 50 commits back | 46 | 84 | 43 | 63 |
+| `merge`, 50 files on each side | 30 | 52 | 51 | 142 |
+| `cherry-pick` of one commit | 23 | 23 | 35 | 52 |
+| `cherry-pick` of 20 | 81 | 237 | 101 | 542 |
+| `revert` of one commit | 19 | 19 | 37 | 53 |
+| `rebase` of 20 commits over 50 | 138 | 532 | 162 | 695 |
+| `rm` of one file | 8 | 9 | 21 | 25 |
+| `rm -r` of a big folder | 235 | 552 | 45 | 129 |
+| `mv` of one file | 8 | 8 | 23 | 23 |
+| `mv` of a big folder | 32 | 90 | 29 | 54 |
+| `clean`, 1,000 files | 23 | 26 | 39 | 44 |
 | `tag` | 3 | 2 | 2 | 2 |
 | `tag -m` | 3 | 2 | 2 | 2 |
-| `show` | 4 | 2 | 4 | 2 |
-| `remote -v` | 3 | 2 | 2 | 1 |
-| `remote rename` | 3 | 2 | 2 | 2 |
-| `init` | 2 | 2 | 2 | 3 |
-| `worktree add` | 192 | 222 | 853 | 1,139 |
-| `worktree remove` | 235 | 346 | 448 | 662 |
+| `show` | 5 | 3 | 4 | 2 |
+| `remote -v` | 3 | 1 | 2 | 1 |
+| `remote rename` | 2 | 2 | 2 | 2 |
+| `init` | 2 | 2 | 2 | 2 |
+| `worktree add` | 225 | 273 | 888 | 1,259 |
+| `worktree remove` | 228 | 322 | 318 | 462 |
 
 The big folder has 7,586 files in the first and 2,000 in the second. What takes
 two or three milliseconds is mostly starting, where git is a little faster.
@@ -104,14 +104,14 @@ the other end in a folder of the same machine, unless it says GitHub:
 
 | | limen-git-remote | git |
 |---|---|---|
-| `clone` | 1,409 | 1,585 |
+| `clone` | 1,253 | 1,683 |
 | `clone`, from GitHub | 4,011 | 4,272 |
-| `clone --depth=1` | 663 | 543 |
+| `clone --depth=1` | 573 | 621 |
 | `pull` of one commit | 48 | 41 |
 | `fetch` of all | 1,390 | 1,800 |
 | `fetch` of all, from GitHub | 3,550 | 3,950 |
 | `fetch` with nothing new, from GitHub | 110 | 170 |
-| `push` of all | 2,087 | 1,669 |
+| `push` of all | 1,309 | 1,355 |
 | `push` of 300 commits | 1,385 | 1,750 |
 | `push` of one commit | 29 | 31 |
 
@@ -331,7 +331,7 @@ unsaid, it refuses and says so:
 - Files that go through a filter other than Git LFS or are kept in another
   encoding, and files in Git LFS that are not here yet: `git lfs fetch` gets
   them.
-- Split and sparse indexes, and branches in a reftable.
+- Split and sparse indexes.
 
 `sparse-checkout set`, `add`, `list`, `reapply`, `init` and `disable` have only some
 folders of a repository on the disk, or with `--no-cone` what patterns say, and
@@ -403,12 +403,17 @@ and `dev/partial.py` clones that were made without some objects.
 `dev/submodules.py` goes through what can be done with submodules, and tries
 some that mean harm.
 
+`dev/reftables.py` gives the same commands to a repository with its refs in
+files and to one with them in reftables, which have to come to the same. A
+second reader, in the test, goes through the tables, and so does git where it
+is 2.45 or newer.
+
 What it does not do:
 
 - Read mailmaps, or put the name of a function after `@@` as the `diff` of a
   language in `.gitattributes` would.
-- Open reftables, split or sparse indexes, or repositories
-  that borrow objects from others. It says so and stops.
+- Open split or sparse indexes, or repositories that borrow objects from
+  others. It says so and stops.
 - Have the branch of a new worktree follow a remote one, as `branch` and
   `switch` do.
 
@@ -423,6 +428,7 @@ What it does not do:
 | `index.lmn`, `changes.lmn`, `ignore.lmn` | which files differ |
 | `renames.lmn` | which of them moved |
 | `write.lmn` | objects, the index, trees, commits, branches and worktrees written; it uses only Limen's library, for other programs to copy |
+| `reftable.lmn` | branches, tags and their history in reftables |
 | `turn.lmn` | the files of a worktree taken from one commit to another; to copy with `write.lmn` |
 | `merge.lmn` | two changes to one file put together; to copy with `lines.lmn` |
 | `blame.lmn` | who last changed each line; to copy with `lines.lmn` |

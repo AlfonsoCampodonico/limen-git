@@ -790,6 +790,8 @@ fn onward(d: stage.Desk, work: Fs, mut k: Work, course: Course, all: List[repo.C
     }
     if let Some(j) = s.joined { turn.turn(d.w, branches.tree_of(d, work, j.rules), j.steps)? }
     write.state(d.w, "REBASE_HEAD", "{id}\n")?
+    // as git leaves it when only the commit failed
+    if s.why != "" { write.state(d.w, "CHERRY_PICK_HEAD", "{id}\n")? }
     write.state(d.w, "MERGE_MSG", message + hints(torn))?
     k.said.push("{k.r.store.brief(s.c.id)} ({title(message)}) {if s.why == "" { "is in conflict with what is here" } else { "is not committed: {s.why}" }}. Put the files right and add them, then use `limen-git rebase --continue`; or `limen-git rebase --skip` to leave it out, or `limen-git rebase --abort` to go back.")
     Ok((k.said.join("\n"), false))

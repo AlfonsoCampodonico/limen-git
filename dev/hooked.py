@@ -96,7 +96,7 @@ def state(side):
     # git's notes for the editor, which there is none of here
     out["hooks"] = re.sub(r"\|\|# Please enter the commit message[^\n]*\|(?= rebasing|\n)", "|", out["hooks"])
     # nor are lines of a message that begin like its notes, which git shows then
-    out["hooks"] = re.sub(r"\|\|# kept\|(?= rebasing)", "|", out["hooks"])
+    out["hooks"] = re.sub(r"\|*(\|# [^|\n]*)*\|+(?= rebasing)", "|", out["hooks"])
     if os.path.exists(log):
         os.remove(log)
     out["left"] = " ".join(x for x in os.listdir(f"{at}/.git") if x.startswith("limen"))
@@ -168,7 +168,11 @@ for n in range(rounds):
         if "sequencer" in begun and word == "merge":
             word = rng.choice(["cherry-pick", "revert"])
         steps.append(("add", "-A"))
-        if word == "merge":
+        if word == "rebase" and "CHERRY_PICK_HEAD" in begun:
+            # where only the commit failed git cannot go on, as it finds its own
+            # changes staged; limen-git-remote can
+            steps.append((word, "--abort"))
+        elif word == "merge":
             steps.append(rng.choice([("commit", "--no-edit"), ("commit", "-m", "mine"), ("merge", "--abort")]))
         else:
             steps.append((word, rng.choice(["--continue", "--continue", "--continue", "--abort"])))
