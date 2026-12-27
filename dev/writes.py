@@ -70,13 +70,21 @@ def look(where):
                 yield f"{os.path.relpath(p, where)!r} {os.stat(p).st_mode & 0o111:o} {hashlib.sha1(open(p, 'rb').read()).hexdigest()}"
 
 
+def sound(where):
+    r = run(where, "git", "fsck", "--strict", "--no-dangling", "--no-reflogs")
+    # an index without files names a tree that git itself does not always keep
+    empty = b"4b825dc642cb6eb9a060e54bf8d69288fbee4904", b"6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+    if r.returncode and r.stdout.strip() not in [b"missing tree " + e for e in empty]:
+        sys.exit(f"git fsck in {where}: {(r.stdout + r.stderr).decode()}")
+
+
 def state(where):
+    sound(where)
     out = {
         "index": git(where, "ls-files", "-s", "-t"),
         "status": git(where, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"),
         "refs": git(where, "for-each-ref"),
         "HEAD": open(os.path.join(where, ".git/HEAD"), "rb").read(),
-        "check": git(where, "fsck", "--strict", "--no-dangling", "--no-reflogs"),
     }
     if run(where, "git", "rev-parse", "-q", "--verify", "HEAD").returncode == 0:
         out["commits"] = git(where, "log", "--format=raw", "--all")
@@ -213,9 +221,25 @@ def turning():
     ])
 
 
+def undoing():
+    """Back to how something was."""
+    start = rng.choice(["HEAD", "HEAD~1", "main", "one", "HEAD~3", "origin/far", "nowhere"])
+    paths = [rng.choice(files() + known() + [some_path(), "deep"]) for _ in range(rng.randint(1, 3))]
+    if rng.random() < 0.15:
+        paths = ["."]
+    return rng.choice([
+        ["reset"], ["reset", "--soft", start], ["reset", "--hard"], ["reset", "--hard", start], ["reset", start], ["reset", "-q", start],
+        ["reset", "--", *paths], ["reset", start, "--", *paths],
+        ["restore", "--", *paths], ["restore", "--", *paths], ["restore", "--", *paths], ["restore", "-s", start, "--", *paths], ["restore", "-s", start, "-SW", "--", *paths],
+        ["restore", "-S", "-W", "--", *paths], ["restore", "-S", "--source=" + start, "--", *paths],
+    ])
+
+
 def command():
     if rng.random() < branchy:
         return turning()
+    if rng.random() < 0.35:
+        return undoing()
     r = rng.random()
     paths = [rng.choice(files() + known() + [some_path(), "deep"]) for _ in range(rng.randint(1, 3))]
     if r < 0.25:
@@ -286,18 +310,22 @@ for n in range(rounds):
     if not all(os.path.isdir(os.path.join(w, sub)) for w in (mine, theirs)):
         sub = ""
     a, b = run(mine, tool, *c, sub=sub), run(theirs, "git", *c, sub=sub)
-    if c[0] == "restore" and (b"could not resolve HEAD" in b.stderr.replace(b"'", b"") or b"is unmerged" in b.stderr):
+    if c[:2] == ["restore", "--staged"] and (b"could not resolve HEAD" in b.stderr.replace(b"'", b"") or b"is unmerged" in b.stderr):
         # this unstages before the first commit too, and what is in conflict
         b = run(theirs, "git", "reset", "-q", "--", *c[2:], sub=sub)
         if b"matches no files" in a.stderr:
             a = run(mine, "git", "reset", "-q", "--", *c[2:], sub=sub)
+    if c[0] == "reset" and a.returncode == 0 and a.stdout != b.stdout:
+        a.returncode, a.stderr = 99, a.stdout + b"rather than\n" + b.stdout
     if c == ["branch"] and a.stdout != b.stdout:
         a.returncode, a.stderr = 99, a.stdout + b"rather than\n" + b.stdout
     counts[c[0], b.returncode == 0] = counts.get((c[0], b.returncode == 0), 0) + 1
     if changing:
         # what each makes of the same files
         touch()
-        for asks, same in (["status"], ["status", "--porcelain"]), (["diff"], ["diff"]):
+        # git takes a file in conflict for one that another was moved to
+        plain = ["--no-renames"] if git(mine, "ls-files", "-u") else []
+        for asks, same in (["status", *plain], ["status", "--porcelain", *plain]), (["diff"], ["diff"]):
             if asks == ["diff"] and git(mine, "ls-files", "-u"):
                 continue
             p, q = run(mine, tool, *asks), run(mine, "git", "--no-optional-locks", *same)

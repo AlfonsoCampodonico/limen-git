@@ -980,9 +980,21 @@ pub fn merging(w: Where) -> List[Bytes] {
     (w.git.read("MERGE_HEAD") ?? "").lines().filter(|l| l != "").map(|l| hex.decode(l.trim()) ?? bytes([]))
 }
 
-pub fn end_merge(w: Where) {
-    // the one that says there is a merge goes first
-    for name in ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "AUTO_MERGE", "MERGE_RR", "SQUASH_MSG"] {
+pub fn end_merge(w: Where) { forget(w, ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "AUTO_MERGE", "MERGE_RR", "SQUASH_MSG"]) }
+
+// Ends whatever was begun and is one commit long: a merge, a pick, a revert.
+pub fn end_all(w: Where) {
+    end_merge(w)
+    forget(w, ["CHERRY_PICK_HEAD", "REVERT_HEAD"])
+    // of many it was the last
+    if (w.git.read("sequencer/todo") ?? "").lines().filter(|l| l.trim() != "" && !l.starts_with("#")).len() == 1 {
+        let _ = wipe(w.git, "sequencer")
+    }
+}
+
+fn forget(w: Where, names: List[Str]) {
+    // the one that says there is something goes first
+    for name in names {
         if w.git.exists(name) {
             let _ = w.git.remove(name)
         }

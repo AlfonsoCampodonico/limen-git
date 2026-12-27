@@ -169,12 +169,7 @@ fn look_at(s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -> Result
             },
         }
         out.steps.push(x)
-        if x.is_there() && (t.here == x.path || t.here.starts_with("{x.path}/")) && x.new.map(|f| f.mode != write.module_mode()) ?? true { out.refused.push((x.path, "is to be a file, and is the folder this was started in")) }
-        if x.torn.is_none() && let Some(f) = x.new && f.mode >> 12 == 8 {
-            let why = (t.why_not)(x.path, f.id)
-            if why != "" { out.refused.push((x.path, why)) }
-        }
-        if let Some(f) = x.new && f.mode == write.link_mode() && t.link.is_none() { out.refused.push((x.path, "is a symbolic link, which cannot be made here")) }
+        refuse(t, x, mut out)
     }
     let found = group g {
         for piece in check.chunks((check.len() / 16).max(64)) { g.go(|| changed_of(w, t, piece)) }
@@ -190,8 +185,41 @@ fn look_at(s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -> Result
     Ok(out)
 }
 
-// The files that are not as the index says.
-fn changed_of(w: write.Where, t: Tree, all: List[write.Kept]) -> Result[List[Str], Str] {
+// Adds why a file cannot be made here.
+fn refuse(t: Tree, x: Step, mut out: Turn, forced: Bool = false) {
+    if !forced && x.is_there() && (t.here == x.path || t.here.starts_with("{x.path}/")) && x.new.map(|f| f.mode != write.module_mode()) ?? true { out.refused.push((x.path, "is to be a file, and is the folder this was started in")) }
+    if x.torn.is_none() && let Some(f) = x.new && f.mode >> 12 == 8 {
+        let why = (t.why_not)(x.path, f.id)
+        if why != "" { out.refused.push((x.path, why)) }
+    }
+    if let Some(f) = x.new && f.mode == write.link_mode() && t.link.is_none() { out.refused.push((x.path, "is a symbolic link, which cannot be made here")) }
+}
+
+// Has the files be as the steps say, whatever is there now, and gives what the
+// index is to have of those that were written.
+pub fn force(t: Tree, steps: List[Step]) -> Result[List[write.Put], Str] {
+    let mut plan = Turn { steps: steps, changed: [], unknown: [], refused: [] }
+    for x in steps { refuse(t, x, mut plan, forced: true) }
+    if !plan.can_go() { return Err(plan.why()) }
+    pour(t, steps)
+}
+
+// Those of some files that are not on the disk as the index has them, or are
+// not there at all.
+pub fn differ(w: write.Where, t: Tree, all: List[write.Kept]) -> Result[Map[Str, Bool], Str] {
+    let parts = group g {
+        for piece in all.chunks((all.len() / 16).max(64)) { g.go(|| changed_of(w, t, piece, gone: true)) }
+    }
+    let mut out: Map[Str, Bool] = map()
+    for part in parts {
+        for path in part? { out[path] = true }
+    }
+    Ok(out)
+}
+
+// The files that are not as the index says, with `gone` those too that are
+// not there.
+fn changed_of(w: write.Where, t: Tree, all: List[write.Kept], gone: Bool = false) -> Result[List[Str], Str] {
     let mut out: List[Str] = []
     let mut at = 0
     while at < all.len() {
@@ -199,15 +227,27 @@ fn changed_of(w: write.Where, t: Tree, all: List[write.Kept]) -> Result[List[Str
         let mut here: List[write.Kept] = []
         while at < all.len() && all[at].path.starts_with(up) && !all[at].path.slice(up.len(), all[at].path.len()).contains("/") {
             // a submodule's own files are its own affair
-            if all[at].mode != write.module_mode() { here.push(all[at]) }
+            if all[at].mode != write.module_mode() { here.push(all[at]) } else if gone && !t.to.is_dir(all[at].path) { out.push(all[at].path) }
             at = at + 1
         }
         // behind a link is another file, and what is gone has no changes
-        if here.is_empty() || write.ends(here[0].path).any(|e| t.to.read_link(here[0].path.slice(0, e.0)).is_ok()) { continue }
+        if here.is_empty() { continue }
+        if write.ends(here[0].path).any(|e| t.to.read_link(here[0].path.slice(0, e.0)).is_ok()) {
+            if gone { out = out + here.map(|k| k.path) }
+            continue
+        }
         let mut items: Map[Str, path.Item] = map()
         for item in path.items(t.to, up, only: Some(here.map(|k| k.path.slice(up.len(), k.path.len())))) ?? [] { items["{up}{item.name}"] = item }
         for k in here {
-            if let Some(item) = items.get(k.path) && is_changed(w, t, k, item) { out.push(k.path) }
+            match items.get(k.path) {
+                Some(item) => {
+                    if is_changed(w, t, k, item) { out.push(k.path) }
+                },
+                None => {
+                    // with a file where its folder was, git takes it for changed
+                    if gone || write.ends(k.path).any(|e| t.to.exists(k.path.slice(0, e.0)) && !t.to.is_dir(k.path.slice(0, e.0))) { out.push(k.path) }
+                },
+            }
         }
     }
     Ok(out)
@@ -328,23 +368,29 @@ fn back_locked(mut s: write.Stage, w: write.Where, t: Tree, tree: Bytes) -> Resu
 
 fn do_it(mut s: write.Stage, t: Tree, plan: Turn) -> Result[(), Str] {
     if plan.steps.is_empty() { return Ok(()) }
-    // read before anything goes
-    let mut make: List[(write.File, Option[Bytes])] = []
     let mut drops: List[Str] = []
     let mut sides: List[write.Kept] = []
-    let mut puts: List[write.Put] = []
     for x in plan.steps {
+        if let Some(torn) = x.torn { sides = sides + torn.sides } else if x.new.is_none() { drops.push(x.path) }
+    }
+    s.change(pour(t, plan.steps)?, drops)?
+    if !sides.is_empty() { s.tear(sides) } else {
+        let _ = s.tree()?
+    }
+    Ok(())
+}
+
+// Writes and removes the files, and gives what the index is to have of them.
+fn pour(t: Tree, steps: List[Step]) -> Result[List[write.Put], Str] {
+    let mut make: List[(write.File, Option[Bytes])] = []
+    let mut puts: List[write.Put] = []
+    for x in steps {
         if let Some(torn) = x.torn {
-            sides = sides + torn.sides
             if !torn.stays && let Some(b) = torn.text { make.push((write.File { path: x.path, mode: torn.mode, id: bytes([]) }, Some(b))) }
-        } else if let Some(f) = x.new {
-            make.push((f, None))
-        } else {
-            drops.push(x.path)
-        }
+        } else if let Some(f) = x.new { make.push((f, None)) }
     }
     // a submodule is an empty folder until it is fetched
-    for x in plan.steps {
+    for x in steps {
         let was_module = x.old.map(|f| f.mode == write.module_mode()) ?? false
         let is_module = x.new.map(|f| f.mode == write.module_mode()) ?? false
         if was_module {
@@ -356,7 +402,7 @@ fn do_it(mut s: write.Stage, t: Tree, plan: Turn) -> Result[(), Str] {
         if x.old.is_some() && !x.stays() { take_away(t, x)? }
     }
     let mut folders: Map[Str, Bool] = map()
-    for x in plan.steps {
+    for x in steps {
         if x.is_there() && !x.stays() { make_way(t, x.path, mut folders)? }
     }
     let mut last = ""
@@ -379,11 +425,7 @@ fn do_it(mut s: write.Stage, t: Tree, plan: Turn) -> Result[(), Str] {
         }
         if text.is_none() { puts.push(write.Put { path: f.path, mode: f.mode, id: f.id, seen: write.unseen() }) }
     }
-    s.change(puts.filter(|p| !p.id.is_empty()), drops)?
-    if !sides.is_empty() { s.tear(sides) } else {
-        let _ = s.tree()?
-    }
-    Ok(())
+    Ok(puts.filter(|p| !p.id.is_empty()))
 }
 
 // Removes a file, and the folders that are empty without it.
