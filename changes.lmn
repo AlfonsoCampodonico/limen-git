@@ -175,55 +175,120 @@ pub fn folder_in(mut r: repo.Repo, root: Bytes, path: Str) -> Result[Option[Byte
 
 // ---------- a tree and the index ----------
 
-fn leaves(mut r: repo.Repo, id: Bytes, under: Str, trees: Map[Str, Bytes], mut out: List[Leaf]) -> Result[(), Str] {
+// One left to look into says so by its mode.
+fn leaves(mut r: repo.Repo, id: Bytes, under: Str, trees: Map[Str, Bytes], deep: Int, mut out: List[Leaf]) -> Result[(), Str] {
     if id.is_empty() { return Ok(()) }
     if trees.get(under) == Some(id) {
         out.push(Leaf { path: under, id: id, mode: 16384 })
         return Ok(())
     }
+    if deep == 0 {
+        out.push(Leaf { path: under, id: id, mode: 0 })
+        return Ok(())
+    }
     let mut c = cursor(mut r, id)?
     while c.mode != 0 {
         let path = "{under}{c.name()}"
-        if is_tree(c.mode) { leaves(mut r, c.id(), "{path}/", trees, mut out)? } else { out.push(Leaf { path: path, id: c.id(), mode: c.mode }) }
+        if is_tree(c.mode) { leaves(mut r, c.id(), "{path}/", trees, deep - 1, mut out)? } else { out.push(Leaf { path: path, id: c.id(), mode: c.mode }) }
         c.next(r.wide)
     }
     Ok(())
 }
+
+// The files of a tree, but for the folders that the index has the same.
+fn all_leaves(mut r: repo.Repo, root: Bytes, trees: Map[Str, Bytes]) -> Result[List[Leaf], Str] {
+    // those further down by several tasks
+    let mut some: List[Leaf] = []
+    leaves(mut r, root, "", trees, 2, mut some)?
+    if !some.any(|l| l.mode == 0) { return Ok(some) }
+    let store = r.store
+    let parts = group g {
+        for piece in some.chunks((some.len() / 32).max(4)) {
+            g.go(|| {
+                let mut own = { r with store: store.fork() }
+                let mut out: List[Leaf] = []
+                for l in piece {
+                    if l.mode != 0 { out.push(l) } else { leaves(mut own, l.id, l.path, trees, 1000, mut out)? }
+                }
+                Ok(out)
+            })
+        }
+    }
+    let mut all: List[Leaf] = []
+    for part in parts { all = all + part? }
+    Ok(all)
+}
+
+// The entries of the index one after another.
+struct Walk {
+    index: index.Index,
+    piece: Int,
+    left: Int,
+    at: Int,
+    // where the next one is
+    after: Int,
+    // "" at the end
+    path: Str,
+}
+
+fn walk(index: index.Index) -> Walk {
+    let mut w = Walk { index: index, piece: -1, left: 0, at: 0, after: 0, path: "" }
+    w.next()
+    w
+}
+
+fn next(mut self: Walk) {
+    if self.left == 0 {
+        self.piece = self.piece + 1
+        if self.piece >= self.index.pieces.len() {
+            self.path = ""
+            return
+        }
+        self.left = self.index.pieces[self.piece].count
+        self.after = self.index.pieces[self.piece].at
+    }
+    self.at = self.after
+    self.left = self.left - 1
+    let (from, end, after) = self.index.path(self.at)
+    self.after = after
+    self.path = self.index.data.slice(from, end).to_str()
+}
+
+fn file(self: Walk) -> index.Known { self.index.entry(self.at).0 }
 
 // What is staged: from a commit's tree to the index.
 pub fn staged(mut r: repo.Repo, root: Bytes, index: index.Index) -> Result[List[Change], Str] {
     let mut out: List[Change] = []
     // nothing is staged at all
     if !root.is_empty() && index.trees.get("") == Some(root) { return Ok(out) }
-    let mut last: List[Leaf] = []
-    leaves(mut r, root, "", index.trees, mut last)?
+    let last = all_leaves(mut r, root, index.trees)?
     let none = bytes([])
-    let files = index.files()
     let mut i = 0
-    let mut j = 0
-    while i < last.len() || j < files.len() {
+    let mut w = walk(index)
+    while i < last.len() || w.path != "" {
         if i < last.len() && is_tree(last[i].mode) {
             // nothing changed in this folder
             let under = last[i].path
-            while j < files.len() && files[j].path < under {
-                add(mut out, files[j], none, 0)
-                j = j + 1
+            while w.path != "" && w.path < under {
+                add(mut out, w.file(), none, 0)
+                w.next()
             }
-            while j < files.len() && files[j].path.starts_with(under) { j = j + 1 }
+            while w.path.starts_with(under) && w.path != "" { w.next() }
             i = i + 1
-        } else if j >= files.len() || i < last.len() && last[i].path < files[j].path {
+        } else if w.path == "" || i < last.len() && last[i].path < w.path {
             out.push(change(last[i].path, last[i].id, last[i].mode, none, 0))
             i = i + 1
-        } else if i >= last.len() || files[j].path < last[i].path {
-            add(mut out, files[j], none, 0)
-            j = j + 1
+        } else if i >= last.len() || w.path < last[i].path {
+            add(mut out, w.file(), none, 0)
+            w.next()
         } else {
-            let path = files[j].path
+            let path = w.path
             let mut torn = false
-            while j < files.len() && files[j].path == path {
-                torn = torn || files[j].stage > 0
-                if !torn && (files[j].id != last[i].id || files[j].mode != last[i].mode) { add(mut out, files[j], last[i].id, last[i].mode) }
-                j = j + 1
+            while w.path == path {
+                let f = w.file()
+                torn = torn || f.stage > 0
+                if !torn && (f.id != last[i].id || f.mode != last[i].mode) { add(mut out, f, last[i].id, last[i].mode) }
+                w.next()
             }
             i = i + 1
         }
