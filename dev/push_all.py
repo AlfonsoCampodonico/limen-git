@@ -8,7 +8,7 @@ commits is pushed to a remote that has nothing or an older one. What comes
 there has to be whole, and the same that git finds. Some remotes say no, and
 some are not there at all.
 """
-import os, random, subprocess, sys, tempfile
+import os, random, subprocess, sys, tempfile, time
 
 tool = os.path.abspath(sys.argv[1])
 seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
@@ -114,4 +114,14 @@ for n in range(rounds):
     want = run("git", "rev-list", "--objects", tip).stdout
     if run("git", "rev-list", "--objects", tip, at=to).stdout != want:
         sys.exit(f"{what}: not the same objects")
+# what one that was killed has left goes with the next, once it is old
+for name, age in ("limen_ask_1.0", 200000), ("limen_got_2", 100):
+    with open(f"{here}/.git/{name}", "w"):
+        pass
+    os.utime(f"{here}/.git/{name}", (time.time() - age,) * 2)
+run("git", "init", "-q", "--bare", "--object-format=" + way, os.path.join(top, "last.git"))
+run(tool, "push", os.path.join(top, "last.git"), "main")
+left = [x for x in os.listdir(here + "/.git") if x.startswith("limen")]
+if left != ["limen_got_2"]:
+    sys.exit(f"after one that was killed there is {left}")
 print(f"{rounds} pushes, all whole")

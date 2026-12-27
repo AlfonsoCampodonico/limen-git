@@ -249,21 +249,14 @@ fn first_locked(mut s: write.Stage, t: Tree, steps: List[Step]) -> Result[(), St
     let (all, away) = steps.flat_map(|x| x.new.map(|f| [f]) ?? []).partition(|f| t.has(f.path))
     let plain = all.filter(|f| f.mode >> 12 == 8).map(|f| (f.path.slice(0, f.path.last_index_of("/") ?? 0), (f, None))).sort_by(|m| m.0)
     let none = Sight { folders: map(), items: map() }
-    // small pieces: what one waits for on the disk is time for another
-    let parts = group g {
-        for piece in plain.chunks((plain.len() / 32).max(32)) {
-            g.go(|| {
-                let mut last = ""
-                for (up, (f, _)) in piece {
-                    if up != last { write.make_folders(t.to, f.path)? }
-                    last = up
-                }
-                fill(t, piece, none)
-            })
+    let mut puts = few(plain.chunks((plain.len() / 32).max(32)), |piece| {
+        let mut last = ""
+        for (up, (f, _)) in piece {
+            if up != last { write.make_folders(t.to, f.path)? }
+            last = up
         }
-    }
-    let mut puts: List[write.Put] = []
-    for part in parts { puts = puts + part? }
+        fill(t, piece, none)
+    })?
     let rest = all.filter(|f| f.mode >> 12 != 8)
     // all folders come before any link, so that nothing is written through one
     for f in rest {
@@ -617,10 +610,7 @@ fn pour(t: Tree, steps: List[Step], all: Bool = false) -> Result[List[write.Put]
     }
     // the files of a folder one after another
     let plain = make.filter(|m| m.0.mode >> 12 == 8).map(|m| (m.0.path.slice(0, m.0.path.last_index_of("/") ?? 0), m)).sort_by(|m| m.0)
-    let done = group g {
-        for piece in plain.chunks((plain.len() / 16).max(32)) { g.go(|| fill(t, piece, sight)) }
-    }
-    for part in done { puts = puts + part? }
+    puts = puts + few(plain.chunks((plain.len() / 32).max(32)), |piece| fill(t, piece, sight))?
     for (f, text) in make {
         if f.mode >> 12 == 8 { continue }
         if f.mode == write.link_mode() && let Some(link) = t.link {
@@ -683,6 +673,28 @@ fn make_way(t: Tree, path: Str, mut folders: Map[Str, Bool]) -> Result[(), Str] 
         folders[up] = true
     }
     Ok(())
+}
+
+// Writes files a piece at a time, four pieces at once: with more, the disks of
+// macOS have them wait for each other, and take longer for all of it.
+fn few(pieces: List[List[(Str, (write.File, Option[Bytes]))]], does: fn(List[(Str, (write.File, Option[Bytes]))]) -> Result[List[write.Put], Str]) -> Result[List[write.Put], Str] {
+    let next = shared(0)
+    let parts = group g {
+        for _ in 0..<pieces.len().min(4) {
+            g.go(|| {
+                let mut out: List[write.Put] = []
+                while true {
+                    let k = next.update(|n| n + 1) - 1
+                    if k >= pieces.len() { break }
+                    out = out + does(pieces[k])?
+                }
+                Ok(out)
+            })
+        }
+    }
+    let mut puts: List[write.Put] = []
+    for part in parts { puts = puts + part? }
+    Ok(puts)
 }
 
 // Writes files, those of a folder together.
