@@ -116,7 +116,7 @@ pub fn switch(d: stage.Desk, work: Fs, wish: Wish) -> Result[Str, Str] {
     d.refuse(["post-checkout"], wish.no_hooks)?
     if let Some(what) = write.unfinished(d.w).find(|x| x != "bisect") { return Err("a {what} is not finished; finish it, or stop it with git, first") }
     let was = write.head(d.w)?
-    let who = settings.person(d.settings, d.env, d.clock, "committer")?
+    let who = settings.anyone(d.settings, d.env, d.clock)
     let mut name = wish.name
     let mut loose = wish.loose
     let mut fresh = wish.fresh
@@ -219,7 +219,7 @@ pub fn make(d: stage.Desk, name: Str, from: Str) -> Result[Str, Str] {
     let at = r.resolve(if from == "" { "HEAD" } else { from }).map_error(|e| if from == "" { "there is no commit yet to make a branch from" } else { e })?
     let id = r.peel(at, 1)?
     let note = if from != "" { from } else if was.branch == "" { "HEAD" } else { short(was.branch) }
-    write.branch(d.w, name, id, settings.person(d.settings, d.env, d.clock, "committer")?, "branch: Created from {note}")?
+    write.branch(d.w, name, id, settings.anyone(d.settings, d.env, d.clock), "branch: Created from {note}")?
     let (remote, theirs) = remote_of(d, from)
     if remote == "" { return Ok("") }
     write.follow(d.w, name, remote, theirs)?
@@ -234,9 +234,9 @@ pub fn rename(d: stage.Desk, old: Str, new: Str) -> Result[(), Str] {
         // it is only a name yet
         if !write.is_branch(new) { return Err("`{new}` cannot be the name of a branch") }
         if d.r.ref("refs/heads/{new}").is_some() { return Err("there is a branch {new} already") }
-        return write.go(d.w, "refs/heads/{new}", None, was, settings.person(d.settings, d.env, d.clock, "committer")?, "")
+        return write.go(d.w, "refs/heads/{new}", None, was, settings.anyone(d.settings, d.env, d.clock), "")
     }
-    write.rename_branch(d.w, old, new, settings.person(d.settings, d.env, d.clock, "committer")?)
+    write.rename_branch(d.w, old, new, settings.anyone(d.settings, d.env, d.clock))
 }
 
 // Removes a branch whose commits are all in another one: the one it follows,

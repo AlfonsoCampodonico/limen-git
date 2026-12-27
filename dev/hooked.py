@@ -23,10 +23,10 @@ kind = rng.choice(["sha1", "sha1", "sha256"])
 
 HOOK = r"""#!/bin/sh
 n=$(basename "$0")
-in=$(case $n in post-rewrite) cat;; esac | tr '\n' ';')
+in=$(case $n in (post-rewrite) cat;; esac | tr '\n' ';')
 say="$n [$*] in=$in pwd=$(basename "$PWD") IDX=$GIT_INDEX_FILE ED=$GIT_EDITOR PFX=${GIT_PREFIX-unset} RA=$GIT_REFLOG_ACTION AU=$GIT_AUTHOR_NAME/$GIT_AUTHOR_EMAIL/$GIT_AUTHOR_DATE"
 say="$say head=$(git rev-parse -q --verify HEAD) st=$(git status --porcelain | tr '\n' ',')"
-case $n in commit-msg|prepare-commit-msg) say="$say msg=$(tr '\n' '|' < "$1")";; esac
+case $n in (commit-msg|prepare-commit-msg) say="$say msg=$(tr '\n' '|' < "$1")";; esac
 [ -d .git/rebase-merge ] && say="$say rebasing"
 echo "$say" >> ../log
 [ -e ../no-$n ] && { echo "$n: no"; exit 1; }
