@@ -345,7 +345,6 @@ What it does not do:
 
 - Read mailmaps, or put the name of a function after `@@` as the `diff` of a
   language in `.gitattributes` would.
-- Show both sides of a conflict in `diff`.
 - Open reftables, split or sparse indexes, or repositories
   that borrow objects from others. It says so and stops.
 - Have the branch of a new worktree follow a remote one, as `branch` and
