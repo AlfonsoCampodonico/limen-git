@@ -1,0 +1,327 @@
+// `clone`: a new repository with all that another has. What git copies from
+// its templates beside what is needed, hooks that do nothing, is left out.
+use branches
+use config
+use hex
+use hooks
+use path
+use places
+use remotes
+use repo
+use settings
+use stage
+use turn
+use wire
+use write
+
+pub struct Wish {
+    pub from: Str,
+    // "" for one called as the repository is
+    pub to: Str,
+    // what to call the remote, "" for as the settings say
+    pub remote: Str,
+    // a branch or a tag to be on, "" for the remote's own
+    pub branch: Str,
+    pub bare: Bool,
+    // only the one branch, or `None` for all unless it is cut short
+    pub single: Option[Bool],
+    pub no_tags: Bool,
+    pub no_files: Bool,
+    // how many commits of each branch, 0 for all
+    pub deep: Int,
+}
+
+// The folder git would take for what is at an address.
+pub fn folder_of(url: Str, bare: Bool) -> Str {
+    let from = (url.index_of("://") ?? -3) + 3
+    let mut u = url.slice(from, url.len())
+    let web = from > 0
+    // a login is no part of a name
+    let host = u.slice(0, u.index_of("/") ?? u.len())
+    if let Some(a) = host.last_index_of("@") { u = u.slice(a + 1, u.len()) }
+    let slashes = |t: Str| {
+        let mut t = t
+        while t.ends_with("/") || t.ends_with(" ") { t = t.slice(0, t.len() - 1) }
+        t
+    }
+    u = slashes(u)
+    if u.ends_with("/.git") { u = slashes(u.slice(0, u.len() - 5)) }
+    // a host alone, without its port
+    if web && !u.contains("/") && let Some(k) = u.last_index_of(":") && u.slice(k + 1, u.len()).parse_int().is_some() { u = u.slice(0, k) }
+    u = u.slice((u.last_index_of("/") ?? -1) + 1, u.len())
+    u = u.slice((u.last_index_of(":") ?? -1) + 1, u.len())
+    if u.ends_with(".git") { u = u.slice(0, u.len() - 4) }
+    let words = wire.plain(u.to_bytes()).replace("\t", " ").replace("\n", " ").split(" ").filter(|w| w != "").join(" ")
+    if words == "" || !bare { words } else { "{words}.git" }
+}
+
+// Makes the clone, or nothing at all. `tell` says how far it is.
+pub fn run(reach: places.Reach, exec: Exec, env: Env, clock: Clock, wish: Wish, tell: fn(Str)) -> Result[(), Str] {
+    let far = wire.far(wish.from)?
+    // a folder is written with its whole path
+    let mut url = wish.from
+    if far.is_here() && !url.starts_with("file://") {
+        let at = places.join(reach.path, url)
+        let is = |fs: Fs| fs.exists("HEAD") && fs.is_dir("objects")
+        let some = [at, "{at}.git"].any(|p| is(reach.folder("{p}/.git")) || is(reach.folder(p)) || (reach.folder(p).read(".git") ?? "").starts_with("gitdir:"))
+        if !some { return Err("there is no repository in {url}") }
+        if !url.starts_with("/") {
+            url = if reach.path == "/" { "/{url}" } else { "{reach.path}/{url}" }
+        }
+    }
+    let name = if wish.to != "" { wish.to } else { folder_of(wish.from, wish.bare) }
+    if name == "" || name == "." && wish.to == "" || name == ".." && wish.to == "" { return Err("say what folder to clone it into: its address does not have a name for one") }
+    let to = places.join(reach.path, name)
+    let here = reach.folder(to)
+    if here.exists("") && !(here.is_dir("") && (here.list("").map_error(|e| "{to}: {e.message()}")?).is_empty()) { return Err("{name} is there already, and is not an empty folder") }
+    tell("Cloning into {if wish.bare { "bare repository " } else { "" }}'{name}'...\n")
+
+    let mut made: List[Str] = []
+    let mut at = to
+    while !reach.folder(at).exists("") {
+        made.push(at)
+        at = places.parent(at)
+    }
+    let mut made_all: Result[(), Str] = Ok(())
+    for p in made.reverse() {
+        if made_all.is_ok() { made_all = in_parent(reach, p, |fs, name| fs.make_dir(name)).map_error(|e| "{p}: {e.message()}") }
+    }
+    let done = match made_all {
+        Ok(_) => fill(reach.folder(to), to, reach, exec, env, clock, { wish with from: url }),
+        Err(e) => Err(e),
+    }
+    match done {
+        Err(e) => {
+            // it was empty before, or not there
+            if here.is_dir("") {
+                let _ = write.wipe(here, "")
+            }
+            for p in made {
+                let _ = in_parent(reach, p, |fs, name| fs.remove(name))
+            }
+            Err(e)
+        },
+        Ok(after) => {
+            if after.note != "" { tell("{after.note}\n") }
+            files(places.reach(reach.folder(to), reach.folder("/")), exec, env, clock, after).map_error(|e| "the clone is there, but not its files: {e}\n`limen-git status` shows what is missing, and `git restore --source=HEAD :/` writes it")
+        },
+    }
+}
+
+// Does something to a folder from the one it is in.
+fn in_parent(reach: places.Reach, path: Str, does: fn(Fs, Str) -> Result[(), IoError]) -> Result[(), IoError] {
+    does(reach.folder(places.parent(path)), path.slice((path.last_index_of("/") ?? -1) + 1, path.len()))
+}
+
+// What is left to do once the history is here.
+struct After {
+    remote: Str,
+    // the commit whose files are to be written, none for no files
+    commit: Bytes,
+    // what a person is to know
+    note: Str,
+}
+
+// The settings a new repository begins with, which say what this disk can do.
+fn first_config(git: Fs, bare: Bool, wide: Int) -> Result[Str, Str] {
+    let probe = "limen_probe"
+    write.told(git.write(probe, ""), probe)?
+    let mut modes = git.set_executable(probe, true).is_ok()
+    let is = |fs: Fs| (path.items(fs, "", only: Some([probe])) ?? []).any(|i| i.is_executable)
+    modes = modes && is(git) && git.set_executable(probe, false).is_ok() && !is(git)
+    let folds = git.exists("LIMEN_PROBE")
+    write.told(git.remove(probe), probe)?
+    // a disk of a Mac takes one letter for the same letter and its accent
+    let (one, two) = ("limen_\u{c4}", "limen_A\u{308}")
+    write.told(git.write(one, ""), one)?
+    let joins = git.exists(two)
+    write.told(git.remove(one), one)?
+    let mut out = "[core]\n\trepositoryformatversion = {if wide == 32 { 1 } else { 0 }}\n\tfilemode = {modes}\n\tbare = {bare}\n"
+    if !bare { out = out + "\tlogallrefupdates = true\n" }
+    if folds { out = out + "\tignorecase = true\n" }
+    if joins { out = out + "\tprecomposeunicode = true\n" }
+    if wide == 32 { out = out + "[extensions]\n\tobjectformat = sha256\n" }
+    Ok(out)
+}
+
+// A name or an address as it is written in the settings.
+fn quoted(text: Str) -> Str {
+    let t = text.replace("\\", "\\\\").replace("\"", "\\\"")
+    if text.contains("#") || text.contains(";") || text.starts_with(" ") || text.ends_with(" ") { "\"{t}\"" } else { t }
+}
+
+fn fill(to: Fs, path: Str, reach: places.Reach, exec: Exec, env: Env, clock: Clock, wish: Wish) -> Result[After, Str] {
+    let git = if wish.bare { to } else { to.under(".git") }
+    let own = if wish.bare { "" } else { ".git/" }
+    for folder in ["objects/pack", "objects/info", "refs/heads", "refs/tags", "info", "hooks"] { write.make_folders(to, "{own}{folder}/x")? }
+    write.told(git.write("HEAD", "ref: refs/heads/main\n"), "HEAD")?
+    write.told(git.write("info/exclude", "# What git is to leave alone in this clone only, as in a .gitignore.\n"), "info/exclude")?
+    write.told(git.write("description", "Unnamed repository; edit this file 'description' to name the repository.\n"), "description")?
+    let mut wide = 20
+    let mut core = first_config(git, wish.bare, wide)?
+    write.told(git.write("config", core), "config")?
+    let open = || {
+        let there = places.reach(to, reach.folder("/"))
+        let Some(at) = there.open(path)? else { return Err("{path} did not become a repository") }
+        stage.desk(repo.open(there, at)?, there, env, clock)
+    }
+    let mut d = open()?
+    // what a person has every new repository begin with
+    let template = settings.at_home(config.get(d.settings, "init", "", "templatedir"), env.get("HOME") ?? "")
+    if template != "" {
+        let line = remotes.line_to(d, exec)
+        let got = line.run("for f in \"$1\"/*; do if [ -e \"$f\" ]; then cp -R \"$f\" \"$2/\" || exit 1; fi; done", [places.join(path, template), d.r.at.git_path])?
+        if got.code != 0 { return Err("init.templateDir: {wire.plain(got.stderr.to_bytes()).trim()}") }
+        let theirs = git.read("config") ?? ""
+        if theirs != core { core = "{theirs}{if theirs == "" || theirs.ends_with("\n") { "" } else { "\n" }}{core}" }
+        write.told(git.write("config", core), "config")?
+        d = open()?
+    }
+    let set = config.get(d.settings, "clone", "", "defaultremotename")
+    let name = if wish.remote != "" { wish.remote } else if set != "" { set } else { "origin" }
+    if !write.is_ref("refs/remotes/{name}/x") || name.contains("\n") { return Err("`{name}` cannot be the name of a remote") }
+    let single = wish.single ?? (wish.deep > 0)
+
+    // what is there: it says itself which way it names its objects
+    let line = remotes.line_to(d, exec)
+    let mut far = (remotes.remote(d, wish.from, false)?).far
+    let starts = if wish.no_tags && wish.branch == "" { ["HEAD", "refs/heads/"] } else { ["HEAD", "refs/heads/", "refs/tags/"] }
+    let mut asked = remotes.ask_refs(line, mut far, "upload-pack", starts, wide)
+    if asked == Err(remotes.other_names()) {
+        wide = 32
+        core = core.replace(first_config(git, wish.bare, 20)?, first_config(git, wish.bare, wide)?)
+        write.told(git.write("config", core), "config")?
+        d = open()?
+        asked = remotes.ask_refs(line, mut far, "upload-pack", starts, wide)
+    }
+    let there = asked?
+    let refs = there.refs.filter(|t| t.name == "HEAD" || write.is_ref(t.name))
+    let heads = refs.filter(|t| t.name.starts_with("refs/heads/"))
+    let ref = |full: Str| refs.find(|t| t.name == full)
+    let head = ref("HEAD")
+
+    // what branch the remote is on: one that does not say so is taken to be on
+    // the likeliest of those that are at the same commit
+    let usual = config.get(d.settings, "init", "", "defaultbranch")
+    let usual = if usual == "" { "master" } else { usual }
+    let mut theirs: Option[remotes.Theirs] = None
+    if let Some(h) = head {
+        let same = heads.filter(|t| t.id == h.id && (!single || wish.branch == "" || t.name == "refs/heads/{wish.branch}"))
+        theirs = if h.same != "" { ref(h.same) } else {
+            let mut best = same.first()
+            for n in ["master", usual] {
+                if let Some(t) = same.find(|t| t.name == "refs/heads/{n}") { best = Some(t) }
+            }
+            best
+        }
+    }
+    let mut on = theirs
+    if wish.branch != "" {
+        on = ref("refs/heads/{wish.branch}")
+        if on.is_none() { on = ref("refs/tags/{wish.branch}") }
+        if on.is_none() { return Err("there is no branch or tag {wish.branch} in {far.shown}") }
+    }
+
+    // what of it is to be here
+    let under = if wish.bare { "refs/heads/" } else { "refs/remotes/{name}/" }
+    let mut take = if !single { heads } else if let Some(t) = on { [t] } else { [] }
+    let all_tags = refs.filter(|t| t.name.starts_with("refs/tags/"))
+    if !wish.no_tags && !single { take = take + all_tags }
+    if let Some(t) = on && !take.any(|x| x.name == t.name) { take.push(t) }
+    let mut wants = take.map(|t| t.id)
+    let loose = on.is_none() && wish.branch == ""
+    if loose && let Some(h) = head { wants.push(h.id) }
+    let spec = if wish.bare && !single { "" } else if !single { "+refs/heads/*:{under}*" } else if let Some(t) = on {
+        if t.name.starts_with("refs/tags/") { "+{t.name}:{t.name}" } else { "+{t.name}:{under}{remotes.short(t.name)}" }
+    } else { "" }
+    let mut text = "{core}[remote \"{quoted_name(name)}\"]\n\turl = {quoted(wish.from)}\n"
+    if spec != "" && !wish.bare { text = "{text}\tfetch = {spec}\n" }
+    if wish.no_tags { text = "{text}\ttagOpt = --no-tags\n" }
+    write.told(git.write("config", text), "config")?
+
+    if !wants.is_empty() {
+        let cuts = remotes.get(d, line, mut far, there, wants.distinct(), [], !wish.no_tags, whole: true, deep: wish.deep)?
+        if !cuts.is_empty() { write.told(git.write("shallow", cuts.distinct().map(|id| hex.encode(id)).sort().map(|l| "{l}\n").join("")), "shallow")? }
+    }
+    d = open()?
+    let mut r = d.r
+    if single && !wish.no_tags {
+        for t in all_tags {
+            if !take.any(|x| x.name == t.name) && remotes.there_is(mut r, t.id) { take.push(t) }
+        }
+    }
+    let mut lines: List[(Str, Str)] = []
+    for t in take {
+        let full = if t.name.starts_with("refs/heads/") { under + remotes.short(t.name) } else { t.name }
+        let id = hex.encode(t.id)
+        lines.push((full, if t.peeled.is_empty() { "{id} {full}\n" } else { "{id} {full}\n^{hex.encode(t.peeled)}\n" }))
+    }
+    if !lines.is_empty() { write.told(git.write("packed-refs", "# pack-refs with: peeled fully-peeled sorted \n" + lines.sort_by(|l| l.0).map(|l| l.1).join("")), "packed-refs")? }
+
+    let me = remotes.who(d)
+    let note = "clone: from {far.shown}"
+    if !wish.bare && let Some(t) = theirs && take.any(|x| x.name == t.name) { write.point_ref(d.w, "{under}HEAD", under + remotes.short(t.name), None, t.id, me, note)? }
+    let follows = |branch: Str| {
+        write.follow(d.w, branch, name, "refs/heads/{branch}")?
+        let how = config.get(d.settings, "branch", "", "autosetuprebase")
+        if how != "always" && how != "remote" { return Ok(()) }
+        write.told(git.append("config", "\trebase = true\n"), "config")
+    }
+    let mut out = After { remote: name, commit: bytes([]), note: "" }
+    let Some(at) = if let Some(t) = on { Some(t.id) } else { head.map(|h| h.id) } else {
+        // nothing is there yet, or its HEAD is on a branch that is not
+        let full = if there.unborn != "" && write.is_ref(there.unborn) { there.unborn } else { "refs/heads/{usual}" }
+        write.told(git.write("HEAD", "ref: {full}\n"), "HEAD")?
+        if !wish.bare { follows(remotes.short(full))? }
+        out.note = if refs.is_empty() { "warning: the repository is empty" } else { "warning: the remote is on a branch that is not there, so no files were written" }
+        return Ok(out)
+    }
+    let commit = r.peel(at, 1)?
+    let branch = on.map(|t| t.name.starts_with("refs/heads/")) ?? false
+    if branch {
+        let full = on.map(|t| t.name) ?? ""
+        write.told(git.write("HEAD", "ref: {full}\n"), "HEAD")?
+        if !wish.bare {
+            write.advance(d.w, write.head(d.w)?, commit, me, note)?
+            follows(remotes.short(full))?
+        }
+    } else {
+        write.go(d.w, "", Some(commit), write.Head { branch: "", id: None }, me, note)?
+        if !wish.bare { out.note = "HEAD is at {r.store.brief(commit)}, on no branch: `limen-git switch -c NAME` makes one" }
+    }
+    if !wish.bare && !wish.no_files { out.commit = commit }
+    Ok(out)
+}
+
+fn quoted_name(name: Str) -> Str { name.replace("\\", "\\\\").replace("\"", "\\\"") }
+
+// Writes the files of the commit that the clone is on.
+fn files(reach: places.Reach, exec: Exec, env: Env, clock: Clock, after: After) -> Result[(), Str] {
+    if after.commit.is_empty() { return Ok(()) }
+    let Some(at) = reach.open(reach.path)? else { return Err("it is not a repository any more") }
+    let d = stage.desk(repo.open(reach, at)?, reach, env, clock)?
+    let mut r = d.r
+    let tree = (r.commit(after.commit)?).tree
+    let steps = turn.steps(d.w, bytes([]), tree, d.reader())?
+    let line = remotes.line_to(d, exec)
+    hooks.large(d, line, after.remote, after.commit, tree, steps, true)?
+    turn.turn(d.w, branches.tree_of(d, reach.folder(at.root), branches.rules_of(d, tree, steps.map(|s| s.path))?), steps)?
+    let zero = (0..<r.wide * 2).map(|_| "0").join("")
+    let done = hooks.run(d, line, "post-checkout", [zero, hex.encode(after.commit), "1"])?
+    if done.code == 0 { Ok(()) } else { Err("the hook post-checkout says no{if done.stdout.trim() == "" { "" } else { ":\n{done.stdout.trim()}" }}") }
+}
+
+test "the folder of an address" {
+    for (url, name) in [
+        ("https://example.com/a/b.git", "b"),
+        ("https://example.com/a/b/", "b"),
+        ("https://ann:pw@example.com:80/", "example.com"),
+        ("ann@host:b.git", "b"),
+        ("ann@host:a/b.git/", "b"),
+        ("../up.git", "up"),
+        ("/x/y/.git", "y"),
+        ("/x/y//", "y"),
+        ("ssh://host:22/x/c d.git", "c d"),
+    ] { assert(folder_of(url, false) == name) }
+    assert(folder_of("/x/y", true) == "y.git")
+}

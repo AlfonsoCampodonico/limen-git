@@ -75,7 +75,7 @@ pub fn remote(d: stage.Desk, name: Str, push: Bool) -> Result[Remote, Str] {
     if own.len() > 1 || push && own.is_empty() && of("url").len() > 1 { return Err("{name} has more than one address to push to, which is not done here: use git for it") }
     if let Some(p) = own.first() { url = p }
     if url == "" {
-        if !name.contains("/") && !name.contains(":") { return Err("there is no remote {name}") }
+        if !name.contains("/") && !name.contains(":") && name != "." && name != ".." { return Err("there is no remote {name}") }
         url = name
     }
     // an address can be written short, and be another one to push to
@@ -152,6 +152,8 @@ pub struct Answer {
     // whether it speaks version 2, and in the older one what it can do
     new: Bool,
     pub can: Str,
+    // the branch that a HEAD with no commit yet is on, where that is told
+    pub unborn: Str,
 }
 
 // Fetches, and gives what git would say of it, and whether all went well.
@@ -270,7 +272,7 @@ pub fn fetch(d: stage.Desk, exec: Exec, wish: Fetch) -> Result[(Str, Bool), Str]
         if moves.any(|m| m.id == to) || there_is(mut r, to) { early[t.name] = true }
     }
     if !wants.is_empty() {
-        get(d, line, mut far, there.new, wants.distinct(), seen.tips, !new_tags.is_empty())?
+        let _ = get(d, line, mut far, there, wants.distinct(), seen.tips, !new_tags.is_empty())?
         r = { r with store: store.open(r.at.shared, r.wide) }
     }
     for t in new_tags {
@@ -481,6 +483,8 @@ pub fn ask_refs(line: wire.Line, mut far: wire.Far, service: Str, starts: List[S
     wire.apart(mut q)
     wire.say(mut q, "peel\n")
     wire.say(mut q, "symrefs\n")
+    // older ones pass over what they do not know
+    if starts.contains("HEAD") { wire.say(mut q, "unborn\n") }
     // git asks for all when they are many
     if starts.len() < 500 {
         for s in starts { wire.say(mut q, "ref-prefix {s}\n") }
@@ -491,8 +495,9 @@ pub fn ask_refs(line: wire.Line, mut far: wire.Far, service: Str, starts: List[S
         wire.flush(mut none)
         return refs_in(line.ask(mut far, service, none, true, false)?, wide)
     }
-    // most speak version 2, and can be asked at once
-    if let Ok(b) = line.ask(mut far, service, q, false, true) && let Ok(a) = refs_in(b, wide) { return Ok(a) }
+    // most speak version 2, and can be asked at once; one with nothing at all
+    // may name its objects another way, which it says only at first
+    if let Ok(b) = line.ask(mut far, service, q, false, true) && let Ok(a) = refs_in(b, wide) && (!a.refs.is_empty() || !far.is_web()) { return Ok(a) }
     let b = line.ask(mut far, service, q, true, true)?
     let a = refs_in(b, wide)?
     if !a.new || !a.refs.is_empty() { return Ok(a) }
@@ -505,6 +510,7 @@ fn refs_in(b: Bytes, wide: Int) -> Result[Answer, Str] {
     let mut new = false
     let mut old = false
     let mut can = ""
+    let mut unborn = ""
     while true {
         match l.next()? {
             Over => { break },
@@ -530,7 +536,10 @@ fn refs_in(b: Bytes, wide: Int) -> Result[Answer, Str] {
                 }
                 let t = if zero < line.len() { line.slice(0, zero).to_str() } else { t }
                 let id = store.unhex(line, 0, wide)
-                if t.starts_with("unborn ") { continue }
+                if t.starts_with("unborn ") {
+                    if t.starts_with("unborn HEAD symref-target:") { unborn = t.slice(26, t.len()) }
+                    continue
+                }
                 if id.is_empty() || t.len() < wide * 2 + 2 || line[wide * 2] != 32 { return Err("the remote does not answer as git does") }
                 let words = t.slice(wide * 2 + 1, t.len())
                 if words == "capabilities^\{}" { continue }
@@ -552,17 +561,20 @@ fn refs_in(b: Bytes, wide: Int) -> Result[Answer, Str] {
             },
         }
     }
-    Ok(Answer { refs: out, new: !old, can: can })
+    Ok(Answer { refs: out, new: !old, can: can, unborn: unborn })
 }
 
-fn other_names() -> Str { "the remote names its objects another way (SHA-1 or SHA-256) than this repository" }
+pub fn other_names() -> Str { "the remote names its objects another way (SHA-1 or SHA-256) than this repository" }
 
 // Gets what is wanted with all it needs, and keeps it once it was looked
-// through.
-fn get(d: stage.Desk, line: wire.Line, mut far: wire.Far, new: Bool, wants: List[Bytes], tips: List[Bytes], tags: Bool) -> Result[(), Str] {
+// through. `whole` is for a new clone: it stays one pack, and with `deep` not
+// 0 has only so many commits of each. Gives those that miss what is before
+// them.
+pub fn get(d: stage.Desk, line: wire.Line, mut far: wire.Far, there: Answer, wants: List[Bytes], tips: List[Bytes], tags: Bool, whole: Bool = false, deep: Int = 0) -> Result[List[Bytes], Str] {
+    let new = there.new
     let mut r = d.r
     let wide = r.wide
-    let ends = r.shallow()
+    let mut ends = r.shallow()
     let mut q = bytes([])
     let haves = sample(mut r, tips, ends)?
     if new {
@@ -574,24 +586,29 @@ fn get(d: stage.Desk, line: wire.Line, mut far: wire.Far, new: Bool, wants: List
         wire.say(mut q, "ofs-delta")
         if tags { wire.say(mut q, "include-tag") }
         for id in ends.keys() { wire.say(mut q, "shallow {hex.encode(id)}\n") }
+        if deep > 0 { wire.say(mut q, "deepen {deep}\n") }
         for id in wants { wire.say(mut q, "want {hex.encode(id)}\n") }
         for id in haves { wire.say(mut q, "have {hex.encode(id)}\n") }
         wire.say(mut q, "done\n")
         wire.flush(mut q)
     } else {
         for (k, id) in wants.with_index() {
-            let can = if k > 0 { "" } else { " side-band-64k ofs-delta no-progress{if tags { " include-tag" } else { "" }}{if wide == 32 { " object-format=sha256" } else { "" }} {agent()}" }
+            let can = if k > 0 { "" } else { " side-band-64k ofs-delta no-progress{if tags { " include-tag" } else { "" }}{if deep > 0 { " shallow" } else { "" }}{if wide == 32 { " object-format=sha256" } else { "" }} {agent()}" }
             wire.say(mut q, "want {hex.encode(id)}{can}\n")
         }
         for id in ends.keys() { wire.say(mut q, "shallow {hex.encode(id)}\n") }
+        if deep > 0 { wire.say(mut q, "deepen {deep}\n") }
         wire.flush(mut q)
         for id in haves { wire.say(mut q, "have {hex.encode(id)}\n") }
         wire.say(mut q, "done\n")
     }
-    let pack = pack_in(line.ask(mut far, "upload-pack", q, false, new)?)?
+    let (pack, cuts) = pack_in(line.ask(mut far, "upload-pack", q, false, new)?, wide)?
     if pack.is_empty() { return Err("the remote sent nothing") }
     let most = config.get(d.settings, "fetch", "", "unpacklimit").parse_int() ?? (config.get(d.settings, "transfer", "", "unpacklimit").parse_int() ?? 100)
-    let t = packs.take(pack, wide, most - 1, ends)?
+    if whole {
+        for id in cuts { ends[id] = true }
+    }
+    let t = packs.take(pack, wide, if whole { -1 } else { most - 1 }, ends)?
     let came = map(t.ids.map(|id| (id, true)))
     for id in t.needs {
         if !there_is(mut r, id) { return Err("the remote left out {hex.encode(id)}, which what it sent needs; nothing was changed") }
@@ -599,13 +616,16 @@ fn get(d: stage.Desk, line: wire.Line, mut far: wire.Far, new: Bool, wants: List
     for id in wants {
         if !came.contains(id) && !there_is(mut r, id) { return Err("the remote did not send {hex.encode(id)}; nothing was changed") }
     }
-    packs.keep(t, d.w)
+    packs.keep(t, d.w)?
+    Ok(cuts)
 }
 
-fn pack_in(b: Bytes) -> Result[Bytes, Str] {
+// The pack in an answer, and the commits it says to be cut off at.
+fn pack_in(b: Bytes, wide: Int) -> Result[(Bytes, List[Bytes]), Str] {
     let mut l = wire.lines(b)
     let mut out = bytes([])
     out.reserve(b.len())
+    let mut cuts: List[Bytes] = []
     let mut inside = false
     while true {
         match l.next()? {
@@ -615,6 +635,10 @@ fn pack_in(b: Bytes) -> Result[Bytes, Str] {
                 if !inside {
                     let t = if line.len() < 1000 { wire.text(line) } else { "" }
                     if t.starts_with("ERR ") { return Err("the remote says: {wire.plain(line.slice(4, line.len())).trim()}") }
+                    if t.starts_with("shallow ") {
+                        cuts.push(store.unhex(line, 8, wide))
+                        continue
+                    }
                     // it can say what it speaks before the answer
                     if ["packfile", "acknowledgments", "shallow-info", "version 1", "version 2", "ready"].contains(t) || t == "NAK" || t.starts_with("ACK ") || line.is_empty() || line[0] > 3 { continue }
                     inside = true
@@ -624,7 +648,7 @@ fn pack_in(b: Bytes) -> Result[Bytes, Str] {
             },
         }
     }
-    Ok(out)
+    Ok((out, cuts))
 }
 
 // Commits that are here, for the remote to find ones it knows: what the refs

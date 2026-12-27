@@ -1,0 +1,121 @@
+// `pull`: a fetch, and a merge of what it says is to be merged.
+use branches
+use changes
+use config
+use hex
+use hooks
+use merges
+use places
+use remotes
+use repo
+use stage
+use store
+use turn
+use wire
+use write
+
+pub struct Wish {
+    pub fetch: remotes.Fetch,
+    // `only`, `no`, `yes`, or "" for as the settings say
+    pub ff: Str,
+    // `None` for as the settings say
+    pub rebase: Option[Bool],
+    pub no_hooks: Bool,
+    pub no_sign: Bool,
+}
+
+// Pulls, and gives what there is to say of the merge, and whether it is done or
+// has conflicts. `tell` is given what the fetch did.
+pub fn run(d: stage.Desk, reach: places.Reach, exec: Exec, wish: Wish, tell: fn(Str)) -> Result[(Str, Bool), Str] {
+    if d.r.at.root == "" { return Err("this repository has no files beside it, only their history: use fetch") }
+    if let Some(what) = write.unfinished(d.w).find(|x| x != "bisect" && x != "rebase") { return Err("a {what} is not finished; commit it, or stop it with {if what == "merge" { "limen-git merge --abort" } else { "git" }}, first") }
+    if (write.peek(d.w)?).torn() { return Err("the index has files that were not merged: put them right and add them first") }
+    let on = remotes.on_branch(d)
+    let mut ff = wish.ff
+    if ff == "" {
+        let set = config.get(d.settings, "pull", "", "ff").to_lower()
+        ff = if set == "only" { "only" } else if set == "" { "" } else if config.yes(set) { "yes" } else { "no" }
+        // what is asked for here counts more than what is set
+        if ff == "only" && wish.rebase.is_some() { ff = "yes" }
+    }
+    let own = config.get(d.settings, "branch", on, "rebase").to_lower()
+    let set = if own != "" { own } else { config.get(d.settings, "pull", "", "rebase").to_lower() }
+    let rebase = wish.rebase ?? (set != "" && !["false", "no", "off", "0"].contains(set))
+    let chosen = wish.rebase.is_some() || set != ""
+
+    if rebase && is_dirty(d)? { return Err("there are changes that are not committed, and {if config.yes(config.get(d.settings, "rebase", "", "autostash")) { "rebase.autoStash says to put them aside, which is for git to do" } else { "a rebase wants none; --no-rebase goes without one" }}") }
+
+    let was = write.head(d.w)?
+    let (text, good) = remotes.fetch(d, exec, wish.fetch)?
+    tell(text)
+    if !good { return Err("some refs were left as they are, so nothing was merged") }
+    // the objects that came are in a pack that was not there before
+    let Some(at) = reach.open(d.r.at.root)? else { return Err("this is not a repository any more") }
+    let d = stage.desk(repo.open(reach, at)?, reach, d.env, d.clock)?
+    let mut r = d.r
+    let mut some: List[(Bytes, Str)] = []
+    for l in (d.w.git.read("FETCH_HEAD") ?? "").lines() {
+        let parts = l.split("\t")
+        if parts.len() < 3 || parts[1] != "" { continue }
+        let what = parts.skip(2).join("\t")
+        some.push((store.unhex(parts[0].to_bytes(), 0, r.wide), if what.ends_with(" of .") { what.slice(0, what.len() - 5) } else { what }))
+    }
+    if some.is_empty() {
+        return Err(if on == "" { "HEAD is on no branch: say what to pull, as in `pull origin main`" } else if wish.fetch.specs.is_empty() && config.get(d.settings, "branch", on, "merge") == "" { "{on} follows no branch of a remote: say what to pull, as in `pull origin {on}`" } else { "the remote has nothing that is to be merged into {on}" })
+    }
+    if some.len() > 1 { return Err("more than one branch is to be merged at once, which is for git to do") }
+    let (said, called) = some[0]
+    let theirs = r.peel(said, 1)?
+    if theirs != said { return Err("{called} is a tag with a message of its own, which git puts in the merge: use git") }
+    let work = reach.folder(at.root)
+    let tree = (r.commit(theirs)?).tree
+    let line = remotes.line_to(d, exec)
+    let from = if wish.fetch.from == "" { remotes.usual(d) } else { wish.fetch.from }
+
+    let Some(ours) = was.id else {
+        let steps = turn.steps(d.w, bytes([]), tree, d.reader())?
+        hooks.large(d, line, from, theirs, tree, steps, false)?
+        turn.turn(d.w, branches.tree_of(d, work, branches.rules_of(d, tree, steps.map(|s| s.path))?), steps)?
+        write.advance(d.w, was, theirs, remotes.who(d), "initial pull")?
+        return Ok(("", true))
+    }
+    let bases = r.bases(ours, theirs)?
+    let apart = !bases.contains(ours) && !bases.contains(theirs)
+    if ff == "only" && apart { return Err("the two went different ways, and it was to be a fast-forward only") }
+    if apart && ff == "" && !chosen { return Err("the two went different ways: say --no-rebase to merge them, or --ff-only for never, or set pull.rebase or pull.ff") }
+    if rebase && ff != "only" {
+        if apart { return Err("the settings or --rebase say to rebase, which is for git to do: what there is was fetched, and --no-rebase merges it") }
+        // our own commits are on top of theirs already
+        if bases.contains(theirs) && ours != theirs { return Ok(("Already up to date.", true)) }
+    }
+    let to_come = !bases.contains(theirs)
+    // git runs this one once all is done, and so can this
+    let after = to_come && !wish.no_hooks && d.runs("post-merge")
+    if to_come { hooks.large(d, line, from, theirs, tree, turn.steps(d.w, (r.commit(ours)?).tree, tree, d.reader())?, false)? }
+    let (text, done) = merges.run(d, work, merges.Wish {
+        name: hex.encode(theirs),
+        message: "",
+        ff: if rebase && ff != "only" { "yes" } else { ff },
+        no_hooks: wish.no_hooks,
+        no_sign: wish.no_sign,
+        called: called,
+        noted: wish.fetch.said,
+        after: true,
+    })?
+    if after && done {
+        let ran = hooks.run(d, line, "post-merge", ["0"])?
+        return Ok(("{text}{if ran.stdout.trim() == "" { "" } else { "\n{ran.stdout.trim()}" }}", true))
+    }
+    Ok((text, done))
+}
+
+// Whether a file that git knows is not as it was committed.
+fn is_dirty(d: stage.Desk) -> Result[Bool, Str] {
+    let mut r = d.r
+    let known = d.index_of()?
+    let tree = match r.head() {
+        Some(h) => (r.commit(h)?).tree,
+        None => bytes([]),
+    }
+    Ok(!(changes.staged(mut r, tree, known)?).is_empty() || !(changes.disk(r, known, false)?).changed.is_empty())
+}

@@ -1,7 +1,9 @@
 // The commands that reach other repositories. They are a program of their own,
 // so that limen-git itself needs no right to the network or to start others:
 // this one starts curl, ssh and what a person has git ask for a login.
+use clones
 use places
+use pulls
 use push
 use remotes
 use repo
@@ -10,22 +12,112 @@ use stage
 fn main(root: Root) -> Result[(), Str] {
     let args = root.args()
     let what = args.get(0) ?? ""
-    if what != "fetch" && what != "push" { return Err(usage()) }
+    if !["clone", "fetch", "pull", "push"].contains(what) { return Err(usage()) }
     // it has all of the disk, and has to be told where in it this is
     let at = (root.exec.run("pwd", ["-P"]).map_error(|e| "pwd: {e.message()}")?).stdout.trim()
     if !at.starts_with("/") { return Err("where this was started cannot be told") }
     let reach = places.reach(if at == "/" { root.fs } else { root.fs.under(at.slice(1, at.len())) }, root.fs)
+    if what == "clone" { return clone(root.stderr, reach, root.exec, root.env, root.clock, args.skip(1)) }
     let r = repo.open(reach, reach.find(reach.path)?)?
     let d = stage.desk(r, reach, root.env, root.clock)?
+    if what == "pull" { return pull(root.stdout, root.stderr, d, reach, root.exec, args.skip(1)) }
     if what == "push" { send(root.stdout, root.stderr, d, root.exec, args.skip(1)) } else { fetch(root.stderr, d, root.exec, args.skip(1)) }
 }
 
 fn usage() -> Str {
     [
-        "usage: limen-git-remote fetch [--all | REMOTE [REFSPEC...]] [--prune] [--tags | --no-tags] [--force]",
+        "usage: limen-git-remote clone URL [FOLDER] [--branch NAME] [--single-branch] [--depth N] [--no-tags]",
+        "                              [--origin NAME] [--bare] [--no-checkout]",
+        "       limen-git-remote fetch [--all | REMOTE [REFSPEC...]] [--prune] [--tags | --no-tags] [--force]",
+        "       limen-git-remote pull [REMOTE [REFSPEC...]] [--ff-only | --no-ff | --ff] [--no-rebase] [--prune]",
+        "                             [--tags | --no-tags] [--force] [--no-verify] [--no-gpg-sign]",
         "       limen-git-remote push [-u] [REMOTE [REFSPEC...]] [--force | --force-with-lease[=REF[:ID]]] [--delete]",
         "                             [--all] [--tags] [--follow-tags] [--no-verify] [--dry-run]",
     ].join("\n")
+}
+
+fn clone(err: Stderr, reach: places.Reach, exec: Exec, env: Env, clock: Clock, args: List[Str]) -> Result[(), Str] {
+    let mut wish = clones.Wish { from: "", to: "", remote: "", branch: "", bare: false, single: None, no_tags: false, no_files: false, deep: 0 }
+    let mut names: List[Str] = []
+    let mut plain = false
+    let mut i = 0
+    while i < args.len() {
+        let mut a = args[i]
+        i = i + 1
+        if plain {
+            names.push(a)
+            continue
+        }
+        // what goes with it can be the next word, or come after a `=`
+        let mut with = ""
+        if ["-b", "-o"].any(|o| a.starts_with(o) && a.len() > 2) {
+            with = a.slice(2, a.len())
+            a = a.slice(0, 2)
+        } else if a.starts_with("--") && let Some(k) = a.index_of("=") {
+            with = a.slice(k + 1, a.len())
+            a = a.slice(0, k)
+        } else if ["-b", "--branch", "-o", "--origin", "--depth"].contains(a) {
+            if i == args.len() { return Err("clone {a} wants one more word") }
+            with = args[i]
+            i = i + 1
+        }
+        match a {
+            "-b" | "--branch" => { wish.branch = with },
+            "-o" | "--origin" => { wish.remote = with },
+            "--depth" => {
+                wish.deep = with.parse_int() ?? 0
+                if wish.deep < 1 { return Err("clone --depth takes a number above 0") }
+            },
+            _ if with != "" => { return Err("clone does not know {a}") },
+            "--bare" => { wish.bare = true },
+            "--single-branch" => { wish.single = Some(true) },
+            "--no-single-branch" => { wish.single = Some(false) },
+            "--no-tags" => { wish.no_tags = true },
+            "-n" | "--no-checkout" => { wish.no_files = true },
+            "--" => { plain = true },
+            _ => {
+                if a.starts_with("-") { return Err("clone does not know {a}") }
+                names.push(a)
+            },
+        }
+    }
+    if names.is_empty() || names.len() > 2 { return Err(usage()) }
+    if wish.bare && wish.remote != "" { return Err("clone --bare takes no --origin") }
+    wish.from = names[0]
+    wish.to = names.get(1) ?? ""
+    clones.run(reach, exec, env, clock, wish, |text| err.write(text))
+}
+
+fn pull(out: Stdout, err: Stderr, d: stage.Desk, reach: places.Reach, exec: Exec, args: List[Str]) -> Result[(), Str] {
+    let mut wish = pulls.Wish {
+        fetch: remotes.Fetch { from: "", specs: [], prune: None, tags: None, force: false, said: (["pull"] + args).join(" ") },
+        ff: "",
+        rebase: None,
+        no_hooks: false,
+        no_sign: false,
+    }
+    for a in args {
+        match a {
+            "--ff-only" => { wish.ff = "only" },
+            "--no-ff" => { wish.ff = "no" },
+            "--ff" => { wish.ff = "yes" },
+            "-r" | "--rebase" | "--rebase=true" => { wish.rebase = Some(true) },
+            "--no-rebase" | "--rebase=false" => { wish.rebase = Some(false) },
+            "--no-verify" => { wish.no_hooks = true },
+            "--no-gpg-sign" => { wish.no_sign = true },
+            "-p" | "--prune" => { wish.fetch.prune = Some(true) },
+            "-t" | "--tags" => { wish.fetch.tags = Some(true) },
+            "--no-tags" => { wish.fetch.tags = Some(false) },
+            "-f" | "--force" => { wish.fetch.force = true },
+            _ => {
+                if a.starts_with("-") { return Err("pull does not know {a}") }
+                if wish.fetch.from == "" { wish.fetch.from = a } else { wish.fetch.specs.push(a) }
+            },
+        }
+    }
+    let (text, done) = pulls.run(d, reach, exec, wish, |text| err.write(text))?
+    if text != "" { out.print(text) }
+    if done { Ok(()) } else { Err("there are conflicts") }
 }
 
 fn fetch(err: Stderr, d: stage.Desk, exec: Exec, args: List[Str]) -> Result[(), Str] {

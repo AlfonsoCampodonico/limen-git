@@ -173,7 +173,7 @@ fn switch(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> R
 }
 
 fn merge_in(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Result[(), Str] {
-    let mut wish = merges.Wish { name: "", message: "", ff: "", no_hooks: false, no_sign: false }
+    let mut wish = merges.Wish { name: "", message: "", ff: "", no_hooks: false, no_sign: false, called: "", noted: "", after: false }
     let work = reach.folder(d.r.at.root)
     let mut i = 0
     while i < args.len() {

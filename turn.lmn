@@ -182,8 +182,9 @@ fn look_at(s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -> Result
     for part in found { out.changed = out.changed + part? }
     out.changed = out.changed.sort()
     let mut met: Map[Str, Bool] = map()
+    let mut folders: Map[Str, Bool] = map()
     for x in out.steps {
-        if x.is_there() && !x.stays() { in_the_way(s, t, going, x.path, mut met) }
+        if x.is_there() && !x.stays() { in_the_way(s, t, going, x.path, mut met, mut folders) }
     }
     out.unknown = met.keys().sort()
     Ok(out)
@@ -222,12 +223,25 @@ fn is_changed(w: write.Where, t: Tree, k: write.Kept, item: path.Item) -> Bool {
     (t.clean)(k.path, text.to_bytes(), k.id).map(|b| write.blob_name(w, b) != k.id) ?? true
 }
 
+// Whether a folder is on the disk, and no link: `None` when something else has
+// its name. What was found once is in `folders`, by the folder's path.
+fn is_folder(t: Tree, up: Str, mut folders: Map[Str, Bool]) -> Option[Bool] {
+    if let Some(is) = folders.get(up) { return Some(is) }
+    if t.to.read_link(up).is_ok() { return None }
+    let is = t.to.is_dir(up)
+    if !is && t.to.exists(up) { return None }
+    folders[up] = is
+    Some(is)
+}
+
 // Adds what is not in git where a new file is to be.
-fn in_the_way(s: write.Stage, t: Tree, going: Map[Str, Bool], path: Str, mut met: Map[Str, Bool]) {
+fn in_the_way(s: write.Stage, t: Tree, going: Map[Str, Bool], path: Str, mut met: Map[Str, Bool], mut folders: Map[Str, Bool]) {
     for (k, _) in write.ends(path) {
         let up = path.slice(0, k)
-        let file = t.to.read_link(up).is_ok() || t.to.exists(up) && !t.to.is_dir(up)
-        if file {
+        let is = is_folder(t, up, mut folders)
+        // in what is not there nothing is
+        if is == Some(false) { return }
+        if is.is_none() {
             if !going.contains(up.to_lower()) && !(t.ignored)(up) { met[up] = true }
             return
         }
@@ -341,8 +355,9 @@ fn do_it(mut s: write.Stage, t: Tree, plan: Turn) -> Result[(), Str] {
         }
         if x.old.is_some() && !x.stays() { take_away(t, x)? }
     }
+    let mut folders: Map[Str, Bool] = map()
     for x in plan.steps {
-        if x.is_there() && !x.stays() { make_way(t, x.path)? }
+        if x.is_there() && !x.stays() { make_way(t, x.path, mut folders)? }
     }
     let mut last = ""
     for (f, _) in make {
@@ -383,10 +398,14 @@ fn take_away(t: Tree, x: Step) -> Result[(), Str] {
 }
 
 // Removes what is where a file is to be: by now only what is to be ignored.
-fn make_way(t: Tree, path: Str) -> Result[(), Str] {
+fn make_way(t: Tree, path: Str, mut folders: Map[Str, Bool]) -> Result[(), Str] {
     for (k, _) in write.ends(path) {
         let up = path.slice(0, k)
-        if t.to.read_link(up).is_ok() || t.to.exists(up) && !t.to.is_dir(up) { return write.told(t.to.remove(up), up) }
+        match is_folder(t, up, mut folders) {
+            Some(false) => { return Ok(()) },
+            Some(true) => {},
+            None => { return write.told(t.to.remove(up), up) },
+        }
     }
     if t.to.read_link(path).is_ok() || t.to.exists(path) { write.wipe(t.to, path) } else { Ok(()) }
 }
