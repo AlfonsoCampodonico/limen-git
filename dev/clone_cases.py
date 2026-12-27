@@ -68,6 +68,16 @@ r = run(".", tool, "clone", "up", "no", ok=False)
 check("one that says no is told of", r.returncode == 1 and "post-checkout says no" in r.err and read("no/a") == b"two\n", r.err)
 run(".", "git", "config", "--global", "--unset", "init.templateDir")
 
+# without a name only what makes a commit is refused
+named = {k: env.pop(k) for k in list(env) if k.startswith("GIT_AUTHOR") or k.startswith("GIT_COMMITTER") or k == "EMAIL"}
+run(".", tool, "clone", "up", "nobody")
+r = run("nobody", tool, "pull")
+check("nobody can pull nothing", "up to date" in r.out, r.err)
+run("nobody", "git", "reset", "-q", "--hard", "HEAD~1")
+r = run("nobody", tool, "pull")
+check("and go forward", "Fast-forward" in r.out and read("nobody/a") == b"two\n", r.err)
+env.update(named)
+
 if shutil.which("git-lfs"):
     run(".", "git", "init", "-q", "-b", "main", "large")
     run("large", "git", "lfs", "install")

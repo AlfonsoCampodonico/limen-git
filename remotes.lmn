@@ -104,9 +104,7 @@ pub fn on_branch(d: stage.Desk) -> Str {
 }
 
 pub fn who(d: stage.Desk) -> write.Person {
-    if let Ok(p) = settings.person(d.settings, d.env, d.clock, "committer") { return p }
-    let (at, zone) = settings.now(d.clock)
-    write.Person { name: "unknown", mail: "unknown", at: at, zone: zone }
+    settings.anyone(d.settings, d.env, d.clock)
 }
 
 // ---------- fetch ----------
