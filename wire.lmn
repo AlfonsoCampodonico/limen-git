@@ -21,7 +21,7 @@ pub struct Far {
     path: Str,
     // which of the helpers knows the login, once one was asked for
     login: Int,
-    // the folder where a login that was typed in is handed over, "" for none
+    // a login that was typed in, as curl's settings have it, "" for none
     typed: Str,
 }
 
@@ -245,9 +245,12 @@ pub fn ask_while(self: Line, to: Far, service: Str, make: fn(fn(Bytes) -> Bool) 
 }
 
 // Prints the parts of a question as they come, for as long as who makes them
-// is there.
+// is there: an empty line that nobody takes any more ends it. (A program that
+// this starts may not ask after it with a signal on macOS.)
 fn feeds() -> Str {
-    "feed() \{ n=0; while :; do while [ ! -e \"$in.$n\" ]; do [ ! -e \"$in.stop\" ] && kill -0 \"$PPID\" 2> /dev/null || exit 1; sleep 0.002; done; [ -s \"$in.$n\" ] || exit 0; cat \"$in.$n\" || exit 1; n=$((n + 1)); done; }\n"
+    "exec 3>&1
+feed() \{ n=0; while :; do k=0; while [ ! -e \"$in.$n\" ]; do [ ! -e \"$in.stop\" ] || exit 1; k=$((k + 1)); [ $((k % 50)) != 0 ] || echo >&3 2> /dev/null || exit 1; sleep 0.002; done; [ -s \"$in.$n\" ] || exit 0; cat \"$in.$n\" || exit 1; n=$((n + 1)); done; }
+"
 }
 
 fn over_pipe(self: Line, to: Far, service: Str, new: Bool, put: Str, got: Str, parts: Bool) -> Result[(), Str] {
@@ -255,7 +258,7 @@ fn over_pipe(self: Line, to: Far, service: Str, new: Bool, put: Str, got: Str, p
     if new { script = script + "GIT_PROTOCOL=version=2; export GIT_PROTOCOL\n" }
     let mut args = ["{self.path}/{put}", "{self.path}/{got}"]
     if parts { script = script + feeds() }
-    let (before, after) = if parts { ("feed | ", " > \"$out\"") } else { ("", " < \"$in\" > \"$out\"") }
+    let (before, after) = if parts { ("feed | ", " > \"$out\" 3>&-") } else { ("", " < \"$in\" > \"$out\"") }
     if to.way == Here {
         script = script + before + "\"$@\"" + after
         args = args + ["git-{service}", to.path]
@@ -332,12 +335,14 @@ fn over_http(self: Line, mut to: Far, service: Str, size: Int, first: Bool, new:
             }
         }
         if done.code == 0 && done.stdout.starts_with("401 ") {
-            to.typed = self.ask_login(to, base)?
-            if to.typed != "" {
+            if let Some((user, pass)) = self.ask_login(to, base)? {
+                to.typed = "user = {quoted("{user}:{pass}")}\n"
                 done = self.with_typed(to, more)?
                 // the helpers are to know it from now on
                 if done.code == 0 && done.stdout.starts_with("200 ") {
-                    let _ = self.run(": > \"$1/ok\"", [to.typed])?
+                    let path = if config.yes(self.set("credential", base, "usehttppath") ?? "") { "path={to.path.slice(1, to.path.len())}\n" } else { "" }
+                    let store = self.helpers(base).map(|h| "say | \{ {h} store; } > /dev/null 2>&1\n").join("")
+                    let _ = self.handed("{finds()}login=$(cat \"$1\"); say() \{ printf '%s\\n\\n' \"$login\"; }\n{store}:", [], "protocol={to.scheme}\nhost={to.host}\n{path}username={user}\npassword={pass}\n")?
                 }
             }
         }
@@ -364,24 +369,42 @@ fn over_http(self: Line, mut to: Far, service: Str, size: Int, first: Bool, new:
     Ok(())
 }
 
-fn with_typed(self: Line, to: Far, more: Str) -> Result[ProcessOutput, Str] { self.run("{finds()}exec curl -q -K \"$1\" -K \"$2/login\"", ["{self.path}/{more}", to.typed]) }
+fn with_typed(self: Line, to: Far, more: Str) -> Result[ProcessOutput, Str] {
+    self.handed("{finds()}cat \"$1\" | curl -q -K \"$2\" -K -", ["{self.path}/{more}"], to.typed)
+}
+
+// Runs a script that reads what is secret from the pipe that `$1` names: so it
+// is in no file and no argument.
+fn handed(self: Line, script: Str, args: List[Str], secret: Str) -> Result[ProcessOutput, Str] {
+    let name = "limen_login_{self.tag}"
+    let made = self.run("exec mkfifo -m 600 \"$1\"", ["{self.path}/{name}"])?
+    if made.code != 0 { return Err(plain(made.stderr.to_bytes()).trim()) }
+    defer {
+        let _ = self.at.remove(name)
+    }
+    let mut done: Result[ProcessOutput, Str] = Err("")
+    group g {
+        g.go(|| {
+            let _ = self.at.append(name, secret)
+        })
+        done = self.run(script, ["{self.path}/{name}"] + args)
+    }
+    done
+}
 
 pub fn no_login() -> Str { "wants a login, and there is none that it takes" }
 
 // Asks for a login as git does: the program that is set for it, or the person
-// at the terminal. A shell keeps it in its memory for as long as this runs, and
-// hands it to curl through a pipe, so it is in no file and no argument. Gives
-// where that is, or "" when there is nobody to ask.
-fn ask_login(self: Line, to: Far, base: Str) -> Result[Str, Str] {
+// at the terminal. Gives the name and the password, or nothing when there is
+// nobody to ask.
+fn ask_login(self: Line, to: Far, base: Str) -> Result[Option[(Str, Str)], Str] {
     let mut asks = ""
     for one in [self.env.get("GIT_ASKPASS") ?? "", config.get(self.settings, "core", "", "askpass"), self.env.get("SSH_ASKPASS") ?? ""] {
         if asks == "" { asks = one }
     }
     let quiet = self.mute || !config.yes(self.env.get("GIT_TERMINAL_PROMPT") ?? "1")
     let user = if to.user != "" { unescaped(to.user) } else { self.set("credential", base, "username") ?? "" }
-    let store = self.helpers(base).map(|h| "say | \{ {h} store; }\n").join("")
-    let path = if config.yes(self.set("credential", base, "usehttppath") ?? "") { to.path.slice(1, to.path.len()) } else { "" }
-    let script = finds() + "umask 077; main=$PPID; asks=$1; quiet=$2; scheme=$3; host=$4; user=$5; path=$6
+    let script = finds() + "asks=$1; quiet=$2; scheme=$3; host=$4; user=$5
 tty() \{ [ -z \"$quiet\" ] && ( : < /dev/tty > /dev/tty ) 2> /dev/null; }
 prompt() \{
     if [ -n \"$asks\" ]; then \"$asks\" \"$1\"; return; fi
@@ -397,28 +420,12 @@ prompt() \{
 [ -n \"$user\" ] || exit 0
 pass=$(prompt \"Password for '$scheme://$user@$host': \" secret)
 [ -n \"$pass\" ] || exit 0
-dir=$(mktemp -d) && mkfifo \"$dir/login\" || exit 1
-esc() \{ printf %s \"$1\" | sed 's/[\"\\\\]/\\\\&/g'; }
-say() \{ printf 'protocol=%s\\nhost=%s\\n' \"$scheme\" \"$host\"; [ -z \"$path\" ] || printf 'path=%s\\n' \"$path\"; printf 'username=%s\\npassword=%s\\n\\n' \"$user\" \"$pass\"; }
-line=$(printf 'user = \"%s:%s\"' \"$(esc \"$user\")\" \"$(esc \"$pass\")\")
-(
-    trap '' HUP INT
-    while kill -0 $main; do
-        rm -f \"$dir/had\"
-        \{ printf '%s\\n' \"$line\" > \"$dir/login\"; : > \"$dir/had\"; } & one=$!
-        while kill -0 $main && [ ! -e \"$dir/had\" ]; do sleep 0.05; done
-    done
-    kill $one
-    if [ -e \"$dir/ok\" ]; then
-        :
-{store}    fi
-    rm -rf \"$dir\"
-) < /dev/null > /dev/null 2>&1 &
-printf %s \"$dir\"
+printf '%s\\n%s\\n' \"$user\" \"$pass\"
 "
-    let done = self.run(script, [asks, if quiet { "1" } else { "" }, to.scheme, to.host, user, path])?
+    let done = self.run(script, [asks, if quiet { "1" } else { "" }, to.scheme, to.host, user])?
     if done.code != 0 { return Err("{to.shown}: no login was given") }
-    Ok(done.stdout)
+    let said = done.stdout.lines()
+    Ok(if said.len() < 2 { None } else { Some((said[0], said[1])) })
 }
 
 fn trimmed(path: Str) -> Str {

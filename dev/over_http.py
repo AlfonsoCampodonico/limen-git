@@ -164,7 +164,7 @@ os.mkdir(env["TMPDIR"])
 
 def gone():
     for _ in range(100):
-        if not os.listdir(env["TMPDIR"]):
+        if not os.listdir(env["TMPDIR"]) and not [n for _, _, names in os.walk(top) for n in names if n.startswith("limen_")]:
             return True
         time.sleep(0.05)
     return False

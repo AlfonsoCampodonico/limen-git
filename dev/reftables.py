@@ -329,6 +329,9 @@ def looks(name):
     for n, git in trees:
         if name == "tables":
             refs, logs, count = stack(git + "/reftable")
+            if KNOWS:
+                # `git refs migrate` leaves out what a tag leads to
+                refs = peeled(repo, refs)
             assert count < 12, count
             assert open(git + "/HEAD").read() == "ref: refs/heads/.invalid\n"
             assert os.path.isfile(git + "/refs/heads"), git
@@ -375,6 +378,9 @@ os.makedirs(top + "/files")
 kind = ["--object-format=sha256"] if WIDE == 32 else []
 git(top, "config", "--global", "init.defaultBranch", "main")
 git(top, "config", "--global", "advice.detachedHead", "false")
+# nothing in the background while it is copied
+git(top, "config", "--global", "maintenance.auto", "false")
+git(top, "config", "--global", "gc.auto", "0")
 git(top + "/files", "init", "-q", *kind, "r")
 base = top + "/files/r"
 for n in range(6):
