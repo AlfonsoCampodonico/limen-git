@@ -254,9 +254,11 @@ fn make_all(h: How, all: List[Fate]) -> Result[List[Made], Str] {
     Ok(out)
 }
 
-struct Rules {
+pub struct Rules {
     moves: Bool,
     folders: Bool,
+    // `diff3`: what both began with is shown in a conflict
+    pub all: Bool,
 }
 
 // The tree that two commits come from. When there are two best ones they are
@@ -268,11 +270,20 @@ fn base_of(d: stage.Desk, mut r: repo.Repo, a: Bytes, b: Bytes, how: Rules, deep
     if all.len() > 2 || deep > 8 { return Err(too_much("the two were merged with each other before, in {all.len()} ways")) }
     let (base, _) = base_of(d, mut r, all[0], all[1], how, deep + 1)?
     let (x, y) = ((r.commit(all[0])?).tree, (r.commit(all[1])?).tree)
+    match tree_of(d, mut r, base, x, y, how)? {
+        Some(tree) => Ok((tree, "merged common ancestors")),
+        None => Err(too_much("the two were merged with each other before, and what they come from is in conflict itself")),
+    }
+}
+
+// The tree that a merge comes to, `None` when it has conflicts. Nothing but
+// objects is written.
+pub fn tree_of(d: stage.Desk, mut r: repo.Repo, base: Bytes, x: Bytes, y: Bytes, how: Rules) -> Result[Option[Bytes], Str] {
     let list = fates(mut r, base, x, y, how.moves, how.folders)?
     let h = How { names: merge.Names { ours: "", theirs: "", base: "", all: false }, rules: attributes.of_tree(r, d.settings, "", map(), true), read: d.reader() }
     let texts = list.filter(|f| f.text)
     let made = make_all(h, texts)?
-    if list.any(|f| f.torn != "") || made.any(|m| !m.clean) { return Err(too_much("the two were merged with each other before, and what they come from is in conflict itself")) }
+    if list.any(|f| f.torn != "") || made.any(|m| !m.clean) { return Ok(None) }
     let mut files: Map[Str, write.File] = map()
     for f in write.files(d.w, x, d.reader())? { files[f.path] = f }
     let mut k = 0
@@ -287,49 +298,11 @@ fn base_of(d: stage.Desk, mut r: repo.Repo, a: Bytes, b: Bytes, how: Rules, deep
     }
     let mut s = write.blank(d.w)
     s.change(files.values().map(|f| write.Put { path: f.path, mode: f.mode, id: f.id, seen: write.unseen() }), [])?
-    Ok((s.tree()?, "merged common ancestors"))
+    Ok(Some(s.tree()?))
 }
 
-// Merges, and gives what to print, and whether it is done or has conflicts.
-pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
-    let mut r = d.r
-    if r.at.root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
-    let was = write.head(d.w)?
-    let Some(ours) = was.id else { return Err("there is no commit yet to merge into: use switch -c") }
-    if let Some(what) = write.unfinished(d.w).find(|x| x != "bisect" && x != "rebase") { return Err("a {what} is not finished; commit it, or stop it with {if what == "merge" { "merge --abort" } else { "git" }}, first") }
-    let on = if was.branch.starts_with("refs/heads/") { was.branch.slice(11, was.branch.len()) } else { "HEAD" }
-    if config.get(d.settings, "branch", on, "mergeoptions") != "" { return Err(too_much("branch.{on}.mergeOptions is set")) }
-    let (theirs, said) = if wish.called != "" { (r.resolve(wish.name)?, wish.called) } else { named(d, mut r, wish.name)? }
-    let noted = if wish.noted != "" { wish.noted } else { "merge {wish.name}" }
-    let bases = r.bases(ours, theirs)?
-    if bases.contains(theirs) {
-        write.keep_head(d.w, ours)?
-        return Ok(("Already up to date.", true))
-    }
-    let hooks = |names: List[Str]| {
-        let folder = config.get(d.settings, "core", "", "hookspath")
-        let Some(h) = names.find(|h| (h != "post-merge" || !wish.after) && (folder != "" || d.runs(h))) else { return Ok(()) }
-        if wish.no_hooks { Ok(()) } else { Err("git would run the hook {if folder == "" { h } else { folder }} now, and this does not: use git, or --no-verify to go without it") }
-    }
-    let mut ff = wish.ff
-    if ff == "" {
-        let set = config.get(d.settings, "merge", "", "ff").to_lower()
-        if set == "only" { ff = "only" } else if set != "" && !config.yes(set) { ff = "no" }
-    }
-    let to = r.commit(theirs)?
-    let from = r.commit(ours)?
-    if bases.contains(ours) && ff != "no" {
-        hooks(["post-merge"])?
-        write.keep_head(d.w, ours)?
-        let steps = turn.steps(d.w, from.tree, to.tree, d.reader())?
-        turn.turn(d.w, branches.tree_of(d, work, branches.rules_of(d, to.tree, steps.map(|s| s.path))?), steps)?
-        write.advance(d.w, was, theirs, settings.anyone(d.settings, d.env, d.clock), "{noted}: Fast-forward{if wish.message == "" { "" } else { " (no commit created; -m option ignored)" }}")?
-        return Ok(("Updating {r.store.brief(ours)}..{r.store.brief(theirs)}\nFast-forward", true))
-    }
-    if ff == "only" { return Err("the two went different ways, and it was to be a fast-forward only") }
-    let who = settings.person(d.settings, d.env, d.clock, "committer")?
-    hooks(["pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge"])?
-    if config.yes(config.get(d.settings, "commit", "", "gpgsign")) && !wish.no_sign { return Err("git would sign this commit, and this does not: use git, or --no-gpg-sign to go without") }
+// How the settings say to merge.
+pub fn rules(d: stage.Desk) -> Result[Rules, Str] {
     let style = config.get(d.settings, "merge", "", "conflictstyle").to_lower()
     if style != "" && style != "merge" && style != "diff3" { return Err("merge.conflictStyle is `{style}`, which is not done here") }
     for (key, plain) in [("merge", "text"), ("merge", "default")] {
@@ -339,15 +312,26 @@ pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
     let moves = config.get(d.settings, "merge", "", "renames")
     let moves = if moves == "" { config.get(d.settings, "diff", "", "renames") } else { moves }
     let folders = config.get(d.settings, "merge", "", "directoryrenames")
-    let how = Rules { moves: moves == "" || config.yes(moves) || moves.to_lower().starts_with("cop"), folders: folders == "" || folders.to_lower() == "conflict" || config.yes(folders) }
-    let staged = changes.staged(mut r, from.tree, d.index_of()?)?
-    if let Some(c) = staged.first() { return Err("something is staged already, which would be lost in the merge; commit it first: {c.path}") }
+    Ok(Rules { moves: moves == "" || config.yes(moves) || moves.to_lower().starts_with("cop"), folders: folders == "" || folders.to_lower() == "conflict" || config.yes(folders), all: style == "diff3" })
+}
 
-    let (base, base_name) = base_of(d, mut r, ours, theirs, how, 0)?
-    let list = fates(mut r, base, from.tree, to.tree, how.moves, how.folders)?
+// What a merge comes to, before anything is written but the texts it made.
+pub struct Joined {
+    // from our files to it
+    pub steps: List[turn.Step],
+    // the files in conflict
+    pub torn: List[Str],
+    // what git tells of it
+    pub notes: List[Str],
+    // the attributes for its files
+    pub rules: attributes.Attributes,
+}
+
+// Merges what two trees made of a third.
+pub fn join(d: stage.Desk, mut r: repo.Repo, base: Bytes, ours: Bytes, theirs: Bytes, names: merge.Names, how: Rules) -> Result[Joined, Str] {
+    let list = fates(mut r, base, ours, theirs, how.moves, how.folders)?
     let paths = list.map(|f| f.path)
-    let rules = branches.rules_of(d, from.tree, paths)?
-    let names = merge.Names { ours: "HEAD", theirs: wish.name, base: base_name, all: style == "diff3" }
+    let rules = branches.rules_of(d, ours, paths)?
     let made = make_all(How { names: names, rules: rules, read: d.reader() }, list.filter(|f| f.text))?
 
     // from our files to what it comes to
@@ -404,10 +388,61 @@ pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
         }
         over[x.path.slice(0, x.path.len() - 14)] = text.to_str()
     }
-    let after = if over.is_empty() { rules } else { branches.rules_of(d, from.tree, paths, over.entries())? }
+    let after = if over.is_empty() { rules } else { branches.rules_of(d, ours, paths, over.entries())? }
+    Ok(Joined { steps: steps.values().sort_by(|s| s.path), torn: torn, notes: notes, rules: after })
+}
+
+// Merges, and gives what to print, and whether it is done or has conflicts.
+pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
+    let mut r = d.r
+    if r.at.root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
+    let was = write.head(d.w)?
+    let Some(ours) = was.id else { return Err("there is no commit yet to merge into: use switch -c") }
+    if let Some(what) = write.unfinished(d.w).find(|x| x != "bisect" && x != "rebase") { return Err("a {what} is not finished; commit it, or stop it with {if what == "merge" { "merge --abort" } else { "git" }}, first") }
+    let on = if was.branch.starts_with("refs/heads/") { was.branch.slice(11, was.branch.len()) } else { "HEAD" }
+    if config.get(d.settings, "branch", on, "mergeoptions") != "" { return Err(too_much("branch.{on}.mergeOptions is set")) }
+    let (theirs, said) = if wish.called != "" { (r.resolve(wish.name)?, wish.called) } else { named(d, mut r, wish.name)? }
+    let noted = if wish.noted != "" { wish.noted } else { "merge {wish.name}" }
+    let bases = r.bases(ours, theirs)?
+    if bases.contains(theirs) {
+        write.keep_head(d.w, ours)?
+        return Ok(("Already up to date.", true))
+    }
+    let hooks = |names: List[Str]| {
+        let folder = config.get(d.settings, "core", "", "hookspath")
+        let Some(h) = names.find(|h| (h != "post-merge" || !wish.after) && (folder != "" || d.runs(h))) else { return Ok(()) }
+        if wish.no_hooks { Ok(()) } else { Err("git would run the hook {if folder == "" { h } else { folder }} now, and this does not: use git, or --no-verify to go without it") }
+    }
+    let mut ff = wish.ff
+    if ff == "" {
+        let set = config.get(d.settings, "merge", "", "ff").to_lower()
+        if set == "only" { ff = "only" } else if set != "" && !config.yes(set) { ff = "no" }
+    }
+    let to = r.commit(theirs)?
+    let from = r.commit(ours)?
+    if bases.contains(ours) && ff != "no" {
+        hooks(["post-merge"])?
+        write.keep_head(d.w, ours)?
+        let steps = turn.steps(d.w, from.tree, to.tree, d.reader())?
+        turn.turn(d.w, branches.tree_of(d, work, branches.rules_after(d, steps)?), steps)?
+        write.advance(d.w, was, theirs, settings.anyone(d.settings, d.env, d.clock), "{noted}: Fast-forward{if wish.message == "" { "" } else { " (no commit created; -m option ignored)" }}")?
+        return Ok(("Updating {r.store.brief(ours)}..{r.store.brief(theirs)}\nFast-forward", true))
+    }
+    if ff == "only" { return Err("the two went different ways, and it was to be a fast-forward only") }
+    let who = settings.person(d.settings, d.env, d.clock, "committer")?
+    hooks(["pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge"])?
+    if config.yes(config.get(d.settings, "commit", "", "gpgsign")) && !wish.no_sign { return Err("git would sign this commit, and this does not: use git, or --no-gpg-sign to go without") }
+    let how = rules(d)?
+    let staged = changes.staged(mut r, from.tree, d.index_of()?)?
+    if let Some(c) = staged.first() { return Err("something is staged already, which would be lost in the merge; commit it first: {c.path}") }
+
+    let (base, base_name) = base_of(d, mut r, ours, theirs, how, 0)?
+    let j = join(d, mut r, base, from.tree, to.tree, merge.Names { ours: "HEAD", theirs: wish.name, base: base_name, all: how.all }, how)?
+    let torn = j.torn
+    let mut notes = j.notes
     let message = if wish.message != "" { write.tidy(wish.message) } else { "Merge {said}{into(d, on)}\n" }
     write.keep_head(d.w, ours)?
-    turn.turn(d.w, branches.tree_of(d, work, after), steps.values().sort_by(|s| s.path))?
+    turn.turn(d.w, branches.tree_of(d, work, j.rules), j.steps)?
     if !torn.is_empty() {
         write.begin_merge(d.w, [theirs], "{if wish.message == "" { message } else { "{wish.message}\n" }}\n# Conflicts:\n{torn.map(|p| "#\t{p}\n").join("")}", ff == "no")?
         notes.push("Automatic merge failed; fix conflicts and then commit the result.")

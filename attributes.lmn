@@ -88,6 +88,18 @@ pub fn of_tree(r: repo.Repo, settings: List[config.Entry], own: Str, texts: Map[
     { a with work: if fresh { a.work.under(".git/none") } else { a.work }, stored: || map(), folders: folders }
 }
 
+// The same once some of the `.gitattributes` in the index are others: their
+// texts by folder, `None` for those that go.
+pub fn after(r: repo.Repo, settings: List[config.Entry], own: Str, others: Map[Str, Option[Str]], disk: Bool) -> Attributes {
+    let a = open(r, settings, own)
+    let mut folders: Map[Str, List[Line]] = map()
+    if !disk {
+        for (under, text) in (a.stored)().entries() { folders[under] = lines(text, under) }
+    }
+    for (under, text) in others.entries() { folders[under] = lines(text ?? "", under) }
+    { a with stored: if disk { a.stored } else { || map() }, folders: folders }
+}
+
 fn lines(text: Str, under: Str) -> List[Line] {
     let mut out: List[Line] = []
     for l in text.lines() {
@@ -119,7 +131,10 @@ fn lines(text: Str, under: Str) -> List[Line] {
 }
 
 // The last word on each attribute of a file: `text`, `-text` or `text=auto`.
-fn of(mut self: Attributes, path: Str) -> Map[Str, Str] {
+fn of(mut self: Attributes, path: Str) -> Map[Str, Str] { said(self.over(path), path) }
+
+// What is said of the files of a path's folder, the last word last.
+fn over(mut self: Attributes, path: Str) -> List[Line] {
     let mut all = self.first
     let mut at = 0
     while true {
@@ -129,9 +144,13 @@ fn of(mut self: Attributes, path: Str) -> Map[Str, Str] {
         let Some(k) = path.slice(at, path.len()).index_of("/") else { break }
         at = at + k + 1
     }
+    all + self.last
+}
+
+fn said(all: List[Line], path: Str) -> Map[Str, Str] {
     let mut out: Map[Str, Str] = map()
     let mut names: Map[Str, List[Str]] = map([("binary", ["-diff", "-merge", "-text"])])
-    for l in all + self.last {
+    for l in all {
         if l.name != "" { names[l.name] = l.says } else if l.rule.ignores(path, false) { say(names, l.says, 0, mut out) }
     }
     out
@@ -149,8 +168,9 @@ fn say(names: Map[Str, List[Str]], words: List[Str], deep: Int, mut out: Map[Str
 fn on(all: Map[Str, Str], name: Str) -> Bool { !(all.get(name) ?? "-").starts_with("-") }
 
 // How git takes a file to the disk and back.
-pub fn way(mut self: Attributes, path: Str) -> Way {
-    let all = self.of(path)
+pub fn way(mut self: Attributes, path: Str) -> Way { self.means(self.of(path)) }
+
+fn means(self: Attributes, all: Map[Str, Str]) -> Way {
     let mut how = convert.plain()
     // 0 to 2 as in `How`, 3 for `input`, -1 for no word on it
     let word = |name: Str| match all.get(name) ?? "" {
@@ -203,25 +223,38 @@ pub fn way(mut self: Attributes, path: Str) -> Way {
 pub fn ways(self: Attributes) -> fn(Str) -> Way {
     let none: Map[Str, List[Line]] = map()
     let known = (0..<64).map(|_| shared(none))
+    // what is said of all files in a folder
+    let whole = (0..<64).map(|_| shared(none))
+    let usual = self.means(map())
     |path| {
-        let mut near: Map[Str, List[Line]] = map()
-        let mut unread: List[Str] = []
-        let mut at = 0
-        while true {
-            let under = path.slice(0, at)
-            if let Some(l) = if self.folders.contains(under) { self.folders.get(under) } else { known[part(under)].get().get(under) } { near[under] = l } else { unread.push(under) }
-            let Some(k) = path.slice(at, path.len()).index_of("/") else { break }
-            at = at + k + 1
+        let up = path.slice(0, (path.last_index_of("/") ?? -1) + 1)
+        let mut says = whole[part(up)].get().get(up)
+        if says.is_none() {
+            let mut near: Map[Str, List[Line]] = map()
+            let mut unread: List[Str] = []
+            let mut at = 0
+            while true {
+                let under = path.slice(0, at)
+                if let Some(l) = if self.folders.contains(under) { self.folders.get(under) } else { known[part(under)].get().get(under) } { near[under] = l } else { unread.push(under) }
+                let Some(k) = path.slice(at, path.len()).index_of("/") else { break }
+                at = at + k + 1
+            }
+            let mut mine = { self with folders: near }
+            let all = mine.over(path)
+            for under in unread { add(known[part(under)], under, mine.folders[under]) }
+            add(whole[part(up)], up, all)
+            says = Some(all)
         }
-        let mut mine = { self with folders: near }
-        let w = mine.way(path)
-        for under in unread {
-            let mut all = known[part(under)].get()
-            all[under] = mine.folders[under]
-            known[part(under)].set(all)
-        }
-        w
+        let all = says ?? []
+        // which is so for most
+        if all.is_empty() { usual } else { self.means(said(all, path)) }
     }
+}
+
+fn add(known: Shared[Map[Str, List[Line]]], under: Str, says: List[Line]) {
+    let mut all = known.get()
+    all[under] = says
+    known.set(all)
 }
 
 fn part(under: Str) -> Int {
@@ -275,7 +308,7 @@ pub fn writer(self: Attributes, r: repo.Repo) -> Writer {
         why_not: |path, id| {
             let w = way(path)
             if w.why_not != "" { return "{w.why_not}, which is not done here: use git for it" }
-            if lacks(path, id) { return "is kept by Git LFS and is not here yet: get it with `git lfs fetch`" }
+            if w.how.lfs && lacks(path, id) { return "is kept by Git LFS and is not here yet: get it with `git lfs fetch`" }
             ""
         },
         smudge: |path, b| {

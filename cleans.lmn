@@ -1,0 +1,157 @@
+// `clean`: the files that git does not know, and taking them away.
+use changes
+use ignore
+use index
+use path
+use repo
+use stage
+use write
+
+pub struct Wish {
+    // whole folders too
+    pub folders: Bool,
+    // files that the rules say to ignore: `no`, `too` or `only`
+    pub ignored: Str,
+    // folders that are repositories of their own
+    pub nested: Bool,
+    // only at or under these, or everywhere
+    pub paths: List[Str],
+}
+
+struct Search {
+    work: Fs,
+    known: index.Index,
+    // the folders that git knows files in, with a slash
+    folders: Map[Str, Bool],
+    files: Map[Str, Bool],
+    wish: Wish,
+}
+
+// What git would take away: files, and folders ending in a slash.
+pub fn find(d: stage.Desk, wish: Wish) -> Result[List[Str], Str] {
+    let r = d.r
+    let known = index.read(r.git, r.wide, trees: false)?
+    let mut folders: Map[Str, Bool] = map([("", true)])
+    let mut files: Map[Str, Bool] = map()
+    let mut last = ""
+    for f in known.files() {
+        files[f.path] = true
+        let up = f.path.slice(0, (f.path.last_index_of("/") ?? -1) + 1)
+        if up == last { continue }
+        last = up
+        for (k, _) in write.ends(f.path) { folders[f.path.slice(0, k + 1)] = true }
+    }
+    let s = Search { work: r.work, known: known, folders: folders, files: files, wish: wish }
+    Ok((s.walk("", changes.outer(r), 0)?).sort())
+}
+
+fn wanted(self: Search, path: Str) -> Bool {
+    self.wish.paths.is_empty() || self.wish.paths.any(|p| stage.covers(p, path))
+}
+
+fn walk(self: Search, under: Str, rules: ignore.Rules, deep: Int) -> Result[List[Str], Str] {
+    let items = path.items(self.work, under).map_error(|e| "{under}: {e.message()}")?
+    if deep > 1 { return self.some(under, items, rules, deep) }
+    // several at a time, near the top
+    let parts = group g {
+        for piece in items.chunks((items.len() / 8).max(1)) { g.go(|| self.some(under, piece, rules, deep)) }
+    }
+    let mut out: List[Str] = []
+    for part in parts { out = out + part? }
+    Ok(out)
+}
+
+fn some(self: Search, under: Str, items: List[path.Item], rules: ignore.Rules, deep: Int) -> Result[List[Str], Str] {
+    let mut out: List[Str] = []
+    for item in items {
+        let at = "{under}{item.name}"
+        if item.name == ".git" { continue }
+        if !item.is_dir {
+            if !self.files.contains(at) && self.takes(rules.ignores(at, false)) && self.wanted(at) { out.push(at) }
+            continue
+        }
+        let ignored = rules.ignores(at, true)
+        let inner = "{at}/"
+        if self.folders.contains(inner) {
+            // with a folder that is ignored goes all that is in it
+            out = out + self.walk(inner, if ignored { rules.with_file("", "*") } else { changes.with_own(rules, self.work, inner) }, deep + 1)?
+            continue
+        }
+        // a submodule
+        if self.files.contains(at) && self.known.find(at).map(|f| f.mode == write.module_mode()) ?? false { continue }
+        // named itself it goes without -d too
+        let named = self.wish.paths.any(|p| p != "" && stage.covers(p, at))
+        let on_the_way = self.wish.paths.any(|p| p.starts_with(inner))
+        if !self.wish.folders && !named && !on_the_way { continue }
+        if ignored && self.wish.ignored == "no" { continue }
+        if !on_the_way && !self.wanted(at) { continue }
+        if ignored && !on_the_way {
+            if self.wish.nested || !self.holds_git(at) { out.push(inner) }
+            continue
+        }
+        let (all, whole) = self.strange(inner, changes.with_own(rules, self.work, inner))?
+        if whole && !on_the_way { out.push(inner) } else { out = out + all.filter(|p| self.wanted(p)) }
+    }
+    Ok(out)
+}
+
+fn takes(self: Search, ignored: Bool) -> Bool {
+    match self.wish.ignored {
+        "no" => !ignored,
+        "only" => ignored,
+        _ => true,
+    }
+}
+
+fn holds_git(self: Search, at: Str) -> Bool { self.work.exists("{at}/.git") }
+
+// What is to go of a folder that git knows nothing in, and whether that is all.
+fn strange(self: Search, under: Str, rules: ignore.Rules) -> Result[(List[Str], Bool), Str] {
+    let mut out: List[Str] = []
+    let mut whole = true
+    let items = path.items(self.work, under).map_error(|e| "{under}: {e.message()}")?
+    if items.any(|i| i.name == ".git") && !self.wish.nested { return Ok((out, false)) }
+    for item in items {
+        let at = "{under}{item.name}"
+        let ignored = rules.ignores(at, item.is_dir)
+        if item.is_dir && !(ignored && self.wish.ignored != "no") && !ignored {
+            let (all, inner) = self.strange("{at}/", changes.with_own(rules, self.work, "{at}/"))?
+            if inner { out.push("{at}/") } else { out = out + all }
+            whole = whole && inner
+        } else if self.takes(ignored) && !(item.is_dir && !self.wish.nested && self.holds_git(at)) {
+            out.push(if item.is_dir { "{at}/" } else { at })
+        } else { whole = false }
+    }
+    // of what is ignored only that goes, and not the folder it is in
+    Ok((out, whole && self.wish.ignored != "only"))
+}
+
+// Takes away the folders under one that have nothing in them, and it too then.
+// The one this was started in stays.
+pub fn empty(work: Fs, at: Str, here: Str) {
+    for name in work.list(at) ?? [] {
+        let path = "{at}/{name}"
+        if work.read_link(path).is_err() && work.is_dir(path) { empty(work, path, here) }
+    }
+    if at != here && !here.starts_with("{at}/") && (work.list(at).map(|l| l.is_empty()) ?? false) {
+        let _ = work.remove(at)
+    }
+}
+
+// Takes away what `find` gave.
+pub fn away(d: stage.Desk, work: Fs, all: List[Str]) -> Result[(), Str] {
+    let here = d.here()
+    for path in all {
+        if !path.ends_with("/") {
+            write.told(work.remove(path), path)?
+            continue
+        }
+        let at = path.slice(0, path.len() - 1)
+        if here == at || here.starts_with(path) {
+            for name in work.list(at) ?? [] {
+                if here == "{at}/{name}" || here.starts_with("{at}/{name}/") { away(d, work, ["{at}/{name}/"])? } else { write.wipe(work, "{at}/{name}")? }
+            }
+        } else { write.wipe(work, at)? }
+    }
+    Ok(())
+}

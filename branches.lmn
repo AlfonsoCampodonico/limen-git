@@ -4,6 +4,7 @@ use attributes
 use changes
 use config
 use hex
+use log
 use path
 use repo
 use settings
@@ -24,7 +25,7 @@ pub struct Wish {
 fn no_files() -> Str { "this repository has no files beside it, only their history: start it in a worktree" }
 
 // The branch that a name on the command line is, "" for none.
-fn short(full: Str) -> Str {
+pub fn short(full: Str) -> Str {
     if full.starts_with("refs/heads/") { full.slice(11, full.len()) } else { full }
 }
 
@@ -53,7 +54,7 @@ pub fn rules_of(d: stage.Desk, tree: Bytes, paths: List[Str], over: List[(Str, S
         for (k, _) in write.ends(p) { wanted[p.slice(0, k)] = true }
     }
     let mut found: List[write.File] = []
-    let mut folders = [("", tree)]
+    let mut folders = if tree.is_empty() { [] } else { [("", tree)] }
     while !folders.is_empty() {
         let data = read(folders.map(|f| f.1))?
         let mut next: List[(Str, Bytes)] = []
@@ -71,6 +72,17 @@ pub fn rules_of(d: stage.Desk, tree: Bytes, paths: List[Str], over: List[(Str, S
     for (k, f) in found.with_index() { by_folder[f.path.slice(0, f.path.len() - 14)] = texts[k].to_str() }
     for (under, text) in over { by_folder[under] = text }
     Ok(attributes.of_tree(d.r, d.settings, settings.attributes(d.r, d.env, d.settings), by_folder, false))
+}
+
+// What is said of files where steps are to be taken from what the index has,
+// or from what is on the disk.
+pub fn rules_after(d: stage.Desk, steps: List[turn.Step], disk: Bool = false) -> Result[attributes.Attributes, Str] {
+    let mut others: Map[Str, Option[Str]] = map()
+    for x in steps {
+        if x.path != ".gitattributes" && !x.path.ends_with("/.gitattributes") { continue }
+        others[x.path.slice(0, x.path.len() - 14)] = if let Some(f) = x.new { Some(d.reader()([f.id])?[0].to_str()) } else { None }
+    }
+    Ok(attributes.after(d.r, d.settings, settings.attributes(d.r, d.env, d.settings), others, disk))
 }
 
 // What a worktree is to `turn`.
@@ -149,7 +161,7 @@ pub fn switch(d: stage.Desk, work: Fs, wish: Wish) -> Result[Str, Str] {
         let old = if let Some(h) = was.id { (r.commit(h)?).tree } else { none }
         let new = (r.commit(to)?).tree
         let steps = turn.steps(d.w, old, new, d.reader())?
-        turn.turn(d.w, tree_of(d, work, rules_of(d, new, steps.map(|s| s.path))?), steps)?
+        turn.turn(d.w, tree_of(d, work, rules_after(d, steps)?), steps)?
     }
     if fresh && let Some(at) = id { write.branch(d.w, name, at, who, "branch: Created from {note}")? }
     let left = if was.branch == "" { hex.encode(was.id ?? bytes([])) } else { short(was.branch) }
@@ -164,11 +176,12 @@ pub fn switch(d: stage.Desk, work: Fs, wish: Wish) -> Result[Str, Str] {
     Ok(out + if loose { "HEAD is now at {brief(mut r, id ?? bytes([]))}" } else if fresh { "Switched to a new branch '{name}'" } else if was.branch == full { "Already on '{name}'" } else { "Switched to branch '{name}'" })
 }
 
-// A commit's short name and the first line of its message.
-fn brief(mut r: repo.Repo, id: Bytes) -> Str {
+// A commit's short name and what its message begins with.
+pub fn brief(mut r: repo.Repo, id: Bytes) -> Str {
     let Ok(c) = r.commit(id) else { return hex.encode(id) }
-    let end = c.text.to_str().index_of("\n\n") ?? c.text.len()
-    "{r.store.brief(id)} {c.text.slice((end + 2).min(c.text.len()), c.text.len()).to_str().lines().get(0) ?? ""}"
+    let mut out = bytes([])
+    log.write_line(mut out, c, r.store.brief(id))
+    out.slice(0, out.len() - 1).to_str()
 }
 
 fn remotes(d: stage.Desk) -> List[Str] { d.settings.filter(|e| e.section == "remote" && e.key == "fetch").map(|e| e.name).distinct() }

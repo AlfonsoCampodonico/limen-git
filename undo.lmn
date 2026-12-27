@@ -1,0 +1,261 @@
+// `reset` and `restore`: a branch, the index and the files back to how a
+// commit has them. `turn.lmn` writes the files.
+use branches
+use changes
+use config
+use index
+use repo
+use settings
+use stage
+use turn
+use write
+
+pub struct Reset {
+    // `soft` moves only the branch, `mixed` the index as well, and `hard` the
+    // files too
+    pub how: Str,
+    // the commit, "" for HEAD
+    pub name: Str,
+    pub quiet: Bool,
+}
+
+// Takes the branch, and what `how` says besides, to a commit. Gives what git
+// prints of it.
+pub fn reset(d: stage.Desk, work: Fs, wish: Reset) -> Result[Str, Str] {
+    let mut r = d.r
+    if wish.how != "soft" { with_files(d)? }
+    let was = write.head(d.w)?
+    let mut to = was.id
+    if wish.name != "" {
+        let said = r.resolve(wish.name)?
+        to = Some(r.peel(said, 1)?)
+    }
+    let tree = if let Some(id) = to { (r.commit(id)?).tree } else { bytes([]) }
+    match wish.how {
+        "soft" => {
+            if !write.merging(d.w).is_empty() || (d.index_of()?).torn && (write.peek(d.w)?).torn() { return Err("a merge is not finished: a soft reset would leave it half done") }
+        },
+        "hard" => hard(d, work, tree)?,
+        _ => d.unstage([r.at.root], tree)?,
+    }
+    if let Some(id) = to {
+        if let Some(h) = was.id { write.keep_head(d.w, h)? }
+        write.advance(d.w, was, id, settings.anyone(d.settings, d.env, d.clock), "reset: moving to {if wish.name == "" { "HEAD" } else { wish.name }}")?
+    }
+    write.end_all(d.w)
+    if wish.quiet || wish.how == "soft" { return Ok("") }
+    if wish.how == "mixed" { return left(d.r) }
+    let Some(id) = to else { return Ok("") }
+    Ok("HEAD is now at {branches.brief(mut r, id)}")
+}
+
+fn with_files(d: stage.Desk) -> Result[(), Str] {
+    if d.r.at.root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
+    if config.yes(config.get(d.settings, "core", "", "sparsecheckout")) { return Err("this worktree has only some of the repository's files in it, which is for git to do") }
+    Ok(())
+}
+
+// The files that differ from the index now, as git tells of them here: other
+// than elsewhere it puts no name in quotes.
+pub fn left(r: repo.Repo) -> Result[Str, Str] {
+    let known = index.read(r.git, r.wide, trees: false)?
+    let disk = changes.disk(r, known, false, by_size: true)?
+    let mut out: List[Str] = []
+    let coming = |path: Str| known.find(path).map(|f| f.coming) ?? false
+    for c in changes.shown(r, disk.changed) {
+        let mut how = if c.how.len() == 2 { "U" } else { c.how }
+        if how == "D" && !write.ends(c.path).any(|e| r.work.read_link(c.path.slice(0, e.0)).is_ok()) {
+            if write.ends(c.path).any(|e| r.work.exists(c.path.slice(0, e.0)) && !r.work.is_dir(c.path.slice(0, e.0))) {
+                how = if coming(c.path) { "A" } else { "M" }
+            } else if r.work.is_dir(c.path) {
+                how = if coming(c.path) { "A" } else { "T" }
+            } else if let Ok(text) = r.work.read(c.path) {
+                let mut store = r.store.fork()
+                if (r.keeps)(c.path, text.to_bytes(), c.old) == store.read(c.old).map(|o| o.data) ?? bytes([]) { continue }
+                how = "M"
+            }
+        }
+        out.push("{how}\t{c.path}")
+    }
+    Ok(if out.is_empty() { "" } else { "Unstaged changes after reset:\n{out.join("\n")}" })
+}
+
+// The index and the files as a tree has them, whatever was done to them.
+pub fn hard(d: stage.Desk, work: Fs, tree: Bytes) -> Result[(), Str] {
+    let mut s = write.open(d.w)?
+    let done = hard_locked(mut s, d, work, tree)
+    if done.is_err() {
+        s.abandon()
+        return done
+    }
+    s.save()
+}
+
+// Anything else than a text.
+fn not_that(text: Bytes) -> Bytes {
+    let mut out = text
+    out.push(33)
+    out
+}
+
+// What is changed on the disk, or gone from it: as git does, all that were
+// written since they were last seen are taken for changed, without a look at
+// what is in them. What was done inside of a submodule is its own affair.
+fn rewritten(r: repo.Repo, known: index.Index) -> Result[List[changes.Change], Str] {
+    let other = { r with keeps: |_: Str, text: Bytes, _: Bytes| not_that(text) }
+    let all = (changes.disk(other, known, false, by_size: true)?).changed
+    Ok(if known.modules { all.filter(|c| !changes.is_module(c.old_mode) || !r.work.is_dir(c.path)) } else { all })
+}
+
+fn unsettled(path: Str) -> Str { "{path} is in conflict: put it right and add it, or say where to take it from with --source" }
+
+fn hard_locked(mut s: write.Stage, d: stage.Desk, work: Fs, tree: Bytes) -> Result[(), Str] {
+    let mut r = d.r
+    let known = index.read(r.git, r.wide)?
+    let mut met: Map[Str, Bool] = map()
+    let (puts, drops) = d.away(mut r, known, tree, [""], mut met)?
+    // what they were only matters for those that go
+    let mut steps: Map[Str, turn.Step] = map()
+    // changed on the disk only, or gone from it
+    for c in rewritten(r, known)? {
+        if c.how.len() == 2 { continue }
+        steps[c.path] = turn.Step { path: c.path, old: None, new: Some(write.File { path: c.path, mode: c.old_mode, id: c.old }), torn: None }
+    }
+    for p in puts { steps[p.path] = turn.Step { path: p.path, old: None, new: Some(write.File { path: p.path, mode: p.mode, id: p.id }), torn: None } }
+    for path in drops { steps[path] = turn.Step { path: path, old: known.find(path).map(|f| write.File { path: path, mode: f.mode, id: f.id }), new: None, torn: None } }
+    let steps = steps.values().sort_by(|x| x.path)
+    let made = turn.force(branches.tree_of(d, work, branches.rules_after(d, steps)?), steps)?
+    s.change(made, drops)?
+    let _ = s.tree()?
+    Ok(())
+}
+
+pub struct Restore {
+    pub paths: List[Str],
+    // where to take them from: "" is the index, or HEAD when that is written
+    pub source: Str,
+    pub index: Bool,
+    pub files: Bool,
+}
+
+// Has files, the index or both be as in a commit, or files as in the index.
+pub fn restore(d: stage.Desk, work: Fs, wish: Restore) -> Result[(), Str] {
+    let mut r = d.r
+    let mut targets: List[Str] = []
+    for text in wish.paths { targets.push(d.path_of(text)?) }
+    let of_tree = wish.source != "" || wish.index
+    let tree = if of_tree { d.tree_at(mut r, wish.source)? } else { bytes([]) }
+    // before the first commit this unstages everything, where git gives up
+    if !wish.files { return d.unstage(wish.paths, tree) }
+    if of_tree && tree.is_empty() && (wish.source == "" || wish.source == "HEAD") { return Err("there is no commit yet to restore from") }
+    with_files(d)?
+    let missed = put_back(d, work, tree, of_tree, wish.index, targets)?
+    if missed < 0 { Ok(()) } else { Err("`{wish.paths[missed]}` matches no files that git knows") }
+}
+
+// Has the index and the files at some paths be as a tree has them.
+pub fn to_tree(d: stage.Desk, work: Fs, tree: Bytes, targets: List[Str]) -> Result[(), Str] {
+    let _ = put_back(d, work, tree, true, true, targets)?
+    Ok(())
+}
+
+// Gives which of the targets matches nothing, when nothing was done, or -1.
+fn put_back(d: stage.Desk, work: Fs, tree: Bytes, of_tree: Bool, staged: Bool, targets: List[Str]) -> Result[Int, Str] {
+    let mut r = d.r
+    let known = index.read(r.git, r.wide, trees: false)?
+    if !of_tree && targets == [""] && !known.away {
+        // as `git status` finds them, which takes less than the ways below
+        if known.pieces.is_empty() { return Ok(0) }
+        let mut steps: List[turn.Step] = []
+        let mut coming: Map[Str, Bool] = map()
+        for c in rewritten(r, known)? {
+            if c.how.len() == 2 { return Err(unsettled(c.path)) }
+            let mut f = write.File { path: c.path, mode: c.old_mode, id: c.old }
+            if c.old_mode == 0 {
+                // only coming, and empty so far
+                let Some(k) = known.find(c.path) else { continue }
+                f = write.File { path: c.path, mode: k.mode, id: k.id }
+                coming[c.path] = true
+            } else if c.how == "D" && (known.find(c.path).map(|k| k.coming) ?? false) { coming[c.path] = true }
+            steps.push(turn.Step { path: c.path, old: Some(f), new: Some(f), torn: None })
+        }
+        let made = turn.force(branches.tree_of(d, work, branches.rules_after(d, steps, disk: true)?), steps)?
+        d.save(if coming.is_empty() { made } else { made.filter(|p| !coming.contains(p.path)) }, [])?
+        return Ok(-1)
+    }
+    // both in the order of paths
+    let mut want: List[write.File] = []
+    let mut here: List[index.Known] = []
+    let mut all: Option[List[index.Known]] = None
+    for (n, target) in targets.with_index() {
+        let some = if of_tree { within(d, mut r, tree, target)? } else { [] }
+        // one that is a file needs no look at the others
+        let one = if target == "" || target.ends_with("/") { None } else { known.find(target) }
+        let have = if let Some(f) = one && f.stage == 0 { [f] } else {
+            if all.is_none() { all = Some(known.files()) }
+            if target == "" { all ?? [] } else { (all ?? []).filter(|f| stage.covers(target, f.path)) }
+        }
+        if some.is_empty() && have.is_empty() { return Ok(n) }
+        want = want + some
+        here = here + have
+    }
+    if targets.len() > 1 {
+        want = map(want.map(|f| (f.path, f))).values().sort_by(|f| f.path)
+        here = map(here.map(|f| ((f.path, f.stage), f))).values().sort_by(|f| (f.path, f.stage))
+    }
+    let kept = |f: index.Known| write.Kept { path: f.path, mode: f.mode, id: f.id, side: 0, size: if f.modified >= known.written { 0 } else { f.size }, modified_ms: f.modified }
+    let file = |f: index.Known| write.File { path: f.path, mode: f.mode, id: f.id }
+    // those that stay the same are looked at on the disk, the others are written
+    let mut look: List[write.Kept] = []
+    let mut steps: List[turn.Step] = []
+    let mut drops: List[Str] = []
+    let mut k = 0
+    for f in here {
+        while k < want.len() && want[k].path < f.path {
+            steps.push(turn.Step { path: want[k].path, old: None, new: Some(want[k]), torn: None })
+            k = k + 1
+        }
+        let there = k < want.len() && want[k].path == f.path
+        if f.stage != 0 {
+            if !there { return Err(unsettled(f.path)) }
+            continue
+        }
+        if !of_tree {
+            // one that is only coming is empty so far
+            look.push(kept(f))
+        } else if !there {
+            drops.push(f.path)
+            steps.push(turn.Step { path: f.path, old: Some(file(f)), new: None, torn: None })
+        } else {
+            if want[k].id == f.id && want[k].mode == f.mode { look.push(kept(f)) } else { steps.push(turn.Step { path: f.path, old: Some(file(f)), new: Some(want[k]), torn: None }) }
+            k = k + 1
+        }
+    }
+    for f in want.skip(k) { steps.push(turn.Step { path: f.path, old: None, new: Some(f), torn: None }) }
+    let puts = steps.flat_map(|x| x.new.map(|f| [write.Put { path: f.path, mode: f.mode, id: f.id, seen: write.unseen() }]) ?? [])
+    let t = branches.tree_of(d, work, d.rules())
+    // see `rewritten`
+    for path in (turn.differ(d.w, { t with clean: |_, text, _| Ok(not_that(text)) }, look)?).keys() {
+        let Some(f) = known.find(path) else { continue }
+        steps.push(turn.Step { path: path, old: Some(file(f)), new: Some(file(f)), torn: None })
+    }
+    // one that is brought back goes before the files that it is about
+    let made = turn.force(branches.tree_of(d, work, branches.rules_after(d, steps, disk: true)?), steps.sort_by(|x| x.path))?
+    if staged {
+        d.save(puts + made, drops)?
+    } else if !of_tree {
+        // only when they were last seen has changed
+        d.save(made.filter(|p| !(known.find(p.path).map(|f| f.coming) ?? true)), [])?
+    }
+    Ok(-1)
+}
+
+// The files of a tree at or under a path.
+fn within(d: stage.Desk, mut r: repo.Repo, tree: Bytes, target: Str) -> Result[List[write.File], Str] {
+    if tree.is_empty() { return Ok([]) }
+    let bare = if target.ends_with("/") { target.slice(0, target.len() - 1) } else { target }
+    if bare == "" { return write.files(d.w, tree, d.reader()) }
+    if bare == target && let Some((mode, id)) = changes.file_in(mut r, tree, bare)? { return Ok([write.File { path: bare, mode: mode, id: id }]) }
+    let Some(id) = changes.folder_in(mut r, tree, bare)? else { return Ok([]) }
+    Ok((write.files(d.w, id, d.reader())?).map(|f| { f with path: "{bare}/{f.path}" }))
+}

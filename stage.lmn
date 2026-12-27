@@ -78,6 +78,9 @@ pub fn runs(self: Desk, hook: Str) -> Bool {
     all.files().any(|f| (f.path == ".gitattributes" || f.path.ends_with("/.gitattributes")) && (self.r.work.read(f.path) ?? "").contains("lockable"))
 }
 
+// What `.gitattributes` says as it is on the disk.
+pub fn rules(self: Desk) -> attributes.Attributes { attributes.open(self.r, self.settings, settings.attributes(self.r, self.env, self.settings)) }
+
 pub fn index_of(self: Desk) -> Result[index.Index, Str] { index.read(self.r.git, self.r.wide) }
 
 // Gives what is in some objects, in the order they are asked for.
@@ -125,7 +128,7 @@ fn inside(self: Desk, given: Str, on_disk: Bool = false) -> Result[Str, Str] {
     } else { Err("{given} is git's own") }
 }
 
-fn covers(target: Str, path: Str) -> Bool {
+pub fn covers(target: Str, path: Str) -> Bool {
     target == "" || path == target || path.starts_with(if target.ends_with("/") { target } else { "{target}/" })
 }
 
@@ -153,9 +156,15 @@ pub fn add(self: Desk, given: List[Str], known_only: Bool) -> Result[(), Str] {
     if g.ignored.is_empty() { Ok(()) } else { Err("left out, as the rules in .gitignore say to ignore it: {g.ignored.join(", ")}") }
 }
 
-fn save(self: Desk, puts: List[write.Put], drops: List[Str]) -> Result[(), Str] {
+pub fn save(self: Desk, puts: List[write.Put], drops: List[Str]) -> Result[(), Str] {
     if puts.is_empty() && drops.is_empty() { return Ok(()) }
     write.put(self.w, puts, drops)
+}
+
+// Keeps what is in some files as it is on the disk, for an index.
+pub fn keep_files(self: Desk, paths: List[Str]) -> Result[List[write.Put], Str] {
+    let known = self.index_of()?
+    self.keep_all(paths.map(|p| (p, known.find(p).map(|f| changes.Change { path: p, how: "M", old: f.id, new: bytes([]), old_mode: f.mode, new_mode: if changes.is_module(f.mode) { f.mode } else { write.file_mode(false) }, from: "", score: 0, dirty: false }))), [])
 }
 
 // What is to be staged.
@@ -327,40 +336,61 @@ fn keep(r: repo.Repo, w: write.Where, k: Keeping, todo: List[(Str, Option[change
     Ok(out)
 }
 
-// ---------- restore --staged ----------
+// ---------- back to a commit ----------
 
-// Has the index as the last commit is, for the paths given.
-pub fn unstage(self: Desk, given: List[Str]) -> Result[(), Str] {
-    let mut r = self.r
-    let known = index.read(r.git, r.wide)?
-    let root = match r.head() {
-        Some(h) => (r.commit(h)?).tree,
-        None => bytes([]),
-    }
+// What the index needs to be as a tree is, for the paths given: what to put in
+// it and what to take out. Whether each of them met a file is in `met`.
+pub fn away(self: Desk, mut r: repo.Repo, known: index.Index, root: Bytes, targets: List[Str], mut met: Map[Str, Bool]) -> Result[(List[write.Put], List[Str]), Str] {
     let staged = changes.staged(mut r, root, known)?
-    let files = known.files()
+    let mut files: Option[List[index.Known]] = None
     let mut puts: Map[Str, write.Put] = map()
-    let mut drops: List[Str] = []
-    for text in given {
-        let target = self.inside(text)?
-        let mut met = target == ""
+    let mut drops: Map[Str, Bool] = map()
+    for target in targets {
+        if target == "" { met[target] = true }
         for c in staged {
             if !covers(target, c.path) { continue }
-            met = true
-            if c.old_mode == 0 { drops.push(c.path) } else { puts[c.path] = write.Put { path: c.path, mode: c.old_mode, id: c.old, seen: write.unseen() } }
+            met[target] = true
+            if c.old_mode == 0 { drops[c.path] = true } else { puts[c.path] = write.Put { path: c.path, mode: c.old_mode, id: c.old, seen: write.unseen() } }
         }
-        for f in files {
-            if !covers(target, f.path) { continue }
-            met = true
+        if !known.torn && met.contains(target) { continue }
+        if files.is_none() { files = Some(known.files()) }
+        for f in files ?? [] {
+            if f.stage == 0 && !f.coming && met.contains(target) || !covers(target, f.path) { continue }
+            met[target] = true
             if f.stage == 0 && !f.coming { continue }
             match changes.file_in(mut r, root, f.path)? {
                 Some((mode, id)) => { puts[f.path] = write.Put { path: f.path, mode: mode, id: id, seen: write.unseen() } },
-                None => drops.push(f.path),
+                None => { drops[f.path] = true },
             }
         }
-        if !met { return Err("`{text}` matches no files that git knows") }
     }
-    self.save(puts.values(), drops)
+    Ok((puts.values(), drops.keys()))
+}
+
+// Has the index as a tree is, for the paths given. With `strict` each has to
+// be a file that git knows.
+pub fn unstage(self: Desk, given: List[Str], root: Bytes, strict: Bool = true) -> Result[(), Str] {
+    let mut r = self.r
+    let known = index.read(r.git, r.wide)?
+    let mut met: Map[Str, Bool] = map()
+    let mut targets: List[Str] = []
+    for text in given { targets.push(self.inside(text)?) }
+    let (puts, drops) = self.away(mut r, known, root, targets, mut met)?
+    for (k, target) in targets.with_index() {
+        if strict && !met.contains(target) { return Err("`{given[k]}` matches no files that git knows") }
+    }
+    self.save(puts, drops)
+}
+
+// The tree of a commit by its name, or with "" of HEAD, which has none before
+// the first commit.
+pub fn tree_at(self: Desk, mut r: repo.Repo, name: Str) -> Result[Bytes, Str] {
+    if name == "" || name == "HEAD" {
+        let Some(h) = r.head() else { return Ok(bytes([])) }
+        return Ok((r.commit(h)?).tree)
+    }
+    let id = r.resolve(name)?
+    r.peel(id, 2)
 }
 
 // ---------- commit ----------

@@ -159,68 +159,136 @@ pub fn file_in(mut r: repo.Repo, root: Bytes, path: Str) -> Result[Option[(Int, 
     Ok(None)
 }
 
-pub fn has_folder(mut r: repo.Repo, root: Bytes, path: Str) -> Result[Bool, Str] {
+pub fn has_folder(mut r: repo.Repo, root: Bytes, path: Str) -> Result[Bool, Str] { Ok((folder_in(mut r, root, path)?).is_some()) }
+
+// The tree of a folder.
+pub fn folder_in(mut r: repo.Repo, root: Bytes, path: Str) -> Result[Option[Bytes], Str] {
     let mut at = root
     for part in path.split("/") {
         let mut c = cursor(mut r, at)?
         while c.mode != 0 && !(c.name() == part && is_tree(c.mode)) { c.next(r.wide) }
-        if c.mode == 0 { return Ok(false) }
+        if c.mode == 0 { return Ok(None) }
         at = c.id()
     }
-    Ok(true)
+    Ok(Some(at))
 }
 
 // ---------- a tree and the index ----------
 
-fn leaves(mut r: repo.Repo, id: Bytes, under: Str, trees: Map[Str, Bytes], mut out: List[Leaf]) -> Result[(), Str] {
+// One left to look into says so by its mode.
+fn leaves(mut r: repo.Repo, id: Bytes, under: Str, trees: Map[Str, Bytes], deep: Int, mut out: List[Leaf]) -> Result[(), Str] {
     if id.is_empty() { return Ok(()) }
     if trees.get(under) == Some(id) {
         out.push(Leaf { path: under, id: id, mode: 16384 })
         return Ok(())
     }
+    if deep == 0 {
+        out.push(Leaf { path: under, id: id, mode: 0 })
+        return Ok(())
+    }
     let mut c = cursor(mut r, id)?
     while c.mode != 0 {
         let path = "{under}{c.name()}"
-        if is_tree(c.mode) { leaves(mut r, c.id(), "{path}/", trees, mut out)? } else { out.push(Leaf { path: path, id: c.id(), mode: c.mode }) }
+        if is_tree(c.mode) { leaves(mut r, c.id(), "{path}/", trees, deep - 1, mut out)? } else { out.push(Leaf { path: path, id: c.id(), mode: c.mode }) }
         c.next(r.wide)
     }
     Ok(())
 }
+
+// The files of a tree, but for the folders that the index has the same.
+fn all_leaves(mut r: repo.Repo, root: Bytes, trees: Map[Str, Bytes]) -> Result[List[Leaf], Str] {
+    // those further down by several tasks
+    let mut some: List[Leaf] = []
+    leaves(mut r, root, "", trees, 2, mut some)?
+    if !some.any(|l| l.mode == 0) { return Ok(some) }
+    let store = r.store
+    let parts = group g {
+        for piece in some.chunks((some.len() / 32).max(4)) {
+            g.go(|| {
+                let mut own = { r with store: store.fork() }
+                let mut out: List[Leaf] = []
+                for l in piece {
+                    if l.mode != 0 { out.push(l) } else { leaves(mut own, l.id, l.path, trees, 1000, mut out)? }
+                }
+                Ok(out)
+            })
+        }
+    }
+    let mut all: List[Leaf] = []
+    for part in parts { all = all + part? }
+    Ok(all)
+}
+
+// The entries of the index one after another.
+struct Walk {
+    index: index.Index,
+    piece: Int,
+    left: Int,
+    at: Int,
+    // where the next one is
+    after: Int,
+    // "" at the end
+    path: Str,
+}
+
+fn walk(index: index.Index) -> Walk {
+    let mut w = Walk { index: index, piece: -1, left: 0, at: 0, after: 0, path: "" }
+    w.next()
+    w
+}
+
+fn next(mut self: Walk) {
+    if self.left == 0 {
+        self.piece = self.piece + 1
+        if self.piece >= self.index.pieces.len() {
+            self.path = ""
+            return
+        }
+        self.left = self.index.pieces[self.piece].count
+        self.after = self.index.pieces[self.piece].at
+    }
+    self.at = self.after
+    self.left = self.left - 1
+    let (from, end, after) = self.index.path(self.at)
+    self.after = after
+    self.path = self.index.data.slice(from, end).to_str()
+}
+
+fn file(self: Walk) -> index.Known { self.index.entry(self.at).0 }
 
 // What is staged: from a commit's tree to the index.
 pub fn staged(mut r: repo.Repo, root: Bytes, index: index.Index) -> Result[List[Change], Str] {
     let mut out: List[Change] = []
     // nothing is staged at all
     if !root.is_empty() && index.trees.get("") == Some(root) { return Ok(out) }
-    let mut last: List[Leaf] = []
-    leaves(mut r, root, "", index.trees, mut last)?
+    let last = all_leaves(mut r, root, index.trees)?
     let none = bytes([])
-    let files = index.files()
     let mut i = 0
-    let mut j = 0
-    while i < last.len() || j < files.len() {
+    let mut w = walk(index)
+    while i < last.len() || w.path != "" {
         if i < last.len() && is_tree(last[i].mode) {
             // nothing changed in this folder
             let under = last[i].path
-            while j < files.len() && files[j].path < under {
-                add(mut out, files[j], none, 0)
-                j = j + 1
+            while w.path != "" && w.path < under {
+                add(mut out, w.file(), none, 0)
+                w.next()
             }
-            while j < files.len() && files[j].path.starts_with(under) { j = j + 1 }
+            while w.path.starts_with(under) && w.path != "" { w.next() }
             i = i + 1
-        } else if j >= files.len() || i < last.len() && last[i].path < files[j].path {
+        } else if w.path == "" || i < last.len() && last[i].path < w.path {
             out.push(change(last[i].path, last[i].id, last[i].mode, none, 0))
             i = i + 1
-        } else if i >= last.len() || files[j].path < last[i].path {
-            add(mut out, files[j], none, 0)
-            j = j + 1
+        } else if i >= last.len() || w.path < last[i].path {
+            add(mut out, w.file(), none, 0)
+            w.next()
         } else {
-            let path = files[j].path
+            let path = w.path
             let mut torn = false
-            while j < files.len() && files[j].path == path {
-                torn = torn || files[j].stage > 0
-                if !torn && (files[j].id != last[i].id || files[j].mode != last[i].mode) { add(mut out, files[j], last[i].id, last[i].mode) }
-                j = j + 1
+            while w.path == path {
+                let f = w.file()
+                torn = torn || f.stage > 0
+                if !torn && (f.id != last[i].id || f.mode != last[i].mode) { add(mut out, f, last[i].id, last[i].mode) }
+                w.next()
             }
             i = i + 1
         }
@@ -298,7 +366,7 @@ pub fn disk(r: repo.Repo, index: index.Index, untracked: Bool, by_size: Bool = f
     let mut fresh: List[Str] = []
     if untracked {
         let mut rules: Map[Str, ignore.Rules] = map()
-        rules[""] = with_own(ignore.none().with_file("", r.reach.ignores).with_file("", r.at.shared.read("info/exclude") ?? ""), work, "")
+        rules[""] = outer(r)
         for (under, names) in strange.entries() {
             if names.is_empty() || is_out(work, under, mut rules) { continue }
             let own = rules_of(work, under, mut rules)
@@ -358,7 +426,10 @@ fn module(m: Modules, f: index.Known, untracked: Bool) -> Result[Option[Change],
     Ok(Some({ change(f.path, f.id, f.mode, head, f.mode) with dirty: dirty }))
 }
 
-fn with_own(rules: ignore.Rules, work: Fs, under: Str) -> ignore.Rules {
+// The rules that stand in the folder of a worktree.
+pub fn outer(r: repo.Repo) -> ignore.Rules { with_own(ignore.none().with_file("", r.reach.ignores).with_file("", r.at.shared.read("info/exclude") ?? ""), r.work, "") }
+
+pub fn with_own(rules: ignore.Rules, work: Fs, under: Str) -> ignore.Rules {
     match work.read("{under}.gitignore") {
         Ok(text) => rules.with_file(under, text),
         Err(_) => rules,
@@ -401,7 +472,7 @@ fn is_folder(work: Fs, path: Str) -> Bool { work.is_dir(path) && work.read_link(
 // The files at or under a path that git does not know, without those to be
 // ignored: `None` when the path itself is. Another repository is an error.
 pub fn fresh(r: repo.Repo, path: Str) -> Result[Option[List[Str]], Str] {
-    let mut rules = with_own(ignore.none().with_file("", r.reach.ignores).with_file("", r.at.shared.read("info/exclude") ?? ""), r.work, "")
+    let mut rules = outer(r)
     let mut at = 0
     while let Some(k) = path.slice(at, path.len()).index_of("/") {
         let up = path.slice(0, at + k)
@@ -422,7 +493,7 @@ pub fn fresh(r: repo.Repo, path: Str) -> Result[Option[List[Str]], Str] {
 // Tells whether a path is to be ignored, itself or a folder it is in. A
 // folder's ends in a slash.
 pub fn ignoring(r: repo.Repo) -> fn(Str) -> Bool {
-    let first = with_own(ignore.none().with_file("", r.reach.ignores).with_file("", r.at.shared.read("info/exclude") ?? ""), r.work, "")
+    let first = outer(r)
     |path| {
         let mut rules = first
         let mut at = 0
@@ -621,6 +692,7 @@ fn touched(work: Fs, modes: Bool, keeps: fn(Str, Bytes, Bytes) -> Bytes, by_size
     let gone = Some(change(f.path, f.id, f.mode, none, 0))
     let Some(item) = there else { return gone }
     if item.is_link {
+        if f.coming { return Some(change(f.path, none, 0, none, 40960)) }
         if !is_link(f.mode) { return Some(change(f.path, f.id, f.mode, none, 40960)) }
         let Ok(to) = work.read_link(f.path) else { return gone }
         return if store.name_of(to.to_bytes(), wide) == f.id { None } else { Some(change(f.path, f.id, f.mode, none, f.mode)) }

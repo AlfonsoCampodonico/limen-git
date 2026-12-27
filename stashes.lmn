@@ -1,0 +1,235 @@
+// `stash`: what was changed set aside, and brought back. One is a commit of
+// the files, which comes after HEAD and after a commit of the index, and with
+// `-u` after one of the files that git does not know.
+use branches
+use changes
+use cleans
+use hex
+use index
+use merge
+use merges
+use repo
+use settings
+use stage
+use turn
+use undo
+use write
+
+pub struct Push {
+    pub message: Str,
+    // files that git does not know too
+    pub all: Bool,
+    // what is staged stays, there and in the files
+    pub keep: Bool,
+    // only these, or all
+    pub paths: List[Str],
+}
+
+fn someone(d: stage.Desk, kind: Str) -> write.Person {
+    if let Ok(p) = settings.person(d.settings, d.env, d.clock, kind) { return p }
+    let (at, zone) = settings.now(d.clock)
+    write.Person { name: "git", mail: "git@stash", at: at, zone: zone }
+}
+
+// Sets what was changed aside, and gives what git prints of it.
+pub fn push(d: stage.Desk, work: Fs, wish: Push) -> Result[Str, Str] {
+    let mut r = d.r
+    if r.at.root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
+    let was = write.head(d.w)?
+    let Some(head) = was.id else { return Err("there is no commit yet to set anything aside from") }
+    let last = (r.commit(head)?).tree
+    let known = index.read(r.git, r.wide)?
+    if known.files().any(|f| f.stage > 0) { return Err("there are conflicts: put them right and add them first") }
+    let mut targets: List[Str] = []
+    for p in wish.paths { targets.push(d.path_of(p)?) }
+    let ours = |path: Str| targets.is_empty() || targets.any(|t| stage.covers(t, path))
+    let staged = changes.staged(mut r, last, known)?
+    let disk = changes.disk(r, known, wish.all, by_size: true)?
+    let changed = disk.changed.filter(|c| ours(c.path) && !(changes.is_module(c.new_mode) && c.new == c.old))
+    let mut strange: List[Str] = []
+    for u in disk.untracked {
+        for path in changes.fresh(r, if u.ends_with("/") { u.slice(0, u.len() - 1) } else { u })? ?? [] {
+            if ours(path) { strange.push(path) }
+        }
+    }
+    // in a folder that is where a file was, which `disk` does not name
+    for c in if wish.all { changed } else { [] } {
+        if c.how != "D" || !r.work.is_dir(c.path) || r.work.read_link(c.path).is_ok() { continue }
+        for path in changes.fresh(r, c.path)? ?? [] {
+            if known.find(path).is_none() { strange.push(path) }
+        }
+    }
+    for (k, t) in targets.with_index() {
+        if !wish.all && t != "" && !known.files().any(|f| stage.covers(t, f.path)) { return Err("`{wish.paths[k]}` matches no files that git knows") }
+    }
+    // git stops half way, once it is set aside
+    for c in if targets.is_empty() { [] } else { changed } {
+        if c.how != "D" || (changes.file_in(mut r, last, c.path)?).is_none() { continue }
+        if !wish.all && r.work.is_dir(c.path) && r.work.read_link(c.path).is_err() && !(changes.fresh(r, c.path)? ?? []).is_empty() { return Err("{c.path} is a folder now, with files in it that git does not know: move them away first, or set them aside too with -u") }
+        if let Some((k, _)) = write.ends(c.path).find(|e| !strange.contains(c.path.slice(0, e.0)) && r.work.exists(c.path.slice(0, e.0)) && !r.work.is_dir(c.path.slice(0, e.0))) { return Err("{c.path.slice(0, k)} is a file now, where {c.path} has to go: move it away first") }
+    }
+    if changed.is_empty() && strange.is_empty() && !staged.any(|c| ours(c.path)) { return Ok("No local changes to save") }
+
+    let (author, committer) = (someone(d, "author"), someone(d, "committer"))
+    let on = if was.branch == "" { "(no branch)" } else { branches.short(was.branch) }
+    let said = "{on}: {branches.brief(mut r, head)}"
+    let mut s = write.peek(d.w)?
+    let index_tree = s.tree()?
+    let kept = write.commit_object(d.w, index_tree, [head], author, committer, "index on {said}\n")?
+    let mut parents = [head, kept]
+    if !strange.is_empty() || wish.all {
+        let mut own = write.blank(d.w)
+        own.change(d.keep_files(strange)?, [])?
+        parents.push(write.commit_object(d.w, own.tree()?, [], author, committer, "untracked files on {said}\n")?)
+    }
+    // the files as they are; one that was only taken out of the index is there too
+    let mut take = changed.filter(|c| c.how != "D").map(|c| c.path)
+    // git passes over a file that a folder is in the place of, and one that is
+    // new in the index and not there any more
+    let new: Map[Str, Bool] = map(staged.filter(|c| c.how == "A").map(|c| (c.path, true)))
+    let drops = changed.filter(|c| c.how == "D" && !new.contains(c.path) && !(r.work.is_dir(c.path) && r.work.read_link(c.path).is_err())).map(|c| c.path)
+    for c in staged {
+        if c.how == "D" && ours(c.path) && (r.work.read_link(c.path).is_ok() || r.work.exists(c.path) && !r.work.is_dir(c.path)) { take.push(c.path) }
+    }
+    s.change(d.keep_files(take)?, drops)?
+    let note = if wish.message == "" { "WIP on {said}" } else { "On {on}: {wish.message}" }
+    let id = write.commit_object(d.w, s.tree()?, parents, author, committer, note)?
+    write.add_stash(d.w, id, committer, note)?
+
+    // only what was set aside goes, whatever came since
+    for path in strange { write.told(work.remove(path), path)? }
+    for path in strange { write.tidy_folders(work, path, d.here()) }
+    if targets.is_empty() {
+        if wish.all {
+            for path in cleans.find(d, cleans.Wish { folders: true, ignored: "no", nested: false, paths: [] })? {
+                if path.ends_with("/") { cleans.empty(work, path.slice(0, path.len() - 1), d.here()) }
+            }
+        }
+        let _ = undo.reset(d, work, undo.Reset { how: "hard", name: "", quiet: true })?
+    } else { undo.to_tree(d, work, last, targets)? }
+    if wish.keep {
+        undo.to_tree(d, work, index_tree, if targets.is_empty() { [""] } else { targets })?
+    }
+    Ok("Saved working directory and index state {note}")
+}
+
+// One that was set aside.
+struct Aside {
+    // its place, -1 for a commit that is not among them
+    at: Int,
+    name: Str,
+    id: Bytes,
+    // the tree of its files, of the commit it came after, and of the index
+    tree: Bytes,
+    base: Bytes,
+    index: Bytes,
+    unknown: Option[Bytes],
+    on: Bytes,
+}
+
+fn aside(d: stage.Desk, mut r: repo.Repo, name: Str) -> Result[Aside, Str] {
+    let all = write.stashes(d.w)
+    if name == "" && all.is_empty() { return Err("No stash entries found.") }
+    let name = if name == "" { "refs/stash@\{0}" } else if name.parse_int().is_some() { "refs/stash@\{{name}}" } else { name }
+    let mut at = -1
+    for lead in ["refs/stash@\{", "stash@\{"] {
+        if name.starts_with(lead) && name.ends_with("}") { at = name.slice(lead.len(), name.len() - 1).parse_int() ?? -1 }
+    }
+    if at >= all.len() { return Err("{name} is not there: {all.len()} were set aside") }
+    let id = if at >= 0 { all[at].0 } else {
+        let said = r.resolve(name)?
+        r.peel(said, 1)?
+    }
+    let c = r.commit(id)?
+    if c.parents.len() < 2 || c.parents.len() > 3 { return Err("{name} is not one that `stash` made") }
+    Ok(Aside {
+        at: at,
+        name: name,
+        id: id,
+        tree: c.tree,
+        base: (r.commit(c.parents[0])?).tree,
+        index: (r.commit(c.parents[1])?).tree,
+        unknown: if c.parents.len() == 3 { Some((r.commit(c.parents[2])?).tree) } else { None },
+        on: c.parents[0],
+    })
+}
+
+// As `git stash list`.
+pub fn list(d: stage.Desk) -> Str { write.stashes(d.w).with_index().map(|x| "stash@\{{x.0}}: {x.1.1}\n").join("") }
+
+// The trees that one is between.
+pub fn between(d: stage.Desk, name: Str) -> Result[(Bytes, Bytes), Str] {
+    let mut r = d.r
+    let a = aside(d, mut r, name)?
+    Ok((a.base, a.tree))
+}
+
+pub fn clear(d: stage.Desk) -> Result[(), Str] {
+    let Some(id) = write.value(d.w, "refs/stash")? else { return Ok(()) }
+    write.forget_stashes(d.w, id)
+}
+
+pub fn drop(d: stage.Desk, name: Str) -> Result[Str, Str] {
+    let mut r = d.r
+    forget(d, aside(d, mut r, name)?)
+}
+
+fn forget(d: stage.Desk, a: Aside) -> Result[Str, Str] {
+    if a.at < 0 { return Err("{a.name} is a commit, and not the place of one that was set aside") }
+    write.drop_stash(d.w, a.at)?
+    Ok("Dropped {a.name} ({hex.encode(a.id)})")
+}
+
+// Brings one back, and with `drop` forgets it when that went well. Gives what
+// to print, and whether it did.
+pub fn apply(d: stage.Desk, work: Fs, name: Str, staged: Bool, drop: Bool) -> Result[(Str, Bool), Str] {
+    let mut r = d.r
+    let a = aside(d, mut r, name)?
+    if drop && a.at < 0 { return Err("{a.name} is a commit, and not the place of one that was set aside") }
+    let (said, done) = bring(d, mut r, work, a, staged)?
+    if !drop { return Ok((said, done)) }
+    if !done { return Ok((said + "The stash entry is kept in case you need it again.\n", false)) }
+    Ok((said + "{forget(d, a)?}\n", true))
+}
+
+fn bring(d: stage.Desk, mut r: repo.Repo, work: Fs, a: Aside, staged: Bool) -> Result[(Str, Bool), Str] {
+    let mut s = write.peek(d.w)?
+    if s.torn() { return Err("a merge is not finished: put its conflicts right and add them first") }
+    let ours = s.tree()?
+    let how = merges.rules(d)?
+    // what was staged then, on top of what is now
+    let mut index_tree: Option[Bytes] = None
+    if staged && a.index != a.base && a.index != ours {
+        let Some(tree) = merges.tree_of(d, mut r, a.base, ours, a.index, how)? else { return Err("what was staged is in conflict with the index: try it without --index") }
+        index_tree = Some(tree)
+    }
+    let names = merge.Names { ours: if ours == a.base { "Version stash was based on" } else { "Updated upstream" }, theirs: "Stashed changes", base: "Stash base", all: how.all }
+    let j = merges.join(d, mut r, a.base, ours, a.tree, names, how)?
+    turn.turn(d.w, branches.tree_of(d, work, j.rules), j.steps)?
+    let mut said = j.notes.map(|n| "{n}\n").join("")
+    let mut done = j.torn.is_empty()
+    if !done {
+        if staged { said = said + "Index was not unstashed.\n" }
+    } else if let Some(tree) = index_tree {
+        d.unstage([r.at.root], tree)?
+    } else {
+        // only what is new stays staged
+        let mut back: List[write.Put] = []
+        for x in j.steps {
+            if let Some(o) = x.old { back.push(write.Put { path: o.path, mode: o.mode, id: o.id, seen: write.unseen() }) }
+        }
+        d.save(back, [])?
+    }
+    if let Some(tree) = a.unknown {
+        let files = write.files(d.w, tree, d.reader())?
+        let there = files.filter(|f| work.exists(f.path) || work.read_link(f.path).is_ok()).map(|f| f.path)
+        let steps = files.filter(|f| !there.contains(f.path)).map(|f| turn.Step { path: f.path, old: None, new: Some(f), torn: None })
+        let _ = turn.force(branches.tree_of(d, work, d.rules()), steps)?
+        if !there.is_empty() {
+            for p in there { said = said + "{p} already exists, no checkout\n" }
+            said = said + "could not restore untracked files from stash\n"
+            done = false
+        }
+    }
+    Ok((said, done))
+}

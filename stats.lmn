@@ -1,0 +1,144 @@
+// How much changed in each file, as `git diff --stat` prints it.
+use changes
+use lines
+use patch
+use repo
+
+struct Row {
+    name: Str,
+    added: Int,
+    gone: Int,
+    // bytes and not lines are counted
+    binary: Bool,
+}
+
+// For lines of `wide` columns.
+pub fn write(shared: repo.Repo, all: List[changes.Change], wide: Int = 80) -> Result[Str, Str] {
+    let parts = group g {
+        for piece in all.chunks((all.len() / 16).max(8)) { g.go(|| rows(shared, piece)) }
+    }
+    let mut found: List[Row] = []
+    for part in parts { found = found + part? }
+    Ok(drawn(found, wide))
+}
+
+fn rows(shared: repo.Repo, all: List[changes.Change]) -> Result[List[Row], Str] {
+    let mut r = shared.fork()
+    let mut out: List[Row] = []
+    for c in all {
+        let old = if c.old_mode == 0 { bytes([]) } else { patch.side(mut r, c.old, c.old_mode)? }
+        let new = if c.new_mode == 0 { bytes([]) } else { patch.side(mut r, c.new, c.new_mode)? }
+        let name = if c.how == "R" { moved(c.from, c.path) } else { patch.quoted("", c.path) }
+        if !patch.is_text(r, if c.how == "R" { c.from } else { c.path }, c.old_mode, old) || !patch.is_text(r, c.path, c.new_mode, new) {
+            out.push(Row { name: name, added: if old == new { 0 } else { new.len() }, gone: if old == new { 0 } else { old.len() }, binary: true })
+            continue
+        }
+        let mut row = Row { name: name, added: 0, gone: 0, binary: false }
+        if old != new {
+            for x in lines.compare(old, new).runs {
+                row.added = row.added + x.m
+                row.gone = row.gone + x.n
+            }
+        }
+        out.push(row)
+    }
+    Ok(out)
+}
+
+fn drawn(all: List[Row], wide: Int) -> Str {
+    if all.is_empty() { return "" }
+    let mut most = 0
+    let mut longest = 0
+    let mut binary = 0
+    let mut digits = 0
+    for x in all {
+        longest = longest.max(x.name.chars().len())
+        if x.binary {
+            binary = binary.max(14 + "{x.added}".len() + "{x.gone}".len())
+            digits = 3
+        } else { most = most.max(x.added + x.gone) }
+    }
+    digits = digits.max("{most}".len())
+    let wide = wide.max(22 + digits)
+    let mut graph = if most + 4 > binary { most } else { binary - 4 }
+    let mut names = longest
+    if names + digits + 6 + graph > wide {
+        if graph > wide * 3 / 8 - digits - 6 { graph = (wide * 3 / 8 - digits - 6).max(6) }
+        if names > wide - digits - 6 - graph { names = wide - digits - 6 - graph } else { graph = wide - digits - 6 - names }
+    }
+    let mut out = ""
+    let mut added = 0
+    let mut gone = 0
+    for x in all {
+        let mut name = x.name
+        let mut lead = ""
+        let mut room = names
+        if name.chars().len() > names {
+            lead = "..."
+            room = (names - 3).max(0)
+            let chars = name.chars()
+            name = chars.skip(chars.len() - room).map(|c| "{c}").join("")
+            if let Some(k) = name.index_of("/") { name = name.slice(k, name.len()) }
+        }
+        out = out + " {lead}{name}{many(" ", room - name.chars().len())} | "
+        if x.binary {
+            out = out + many(" ", digits - 3) + "Bin" + (if x.added == 0 && x.gone == 0 { "" } else { " {x.gone} -> {x.added} bytes" }) + "\n"
+            continue
+        }
+        added = added + x.added
+        gone = gone + x.gone
+        let sum = x.added + x.gone
+        let mut a = x.added
+        let mut b = x.gone
+        if graph <= most {
+            let scaled = |n: Int| if n == 0 { 0 } else { 1 + n * (graph - 1) / most }
+            let mut total = scaled(sum)
+            if total < 2 && a > 0 && b > 0 { total = 2 }
+            if a < b {
+                a = scaled(a)
+                b = total - a
+            } else {
+                b = scaled(b)
+                a = total - b
+            }
+        }
+        out = out + many(" ", digits - "{sum}".len()) + "{sum}" + (if sum > 0 { " " } else { "" }) + many("+", a) + many("-", b) + "\n"
+    }
+    out = out + " {all.len()} file{if all.len() == 1 { "" } else { "s" }} changed"
+    if added > 0 || gone == 0 { out = out + ", {added} insertion{if added == 1 { "" } else { "s" }}(+)" }
+    if gone > 0 || added == 0 { out = out + ", {gone} deletion{if gone == 1 { "" } else { "s" }}(-)" }
+    out + "\n"
+}
+
+fn many(what: Str, n: Int) -> Str { (0..<n.max(0)).map(|_| what).join("") }
+
+// What two paths have in common once: `a/{b => c}/d`.
+fn moved(from: Str, to: Str) -> Str {
+    let (x, y) = (patch.quoted("", from), patch.quoted("", to))
+    if x != from || y != to { return "{x} => {y}" }
+    let (a, b) = (from.to_bytes(), to.to_bytes())
+    let mut lead = 0
+    let mut i = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] {
+        if a[i] == 47 { lead = i + 1 }
+        i = i + 1
+    }
+    let least = if lead > 0 { lead - 1 } else { 0 }
+    let mut tail = 0
+    let mut j = a.len() - 1
+    let mut k = b.len() - 1
+    while j >= least && k >= least && a[j] == b[k] {
+        if a[j] == 47 { tail = a.len() - j }
+        j = j - 1
+        k = k - 1
+    }
+    let mid = |s: Str| if s.len() - lead - tail > 0 { s.slice(lead, s.len() - tail) } else { "" }
+    if lead + tail == 0 { return "{from} => {to}" }
+    "{from.slice(0, lead)}\{{mid(from)} => {mid(to)}}{from.slice(from.len() - tail, from.len())}"
+}
+
+test "moved" {
+    assert_eq(moved("a/b/c", "a/d/c"), "a/\{b => d}/c")
+    assert_eq(moved("a/c", "a/b/c"), "a/\{ => b}/c")
+    assert_eq(moved("x", "y"), "x => y")
+}
