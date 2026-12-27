@@ -7,7 +7,7 @@ what they leave against each other:
 After each their refs, settings, the history of refs, the index, the files and
 `git fsck` have to be the same.
 """
-import os, random, shutil, subprocess, sys, tempfile
+import os, random, re, shutil, subprocess, sys, tempfile
 
 tool = os.path.abspath(sys.argv[1])
 seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
@@ -31,6 +31,10 @@ def run(cwd, *cmd, ok=True):
 
 def git(cwd, *a, **k):
     return run(cwd, "git", *a, **k).stdout.decode("utf-8", "surrogateescape")
+
+
+# what git does since some version after 2.43, seen with 2.54
+new = tuple(map(int, re.findall(r"\d+", git(top, "version"))[:2])) >= (2, 44)
 
 
 def make(d):
@@ -131,8 +135,10 @@ for n in range(rounds):
     if rng.random() < 0.25:
         more += [f"--depth={rng.randint(1, 4)}"]
     if rng.random() < 0.2 and not set(more) & set(tags):
-        # with both, git finds the tag only at times
-        more += ["--no-tags"]
+        # with both, git finds the tag only at times, and a newer one brings
+        # tags all the same
+        if not new or not {"-b", "--branch"} & set(more):
+            more += ["--no-tags"]
     if rng.random() < 0.15:
         more += ["--bare"]
     elif rng.random() < 0.15:
@@ -159,6 +165,14 @@ for n in range(rounds):
         if os.path.isdir(d + "/some") and not os.listdir(d + "/some"):
             os.rmdir(d + "/some")
     x, y = held(here), held(there)
+    if new and {"-b", "--branch"} & set(more) and ("--single-branch" in more or any(a.startswith("--depth") for a in more) and "--no-single-branch" not in more):
+        # a newer git does not ask what branch the remote is on then
+        for z in (x, y):
+            for k in list(z):
+                if re.search(r"logs/refs/remotes/\w+/HEAD$", k):
+                    del z[k]
+                elif k.endswith(": refs"):
+                    z[k] = re.sub(r"(?m)^refs/remotes/\w+/HEAD .*\n", "", z[k])
     if (a.returncode != 0) != (b.returncode != 0) or x != y:
         print(f"seed {seed}, round {n} ({kind}): {what}: here {a.returncode}, git {b.returncode}")
         print("HERE", a.stderr.decode(), "\nGIT", b.stderr.decode())
