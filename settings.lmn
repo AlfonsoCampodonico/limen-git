@@ -115,6 +115,14 @@ pub fn person(all: List[config.Entry], env: Env, clock: Clock, kind: Str) -> Res
     Ok(write.Person { name: name, mail: mail, at: at, zone: zone })
 }
 
+// Who the history of refs is to name: that needs no one to have said who they
+// are, as a commit does.
+pub fn anyone(all: List[config.Entry], env: Env, clock: Clock) -> write.Person {
+    if let Ok(p) = person(all, env, clock, "committer") { return p }
+    let (at, zone) = now(clock)
+    write.Person { name: "unknown", mail: "unknown", at: at, zone: zone }
+}
+
 // The time, in seconds, and how many minutes it is ahead of UTC here.
 pub fn now(clock: Clock) -> (Int, Int) {
     let ms = clock.now_ms()
