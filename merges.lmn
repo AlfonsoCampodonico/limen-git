@@ -546,7 +546,7 @@ pub fn stop(d: stage.Desk, work: Fs) -> Result[(), Str] {
     // git does this with a reset, and tells of that
     write.keep_head(d.w, id)?
     write.end_merge(d.w)
-    write.go(d.w, was.branch, Some(id), was, settings.person(d.settings, d.env, d.clock, "committer")?, "reset: moving to HEAD")
+    write.go(d.w, was.branch, Some(id), was, settings.anyone(d.settings, d.env, d.clock), "reset: moving to HEAD")
 }
 
 // Takes the files and the index to a tree, over what is in conflict.

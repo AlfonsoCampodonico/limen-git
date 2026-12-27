@@ -70,7 +70,7 @@ pub fn add(d: stage.Desk, reach: places.Reach, wish: Wish) -> Result[Str, Str] {
         let why = (says.why_not)(f.path, f.id)
         if why != "" { return Err("{f.path} {why}") }
     }
-    let who = settings.person(d.settings, d.env, d.clock, "committer")?
+    let who = settings.anyone(d.settings, d.env, d.clock)
 
     // the folder, and those it is in
     let mut made: List[Str] = []

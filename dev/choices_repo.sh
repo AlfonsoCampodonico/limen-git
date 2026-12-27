@@ -19,6 +19,7 @@ who() { git log -1 --format='%an <%ae> %cn <%ce>'; }
 git init -q -b main work/a; cd work/a; echo a > a
 "$tool" add a
 refuses 'nobody is known' 'does not know who you are' commit -m x
+"$tool" switch -c nobody > /dev/null && "$tool" switch -c main > /dev/null && say 'but may switch' || fail 'may not switch'
 
 # who a person is by the folder a repository is in
 cat > "$HOME/.gitconfig" <<X

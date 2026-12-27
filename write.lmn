@@ -31,6 +31,9 @@ pub struct Where {
     pub last: Last,
     // where only some of the files are to be in the worktree
     pub sparse: Option[Sparse],
+    // which of some files are of another moment on the disk than the index
+    // says, and of the same size
+    pub moved: fn(List[Kept]) -> List[Bool],
     // refs that are not files
     pub refs: Option[Refs],
 }
@@ -203,6 +206,8 @@ pub struct Stage {
     trees: Option[Map[Str, (Int, Bytes)]],
     // what resolved conflicts were, as git wrote it
     undo: Bytes,
+    // when the one that this began with was written
+    written: Int,
 }
 
 // How a file is on the disk when it is staged. Git takes a file with the same
@@ -256,7 +261,7 @@ pub fn open(w: Where) -> Result[Stage, Str] {
     read.map(|x| staged(w, x))
 }
 
-fn staged(w: Where, x: Read) -> Stage { { blank(w) with version: x.version, b: x.b, starts: x.starts, raw: x.raw, undo: x.undo } }
+fn staged(w: Where, x: Read) -> Stage { { blank(w) with version: x.version, b: x.b, starts: x.starts, raw: x.raw, undo: x.undo, written: x.written } }
 
 // The index as it is, for those that only read.
 pub fn read(w: Where) -> Result[Read, Str] {
@@ -269,7 +274,10 @@ pub fn read(w: Where) -> Result[Read, Str] {
 }
 
 // An index of its own, to make a tree with.
-pub fn blank(w: Where) -> Stage { Stage { w: w, version: 2, b: bytes_of(0, 12), starts: [12], raw: bytes([]), stale: map(), trees: None, undo: bytes([]) } }
+pub fn blank(w: Where) -> Stage { Stage { w: w, version: 2, b: bytes_of(0, 12), starts: [12], raw: bytes([]), stale: map(), trees: None, undo: bytes([]), written: 0 } }
+
+// For an index whose files are not looked at.
+pub fn still() -> fn(List[Kept]) -> List[Bool] { |all| all.map(|_| false) }
 
 pub fn is_empty(self: Stage) -> Bool { self.count() == 0 }
 
@@ -353,11 +361,38 @@ pub fn abandon(self: Stage) { unlock(self.w.git, "index") }
 
 pub fn save(mut self: Stage) -> Result[(), Str] {
     let git = self.w.git
+    self.doubt()
     // who holds the old one would have it copied
     (self.w.last.set)(None)
     let done = put_file(git, "index.lock/new", "index", self.text().to_str())
     unlock(git, "index")
     done
+}
+
+// Git goes by the second. A file that was changed again in the second when the
+// index was written looks to it as the index says, and it reads the file for
+// that alone. The index that is written now is newer, so it has to say that
+// such a file is not known.
+fn doubt(mut self: Stage) {
+    let mut some: List[Kept] = []
+    let mut places: List[Int] = []
+    for i in 0..<self.count() {
+        let at = self.starts[i]
+        if self.b.u32_be(at + 8).to_int() != self.written / 1000 || self.b.u32_be(at + 36).to_int() == 0 || self.b.u32_be(at + 12).to_int() / 1000000 >= self.written % 1000 { continue }
+        some.push(self.kept(i))
+        places.push(at)
+    }
+    if some.is_empty() { return }
+    for (k, yes) in (self.w.moved)(some).with_index() {
+        if yes { self.b.put_u32_be(places[k] + 36, 0.to_uint32()) }
+    }
+}
+
+// Has the index be as it was read once.
+pub fn put_back(w: Where, was: Read) -> Result[(), Str] {
+    lock(w.git, "index")?
+    let mut s = staged(w, was)
+    s.save()
 }
 
 // Has these in the index and not those, as `change` and `save` do.
@@ -1437,7 +1472,7 @@ pub fn rename_branch(w: Where, old: Str, new: Str, who: Person) -> Result[(), St
     for name in w.shared.list("worktrees") ?? [] { all.push(w.shared.under("worktrees/{name}")) }
     for git in all {
         if head_text(w, git) == "ref: {from}" {
-            let there = { w with git: git, last: nothing(), sparse: None, refs: if let Some(t) = w.refs { Some((t.of)(git)?) } else { None } }
+            let there = { w with git: git, last: nothing(), sparse: None, moved: still(), refs: if let Some(t) = w.refs { Some((t.of)(git)?) } else { None } }
             // as git tells it: gone from the one, and back at the other
             add_log(there, git, "HEAD", Some(id), bytes_of(0, w.wide), who, note)?
             go(there, to, Some(id), Head { branch: from, id: None }, who, note)?
@@ -1798,7 +1833,7 @@ fn fill_tree(w: Where, p: Plan, read: fn(List[Bytes]) -> Result[List[Bytes], Str
     told(git.write("locked", "initializing\n"), "locked")?
     told(git.write("gitdir", "{p.path}/.git\n"), "gitdir")?
     told(git.write("commondir", "../..\n"), "commondir")?
-    let there = { w with git: git, last: nothing(), refs: if let Some(t) = w.refs { Some((t.begin)(git)?) } else { None } }
+    let there = { w with git: git, last: nothing(), moved: still(), refs: if let Some(t) = w.refs { Some((t.begin)(git)?) } else { None } }
     let at = if p.branch == "" { "{hex.encode(p.commit)}\n" } else { "ref: refs/heads/{p.branch}\n" }
     if there.refs.is_some() { state(there, "HEAD", at)? } else { told(git.write("HEAD", at), "HEAD")? }
     told(p.to.write(".git", "gitdir: {p.shared_path}/{own}\n"), "{p.path}/.git")?
@@ -1881,7 +1916,7 @@ pub fn remove_tree(w: Where, to: Fs, locked_too: Bool = false) -> Result[(), Str
     if !locked_too && let Ok(why) = w.shared.read("{own}/locked") { return Err("this worktree is locked{if why.trim() == "" { "" } else { ": {why.trim()}" }}") }
     // Limen before 0.9.23 does not remove links that lead out, so those go
     // first: when they cannot, everything is as it was
-    let files = peek({ w with git: w.shared.under(own), last: nothing(), sparse: None, refs: None }).map(|s| s.below("")) ?? []
+    let files = peek({ w with git: w.shared.under(own), last: nothing(), sparse: None, moved: still(), refs: None }).map(|s| s.below("")) ?? []
     for f in files {
         if f.mode == link_mode() && to.read_link(f.path).is_ok() && to.full_path(f.path).is_err() { told(to.remove(f.path), f.path)? }
     }
@@ -1972,7 +2007,7 @@ fn place(fs: Fs) -> Where {
         let _ = fs.make_dir(d)
     }
     let _ = fs.write("HEAD", "ref: refs/heads/main\n")
-    Where { git: fs, shared: fs, wide: 20, has: |_| false, tag: "t", log: true, now: 0, last: nothing(), sparse: None, refs: None }
+    Where { git: fs, shared: fs, wide: 20, has: |_| false, tag: "t", log: true, now: 0, last: nothing(), sparse: None, moved: still(), refs: None }
 }
 
 fn someone() -> Person { Person { name: "A U Thor", mail: "a@example.com", at: 1700000000, zone: -210 } }

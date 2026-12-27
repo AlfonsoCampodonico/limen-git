@@ -385,6 +385,9 @@ held against git's as well. Where git loses its place, because a file of yours
 is in the way halfway through several commits, limen-git either sees that before
 it begins or does not need to touch that file.
 
+`dev/moments.py` changes files again in the second when git staged them, and sees that git still notices once
+limen-git has written the index.
+
 `dev/hooked.py` commits, merges, picks and rebases with hooks that change the
 message, stage files or say no, and with signatures. What each hook was told and
 found has to be the same.

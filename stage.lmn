@@ -86,9 +86,25 @@ pub fn desk(r: repo.Repo, reach: places.Reach, env: Env, clock: Clock, few: Bool
         now: now,
         last: write.nothing(),
         sparse: None,
+        moved: |all| moved(r.work, all),
         refs: repo.table_of(r.at.config, reach.folder(r.at.git_path), reach.folder(r.at.shared_path), r.store, r.wide)?,
     }
     Ok(Desk { r: r, w: w, settings: all, env: env, clock: clock, now: now, outside: None, key: "", outer: false })
+}
+
+fn moved(work: Fs, all: List[write.Kept]) -> List[Bool] {
+    let mut names: Map[Str, List[Str]] = map()
+    for k in all {
+        let cut = (k.path.last_index_of("/") ?? -1) + 1
+        let up = k.path.slice(0, cut)
+        let name = k.path.slice(cut, k.path.len())
+        if names.contains(up) { names[up].push(name) } else { names[up] = [name] }
+    }
+    let mut items: Map[Str, path.Item] = map()
+    for up in names.keys() {
+        for i in path.items(work, up, only: names.get(up)) ?? [] { items["{up}{i.name}"] = i }
+    }
+    all.map(|k| items.get(k.path).map(|i| !i.is_dir && i.modified_ms.value() != k.modified_ms && i.size & 0xffff_ffff == k.size) ?? false)
 }
 
 // Whether git would run a hook that has something to do. Those that Git LFS
@@ -588,7 +604,7 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
     // hooks find what is about to be committed in the index, and it is put back
     // as it was when nothing comes of it
     let hooked = self.hooked(["prepare-commit-msg"] + if wish.no_hooks { [] } else { ["pre-commit", "commit-msg"] })
-    let mut before = ""
+    let mut before: Option[write.Read] = None
     if hooked {
         if let Err(e) = self.settled(s, wish) {
             s.abandon()
@@ -596,7 +612,7 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
         }
         // as git, which does not look again when a hook has staged more
         let mut enough = self.differs(mut s, wish, last, parents)
-        if wish.all { before = self.w.git.read("index") ?? "" }
+        if wish.all && self.w.git.exists("index") { before = Some(write.read(self.w)?) }
         if g.puts.is_empty() && g.drops.is_empty() { s.abandon() } else {
             s.change(g.puts, g.drops)?
             enough = self.differs(mut s, wish, last, parents)
@@ -606,7 +622,7 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
         match self.asked(wish, enough, message, kind, vars) {
             Ok(text) => { message = text },
             Err(e) => {
-                if before != "" { write.state(self.w, "index", before)? }
+                if let Some(x) = before { write.put_back(self.w, x)? }
                 return Err(e)
             },
         }
@@ -616,7 +632,7 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
     let made = self.make(mut s, g.puts, g.drops, { wish with empty: wish.empty || hooked }, last, parents, author, committer, message, was, if note == "" { "" } else { "{note}{message.lines().get(0) ?? ""}" }, sign)
     let Ok(id) = made else {
         s.abandon()
-        if before != "" { write.state(self.w, "index", before)? }
+        if let Some(x) = before { write.put_back(self.w, x)? }
         return made.map(|_| "")
     }
     s.save().map_error(|e| "the commit {hex.encode(id)} was made, but the index was not written: {e}")?
