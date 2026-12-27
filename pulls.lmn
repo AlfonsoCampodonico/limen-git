@@ -9,6 +9,7 @@ use picks
 use places
 use remotes
 use repo
+use sparse
 use stage
 use store
 use turn
@@ -60,7 +61,8 @@ pub fn run(d: stage.Desk, reach: places.Reach, exec: Exec, wish: Wish, tell: fn(
     if !good { return Err("some refs were left as they are, so nothing was merged") }
     // the objects that came are in a pack that was not there before
     let Some(at) = reach.open(d.r.at.root)? else { return Err("this is not a repository any more") }
-    let d = stage.desk(repo.open(reach, at)?, reach, d.env, d.clock)?
+    let next = repo.open(reach, at)?
+    let d = { sparse.desk({ next with store: next.store.with_more(d.r.store.more) }, reach, d.env, d.clock)? with outside: d.outside }
     let mut r = d.r
     let mut some: List[(Bytes, Str)] = []
     for l in (d.w.git.read("FETCH_HEAD") ?? "").lines() {
@@ -101,10 +103,8 @@ pub fn run(d: stage.Desk, reach: places.Reach, exec: Exec, wish: Wish, tell: fn(
         }
     }
     let to_come = !bases.contains(theirs)
-    // git runs this one once all is done, and so can this
-    let after = to_come && !wish.no_hooks && d.runs("post-merge")
     if to_come { hooks.large(d, line, from, theirs, tree, turn.steps(d.w, (r.commit(ours)?).tree, tree, d.reader())?, false)? }
-    let (text, done) = merges.run(d, work, merges.Wish {
+    merges.run(d, work, merges.Wish {
         name: hex.encode(theirs),
         message: "",
         ff: if rebase && ff != "only" { "yes" } else { ff },
@@ -112,13 +112,7 @@ pub fn run(d: stage.Desk, reach: places.Reach, exec: Exec, wish: Wish, tell: fn(
         no_sign: wish.no_sign,
         called: called,
         noted: wish.fetch.said,
-        after: true,
-    })?
-    if after && done {
-        let ran = hooks.run(d, line, "post-merge", ["0"])?
-        return Ok(("{text}{if ran.stdout.trim() == "" { "" } else { "\n{ran.stdout.trim()}" }}", true))
-    }
-    Ok((text, done))
+    })
 }
 
 // The branch of a remote, as it is kept here, that a pull is from, or "".

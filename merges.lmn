@@ -27,8 +27,6 @@ pub struct Wish {
     // is to say of it; "" for both as with `merge`
     pub called: Str,
     pub noted: Str,
-    // whether the caller runs post-merge itself
-    pub after: Bool,
 }
 
 // A file as one of the two sides has it.
@@ -411,7 +409,7 @@ pub fn join(d: stage.Desk, mut r: repo.Repo, base: Bytes, ours: Bytes, theirs: B
             notes.push("CONFLICT ({why}): {if why == "modify/delete" { "{f.path} was removed on one side and changed on the other" } else if why == "rename/delete" { "{f.base.map(|k| k.path) ?? ""} was removed on one side and moved to {f.path} on the other" } else { "Merge conflict in {f.path}" }}")
             let mut sides: List[write.Kept] = []
             for (n, k) in [(1, f.base), (2, f.ours), (3, f.theirs)] {
-                if let Some(k) = k { sides.push(write.Kept { path: f.path, mode: k.mode, id: k.id, side: n, size: 0, modified_ms: 0 }) }
+                if let Some(k) = k { sides.push(write.Kept { path: f.path, mode: k.mode, id: k.id, side: n, size: 0, modified_ms: 0, away: false }) }
             }
             let ours_id = f.ours.map(|k| k.id) ?? bytes([])
             // ours is there already, under this name and mode
@@ -454,13 +452,11 @@ pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
     let bases = r.bases(ours, theirs)?
     if bases.contains(theirs) {
         write.keep_head(d.w, ours)?
+        // which what is left of something else does not outlive in git
+        write.end_merge(d.w)
         return Ok(("Already up to date.", true))
     }
-    let hooks = |names: List[Str]| {
-        let folder = config.get(d.settings, "core", "", "hookspath")
-        let Some(h) = names.find(|h| (h != "post-merge" || !wish.after) && (folder != "" || d.runs(h))) else { return Ok(()) }
-        if wish.no_hooks { Ok(()) } else { Err("git would run the hook {if folder == "" { h } else { folder }} now, and this does not: use git, or --no-verify to go without it") }
-    }
+    let vars = [("GIT_REFLOG_ACTION", noted)]
     let mut ff = wish.ff
     if ff == "" {
         let set = config.get(d.settings, "merge", "", "ff").to_lower()
@@ -469,17 +465,18 @@ pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
     let to = r.commit(theirs)?
     let from = r.commit(ours)?
     if bases.contains(ours) && ff != "no" {
-        hooks(["post-merge"])?
+        d.refuse(["post-merge"], wish.no_hooks)?
         write.keep_head(d.w, ours)?
         let steps = turn.steps(d.w, from.tree, to.tree, d.reader())?
         turn.turn(d.w, branches.tree_of(d, work, branches.rules_after(d, steps)?), steps)?
         write.advance(d.w, was, theirs, settings.anyone(d.settings, d.env, d.clock), "{noted}: Fast-forward{if wish.message == "" { "" } else { " (no commit created; -m option ignored)" }}")?
+        let _ = d.hook("post-merge", ["0"], vars: vars)?
         return Ok(("Updating {r.store.brief(ours)}..{r.store.brief(theirs)}\nFast-forward", true))
     }
     if ff == "only" { return Err("the two went different ways, and it was to be a fast-forward only") }
     let who = settings.person(d.settings, d.env, d.clock, "committer")?
-    hooks(["pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge"])?
-    if config.yes(config.get(d.settings, "commit", "", "gpgsign")) && !wish.no_sign { return Err("git would sign this commit, and this does not: use git, or --no-gpg-sign to go without") }
+    d.refuse(["pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge"], wish.no_hooks)?
+    let sign = d.signer(wish.no_sign, who)?
     let how = rules(d)?
     let staged = changes.staged(mut r, from.tree, d.index_of()?)?
     if let Some(c) = staged.first() { return Err("something is staged already, which would be lost in the merge; commit it first: {c.path}") }
@@ -488,7 +485,7 @@ pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
     let j = join(d, mut r, base, from.tree, to.tree, merge.Names { ours: "HEAD", theirs: wish.name, base: base_name, all: how.all }, how)?
     let torn = j.torn
     let mut notes = j.notes
-    let message = if wish.message != "" { write.tidy(wish.message) } else { "Merge {said}{into(d, on)}\n" }
+    let mut message = if wish.message != "" { write.tidy(wish.message) } else { "Merge {said}{into(d, on)}\n" }
     write.keep_head(d.w, ours)?
     turn.turn(d.w, branches.tree_of(d, work, j.rules), j.steps)?
     if !torn.is_empty() {
@@ -496,9 +493,21 @@ pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
         notes.push("Automatic merge failed; fix conflicts and then commit the result.")
         return Ok((notes.join("\n"), false))
     }
-    let mut s = write.peek(d.w)?
     let author = settings.person(d.settings, d.env, d.clock, "author")?
-    let id = write.commit(d.w, s.tree()?, [ours, theirs], author, who, message, was, note: "{noted}: Merge made by the 'ort' strategy.")?
+    // what a hook stages by now is not in it, as with git
+    let mut s = write.peek(d.w)?
+    let whole = s.tree()?
+    if sign.is_some() || d.hooked(["pre-merge-commit", "prepare-commit-msg", "commit-msg"]) {
+        // whoever says no leaves it to be ended with a commit
+        write.begin_merge(d.w, [theirs], message, ff == "no")?
+        let told = d.told() + vars
+        if !wish.no_hooks && !d.hook("pre-merge-commit", [], vars: told)? { return Err("the hook pre-merge-commit says no: use commit to end the merge, or merge --abort") }
+        // git ends the one it makes itself without a line end there
+        message = d.worded(if wish.message == "" { message.slice(0, message.len() - 1) } else { wish.message }, ["merge"], told, wish.no_hooks, file: "MERGE_MSG").map_error(|e| "{e}: use commit to end the merge, or merge --abort")?
+    }
+    let id = write.commit(d.w, whole, [ours, theirs], author, who, message, was, note: "{noted}: Merge made by the 'ort' strategy.", sign: sign)?
+    write.end_merge(d.w)
+    let _ = d.hook("post-merge", ["0"], vars: vars)?
     notes.push("Merge made: {r.store.brief(id)}")
     Ok((notes.join("\n"), true))
 }

@@ -11,19 +11,25 @@ use turn
 use wire
 use write
 
-// Runs a hook as git does, with this to read. One that is not there, or that
-// nobody may run, has done all it had to.
-pub fn run(d: stage.Desk, line: wire.Line, name: Str, args: List[Str], text: Str = "") -> Result[ProcessOutput, Str] {
-    let at = d.r.at
-    let top = if at.root == "" { at.git_path } else { at.root }
+fn top_of(d: stage.Desk) -> Str {
+    if d.r.at.root == "" { d.r.at.git_path } else { d.r.at.root }
+}
+
+// Where a hook is, or would be.
+pub fn path_of(d: stage.Desk, name: Str) -> Str {
     let said = settings.at_home(config.get(d.settings, "core", "", "hookspath"), d.env.get("HOME") ?? "")
-    let path = if said == "" { "{at.shared_path}/hooks/{name}" } else { "{places.join(top, said)}/{name}" }
+    if said == "" { "{d.r.at.shared_path}/hooks/{name}" } else { "{places.join(top_of(d), said)}/{name}" }
+}
+
+// Runs a hook as git does, with this to read, and `vars` in its environment.
+// One that is not there, or that nobody may run, has done all it had to.
+pub fn run(d: stage.Desk, line: wire.Line, name: Str, args: List[Str], text: Str = "", vars: List[(Str, Str)] = []) -> Result[ProcessOutput, Str] {
     let put = "limen_hook_{d.w.tag}"
     defer if line.at.exists(put) {
         let _ = line.at.remove(put)
     }
     write.told(line.at.write(put, text), put)?
-    line.run(wire.finds() + "h=$1; in=$2; cd \"$3\" || exit 1; shift 3; if [ -x \"$h\" ] && [ ! -d \"$h\" ]; then exec \"$h\" \"$@\" < \"$in\" 2>&1; fi", [path, "{line.path}/{put}", top] + args)
+    line.run(wire.finds() + "h=$1; in=$2; cd \"$3\" || exit 1; shift 3; while [ \"$1\" != -- ]; do export \"$1\"; shift; done; shift; if [ -x \"$h\" ] && [ ! -d \"$h\" ]; then exec \"$h\" \"$@\" < \"$in\" 2>&1; fi", [path_of(d, name), "{line.path}/{put}", top_of(d)] + vars.map(|v| "{v.0}={v.1}") + ["--"] + args)
 }
 
 // Has Git LFS get the files of a commit that are to be written and that it
@@ -32,7 +38,7 @@ pub fn run(d: stage.Desk, line: wire.Line, name: Str, args: List[Str], text: Str
 pub fn large(d: stage.Desk, line: wire.Line, remote: Str, commit: Bytes, tree: Bytes, steps: List[turn.Step], new: Bool) -> Result[(), Str] {
     // none is kept so but by a rule in a file
     if !d.settings.any(|e| e.section == "filter" && (e.value.starts_with("git-lfs ") || e.value.contains("/git-lfs "))) { return Ok(()) }
-    let files = steps.filter(|s| s.new.map(|f| f.mode >> 12 == 8) ?? false)
+    let files = steps.filter(|s| (s.new.map(|f| f.mode >> 12 == 8) ?? false) && (d.w.sparse.map(|o| (o.wants)(s.path)) ?? true))
     let rules = branches.rules_of(d, tree, files.map(|s| s.path))?
     if !rules.filters() { return Ok(()) }
     let w: attributes.Writer = rules.writer(d.r)

@@ -26,10 +26,19 @@ pub struct Wish {
 // Makes a worktree, and gives the line git prints of it. `reach` may write.
 pub fn add(d: stage.Desk, reach: places.Reach, wish: Wish) -> Result[Str, Str] {
     let mut r = d.r
-    let hooks = config.get(d.settings, "core", "", "hookspath")
-    if !wish.no_hooks && (hooks != "" || d.runs("post-checkout")) { return Err("git would run the hook post-checkout now, and this does not: use git, or --no-verify to go without it") }
-    if config.yes(config.get(d.settings, "core", "", "sparsecheckout")) { return Err("this repository has only some of its files in worktrees, which is for git to do") }
-    if r.git.exists("config.worktree") { return Err("this worktree has settings of its own, which git would copy and this does not: use git") }
+    d.refuse(["post-checkout"], wish.no_hooks)?
+    // the new one has the settings that are of this one alone, but for what is
+    // about where it is
+    let mut own: List[(Str, Str)] = []
+    if let Ok(text) = r.git.read("config.worktree") {
+        let kept = text.lines().filter(|l| {
+            let t = l.trim().to_lower()
+            let key = t.slice(0, t.index_of("=") ?? t.len()).trim()
+            !["bare", "worktree"].contains(key)
+        })
+        own.push(("config.worktree", kept.map(|l| l + "\n").join("")))
+    }
+    if let Ok(text) = r.git.read("info/sparse-checkout") && config.yes(config.get(d.settings, "core", "", "sparsecheckout")) { own.push(("info/sparse-checkout", text)) }
     let want = places.join(r.reach.path, wish.path)
     // without a word on what to have in it, git takes the folder's name for the
     // branch, and makes it when there is none
@@ -57,7 +66,7 @@ pub fn add(d: stage.Desk, reach: places.Reach, wish: Wish) -> Result[Str, Str] {
     for (k, f) in rules.with_index() { by_folder[f.path.slice(0, f.path.len() - 14)] = texts[k].to_str() }
     let says = attributes.of_tree(r, d.settings, settings.attributes(r, d.env, d.settings), by_folder, true).writer(r)
     for f in files {
-        if f.mode >> 12 != 8 { continue }
+        if f.mode >> 12 != 8 || !(d.w.sparse.map(|s| (s.wants)(f.path)) ?? true) { continue }
         let why = (says.why_not)(f.path, f.id)
         if why != "" { return Err("{f.path} {why}") }
     }
@@ -87,6 +96,7 @@ pub fn add(d: stage.Desk, reach: places.Reach, wish: Wish) -> Result[Str, Str] {
             link: Some(|fs: Fs, at: Str, to: Str| path.make_link(fs, at, to).map_error(|e| "{at}: {e.message()}")),
             smudge: says.smudge,
             who: who,
+            own: own,
         }, read)
     }
     if done.is_err() {

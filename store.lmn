@@ -21,6 +21,10 @@ pub struct Store {
     short: Int,
     // by first byte, whether there is a folder of objects not in packs
     folders: List[Bool],
+    // whether it was made without some objects, which only a remote has, and
+    // what gets those
+    pub less: Bool,
+    pub more: Option[fn(List[Bytes]) -> Result[(), Str]],
 }
 
 pub struct Object {
@@ -53,7 +57,7 @@ fn overlap() -> Int { 4096 }
 pub fn most() -> Int { 1 << 30 }
 
 pub fn open(git: Fs, wide: Int) -> Store {
-    let mut s = Store { git: git, wide: wide, packs: [], z: inflate.new(), kept: map(), weight: 0, short: 0, folders: [] }
+    let mut s = Store { git: git, wide: wide, packs: [], z: inflate.new(), kept: map(), weight: 0, short: 0, folders: [], less: false, more: None }
     for name in git.list("objects/pack") ?? [] {
         if name.ends_with(".idx") {
             if let Some(p) = open_pack(git, "objects/pack/{name.slice(0, name.len() - 4)}") { s.packs.push(p) }
@@ -142,7 +146,52 @@ pub fn find(mut self: Store, id: Bytes) -> (Int, Int) {
 pub fn read(mut self: Store, id: Bytes) -> Result[Object, Str] {
     let (pack, at) = self.find(id)
     if pack >= 0 { return self.unpack(pack, at) }
+    if self.less {
+        self.need([id])?
+        let (pack, at) = self.find(id)
+        if pack >= 0 { return self.unpack(pack, at) }
+    }
     self.loose(id)
+}
+
+pub fn with_more(self: Store, more: Option[fn(List[Bytes]) -> Result[(), Str]]) -> Store { { self with less: self.less || more.is_some(), more: more } }
+
+// The same as it is on the disk by now.
+pub fn again(self: Store) -> Store { { open(self.git, self.wide) with less: self.less, more: self.more } }
+
+// Gets those of some objects that are not here, all at once.
+pub fn need(mut self: Store, ids: List[Bytes]) -> Result[(), Str] {
+    if !self.less { return Ok(()) }
+    let mut gone = self.missing(ids)
+    if gone.is_empty() { return Ok(()) }
+    // another task may have got them
+    self.look_again()
+    gone = self.missing(gone)
+    let Some(more) = self.more else { return Ok(()) }
+    if gone.is_empty() { return Ok(()) }
+    more(gone)?
+    self.look_again()
+    Ok(())
+}
+
+fn missing(mut self: Store, ids: List[Bytes]) -> List[Bytes] {
+    let mut out: Map[Bytes, Bool] = map()
+    for id in ids {
+        let (pack, _) = self.find(id)
+        let name = hex.encode(id)
+        if pack < 0 && !self.git.exists("objects/{name.slice(0, 2)}/{name.slice(2, name.len())}") { out[id] = true }
+    }
+    out.keys()
+}
+
+// Knows of the packs that came since.
+fn look_again(mut self: Store) {
+    for name in self.git.list("objects/pack") ?? [] {
+        if !name.ends_with(".idx") { continue }
+        let path = "objects/pack/{name.slice(0, name.len() - 4)}"
+        if self.packs.any(|p| p.path == path) { continue }
+        if let Some(p) = open_pack(self.git, path) { self.packs.push(p) }
+    }
 }
 
 // The same store for another task: what was read of packs is shared, and what
@@ -244,7 +293,7 @@ fn kind_name(kind: Int) -> Str {
 fn loose(mut self: Store, id: Bytes) -> Result[Object, Str] {
     let name = hex.encode(id)
     let Ok(text) = self.git.read("objects/{name.slice(0, 2)}/{name.slice(2, name.len())}") else {
-        return Err("object {name} is not in this repository")
+        return Err(if self.less && self.more.is_none() { "the clone was made without object {name}: limen-git-remote gets it when it is asked for the same" } else { "object {name} is not in this repository" })
     }
     let raw = text.to_bytes()
     // `blob 12` and a zero byte come first

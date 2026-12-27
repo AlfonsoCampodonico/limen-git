@@ -23,6 +23,24 @@ pub struct Desk {
     pub clock: Clock,
     // when it began, in milliseconds
     now: Int,
+    // `None` in limen-git, which starts nothing
+    pub outside: Option[Outside],
+    // the key that was said to sign with, when it is not that of the settings
+    pub key: Str,
+    // files that the worktree is not to have are staged too, as with --sparse
+    pub outer: Bool,
+}
+
+// The other programs that git starts at a commit.
+pub struct Outside {
+    // whether there is a hook of this name
+    pub has: fn(Str) -> Bool,
+    // runs one with what it is given, what it can read and its variables, and
+    // gives whether all went well
+    pub hook: fn(Str, List[Str], Str, List[(Str, Str)]) -> Result[Bool, Str],
+    // a signature for a text, by a key, or with "" by the one that who this is
+    // has
+    pub sign: fn(Str, Str, Bytes) -> Result[Str, Str],
 }
 
 // The repository with what a person ignores everywhere, and what their
@@ -67,8 +85,10 @@ pub fn desk(r: repo.Repo, reach: places.Reach, env: Env, clock: Clock, few: Bool
         log: if keep == "" { r.at.root != "" } else { config.yes(keep) || keep.to_lower() == "always" },
         now: now,
         last: write.nothing(),
+        sparse: None,
+        refs: repo.table_of(r.at.config, reach.folder(r.at.git_path), reach.folder(r.at.shared_path), r.store, r.wide)?,
     }
-    Ok(Desk { r: r, w: w, settings: all, env: env, clock: clock, now: now })
+    Ok(Desk { r: r, w: w, settings: all, env: env, clock: clock, now: now, outside: None, key: "", outer: false })
 }
 
 // Whether git would run a hook that has something to do. Those that Git LFS
@@ -79,6 +99,72 @@ pub fn runs(self: Desk, hook: Str) -> Bool {
     if does != ["git lfs {hook} \"$@\""] { return true }
     let Ok(all) = self.index_of() else { return true }
     all.files().any(|f| (f.path == ".gitattributes" || f.path.ends_with("/.gitattributes")) && (self.r.work.read(f.path) ?? "").contains("lockable"))
+}
+
+// Whether there is a hook that this has to run.
+pub fn hooked(self: Desk, names: List[Str]) -> Bool {
+    if let Some(o) = self.outside { names.any(|n| (o.has)(n)) } else { false }
+}
+
+// Runs a hook if it is there, and gives whether all went well. What git tells
+// a hook of a commit is in `told`.
+pub fn hook(self: Desk, name: Str, args: List[Str], text: Str = "", vars: List[(Str, Str)] = []) -> Result[Bool, Str] {
+    let Some(o) = self.outside else { return Ok(true) }
+    if !(o.has)(name) { return Ok(true) }
+    (o.hook)(name, args, text, vars + [("GIT_PREFIX", if self.here() == "" { "" } else { "{self.here()}/" })])
+}
+
+pub fn told(self: Desk, author: Option[write.Person] = None) -> List[(Str, Str)] {
+    let mut out = [("GIT_INDEX_FILE", self.git_file("index")), ("GIT_EDITOR", ":")]
+    if let Some(a) = author {
+        let line = a.line()
+        out = out + [("GIT_AUTHOR_NAME", a.name), ("GIT_AUTHOR_EMAIL", a.mail), ("GIT_AUTHOR_DATE", "@{line.slice((line.last_index_of("> ") ?? -2) + 2, line.len())}")]
+    }
+    out
+}
+
+// A file of git's, as it is told to a hook, which starts in the worktree.
+fn git_file(self: Desk, name: Str) -> Str {
+    if self.r.at.git_path == "{self.r.at.root}/.git" { ".git/{name}" } else { "{self.r.at.git_path}/{name}" }
+}
+
+// Refuses hooks that git would run and this cannot.
+pub fn refuse(self: Desk, names: List[Str], no_hooks: Bool) -> Result[(), Str] {
+    if no_hooks || self.outside.is_some() { return Ok(()) }
+    let folder = config.get(self.settings, "core", "", "hookspath")
+    let Some(h) = names.find(|h| folder != "" || self.runs(h)) else { return Ok(()) }
+    Err("git would run the hook {if folder == "" { h } else { folder }} now, and this starts no other programs: use limen-git-remote, which does, or --no-verify to go without it")
+}
+
+// The same with all signed, by a key if one is given.
+pub fn signing(self: Desk, key: Str = "") -> Desk {
+    let of = |section: Str, name: Str, value: Str| config.Entry { section: section, name: "", key: name, value: value }
+    { self with key: key, settings: self.settings + [of("commit", "gpgsign", "true"), of("tag", "gpgsign", "true")] + if key == "" { [] } else { [of("user", "signingkey", key)] } }
+}
+
+// What signs the commits, or with `tag` a tag, when that is wanted.
+pub fn signer(self: Desk, no_sign: Bool, who: write.Person, tag: Bool = false) -> Result[Option[fn(Bytes) -> Result[Str, Str]], Str] {
+    if no_sign || !config.yes(config.get(self.settings, if tag { "tag" } else { "commit" }, "", "gpgsign")) { return Ok(None) }
+    let Some(o) = self.outside else { return Err("git would sign this, and this starts no other programs: use limen-git-remote, which does, or {if tag { "--no-sign" } else { "--no-gpg-sign" }} to go without") }
+    let name = "{who.name} <{who.mail}>"
+    let key = config.get(self.settings, "user", "", "signingkey")
+    Ok(Some(|text| (o.sign)(key, name, text)))
+}
+
+// The message as the hooks that may change it leave it. `kind` says where it
+// is from, and `file` is where they find it.
+pub fn worded(self: Desk, message: Str, kind: List[Str], vars: List[(Str, Str)], no_verify: Bool, file: Str = "COMMIT_EDITMSG", plain: Bool = false) -> Result[Str, Str] {
+    if self.outside.is_none() { return Ok(message) }
+    write.state(self.w, file, message)?
+    if !self.hooked(["prepare-commit-msg", "commit-msg"]) {
+        return Ok(if plain { message } else { write.tidy(message) })
+    }
+    let path = self.git_file(file)
+    if !self.hook("prepare-commit-msg", [path] + kind, vars: vars)? { return Err("the hook prepare-commit-msg says no") }
+    if !no_verify && !self.hook("commit-msg", [path], vars: vars)? { return Err("the hook commit-msg says no") }
+    let said = write.told(self.w.git.read(file), file)?
+    let said = if plain { said } else { write.tidy(said) }
+    if said.trim() == "" { Err("the hooks left nothing of the message, so nothing was committed") } else { Ok(said) }
 }
 
 // What `.gitattributes` says as it is on the disk.
@@ -97,6 +183,7 @@ pub fn reader(self: Desk) -> fn(List[Bytes]) -> Result[List[Bytes], Str] {
     let shared = self.r.store
     |ids| {
         let mut s = shared.fork()
+        s.need(ids)?
         let mut out: List[Bytes] = []
         let mut bad = ""
         for id in ids {
@@ -162,6 +249,7 @@ pub fn add(self: Desk, given: List[Str], known_only: Bool) -> Result[(), Str] {
     let g = self.gather(given, known_only)?
     self.save(g.puts, g.drops)?
     // the others are staged all the same, as git does it
+    if !g.outside.is_empty() { return Err(is_outside(g.outside)) }
     if g.ignored.is_empty() { Ok(()) } else { Err("left out, as the rules in .gitignore say to ignore it: {g.ignored.join(", ")}") }
 }
 
@@ -176,12 +264,18 @@ pub fn keep_files(self: Desk, paths: List[Str]) -> Result[List[write.Put], Str] 
     self.keep_all(paths.map(|p| (p, known.find(p).map(|f| changes.Change { path: p, how: "M", old: f.id, new: bytes([]), old_mode: f.mode, new_mode: if changes.is_module(f.mode) { f.mode } else { write.file_mode(false) }, from: "", score: 0, dirty: false }))), [])
 }
 
+// Whether a path is one that the worktree is not to have, which are left alone.
+pub fn is_out(self: Desk, path: Str) -> Bool { !self.outer && !(self.w.sparse.map(|s| (s.wants)(path)) ?? true) }
+
+pub fn is_outside(all: List[Str]) -> Str { "this worktree is to have only some of the files, and these are not among them, so they are left alone: {all.take(10).join(", ")}{if all.len() > 10 { " and {all.len() - 10} more" } else { "" }}; --sparse takes them all the same" }
+
 // What is to be staged.
 struct Gathered {
     puts: List[write.Put],
     drops: List[Str],
     // of what was asked for, what is to be left alone
     ignored: List[Str],
+    outside: List[Str],
 }
 
 fn gather(self: Desk, given: List[Str], known_only: Bool) -> Result[Gathered, Str] {
@@ -200,6 +294,7 @@ fn gather(self: Desk, given: List[Str], known_only: Bool) -> Result[Gathered, St
     let mut new: Map[Str, Bool] = map()
     let mut drops: List[Str] = []
     let mut ignored: List[Str] = []
+    let mut outside: List[Str] = []
     for text in given {
         let target = self.inside(text, on_disk: true)?
         let mut met = target == ""
@@ -229,13 +324,25 @@ fn gather(self: Desk, given: List[Str], known_only: Bool) -> Result[Gathered, St
                 met = true
             }
         }
-        if met || !known.under(target).is_empty() { continue }
+        let few = self.w.sparse.is_some() && target != ""
+        let have = if met && !few { [] } else { known.under(target) }
+        if few && !known_only && !have.is_empty() && have.all(|f| self.is_out(f.path)) { outside.push(text) }
+        if met || !have.is_empty() { continue }
         let target = bare(target)
         if !r.work.exists(target) && r.work.read_link(target).is_err() { return Err("`{text}` matches no files") }
         // it is there and nobody spoke of it: ignored, or a folder without files
         if (changes.fresh(r, target)?).is_none() { ignored.push(text) }
     }
     let mut todo: List[(Str, Option[changes.Change])] = []
+    if self.w.sparse.is_some() {
+        for path in take.keys() + new.keys() {
+            if !self.is_out(path) { continue }
+            // git says nothing of those that it knows
+            if new.contains(path) { outside.push(path) }
+            take.remove(path)
+            new.remove(path)
+        }
+    }
     for c in take.values() {
         // one that is gone, or whose folder is
         let there = (r.work.read_link(c.path).is_ok() || r.work.exists(c.path) && !r.work.is_dir(c.path)) && link_above(r.work, c.path).is_none()
@@ -245,7 +352,7 @@ fn gather(self: Desk, given: List[Str], known_only: Bool) -> Result[Gathered, St
     for path in new.keys() {
         if !take.contains(path) && known.find(path).is_none() { todo.push((path, None)) }
     }
-    Ok(Gathered { puts: self.keep_all(todo, drops)?, drops: drops, ignored: ignored })
+    Ok(Gathered { puts: self.keep_all(todo, drops)?, drops: drops, ignored: ignored, outside: outside })
 }
 
 // The same when each of what is given is a file or a link on the disk, `None`
@@ -260,6 +367,8 @@ fn named(self: Desk, given: List[Str]) -> Result[Option[Gathered], Str] {
     }
     let known = self.index_of(trees: false)?
     let mut todo: List[(Str, Option[changes.Change])] = []
+    let outside = paths.keys().filter(|p| self.is_out(p))
+    for p in outside { paths.remove(p) }
     for path in paths.keys() {
         if let Some(f) = known.find(path) {
             paths.remove(path)
@@ -273,7 +382,7 @@ fn named(self: Desk, given: List[Str]) -> Result[Option[Gathered], Str] {
             None => ignored.push(path),
         }
     }
-    Ok(Some(Gathered { puts: self.keep_all(todo, [])?, drops: [], ignored: ignored }))
+    Ok(Some(Gathered { puts: self.keep_all(todo, [])?, drops: [], ignored: ignored, outside: outside }))
 }
 
 // `gone` are files that leave the index first.
@@ -416,8 +525,7 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
     let mut r = self.r
     if r.at.root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
     for s in write.stops(self.w, config.get(self.settings, "core", "", "hookspath"), config.yes(config.get(self.settings, "commit", "", "gpgsign"))) {
-        if s.kind == "hook" && !wish.no_hooks && s.what != "reference-transaction" && !(s.what == "post-commit" && !self.runs(s.what)) { return Err("git would run the hook {s.what} now, and this does not: use git, or --no-verify to go without it") }
-        if s.kind == "sign" && !wish.no_sign { return Err("git would sign this commit, and this does not: use git, or --no-gpg-sign to go without") }
+        if s.kind == "hook" && s.what != "reference-transaction" && !(s.what == "post-commit" && !self.runs(s.what)) { self.refuse([s.what], wish.no_hooks)? }
         if s.kind == "unfinished" && wish.amend { return Err("a {s.what} is not finished: there is no last commit of it to amend") }
     }
     let tidies = config.get(self.settings, "commit", "", "cleanup")
@@ -425,10 +533,13 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
     let coding = config.get(self.settings, "i18n", "", "commitencoding").to_lower()
     if coding != "" && coding != "utf-8" && coding != "utf8" { return Err("i18n.commitEncoding is `{coding}`, and only UTF-8 is written here") }
     let committer = settings.person(self.settings, self.env, self.clock, "committer")?
+    let sign = self.signer(wish.no_sign, committer)?
     let mut author = committer
     let was = write.head(self.w)?
     let mut parents: List[Bytes] = []
     let mut message = wish.message
+    // where the message is from, for the hooks
+    let mut kind = ["message"]
     let mut last = bytes([])
     if let Some(h) = was.id {
         let c = r.commit(h)?
@@ -440,17 +551,23 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
             last = if let Some(p) = parents.first() { (r.commit(p)?).tree } else { bytes([]) }
             let (who, text) = parts_of(c)?
             author = who
-            if message == "" { message = text }
+            if message == "" {
+                message = text
+                kind = ["commit", "HEAD"]
+            }
         }
     } else if wish.amend {
         return Err("there is no commit to amend yet")
     }
     // the commit that ends a merge
     let others = write.merging(self.w)
-    let picked = (self.w.git.read("CHERRY_PICK_HEAD") ?? "").trim()
-    if !others.is_empty() || picked != "" || self.w.git.exists("REVERT_HEAD") {
+    let picked = (write.noted(self.w, "CHERRY_PICK_HEAD") ?? "").trim()
+    if !others.is_empty() || picked != "" || write.noted(self.w, "REVERT_HEAD").is_some() {
         parents = parents + others
-        if message == "" { message = (self.w.git.read("MERGE_MSG") ?? "").lines().filter(|l| !l.starts_with("#")).join("\n") }
+        if message == "" {
+            message = self.w.git.read("MERGE_MSG") ?? ""
+            kind = ["merge"]
+        }
     }
     if picked != "" && !wish.amend {
         // it stays with who wrote it
@@ -458,39 +575,98 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
         let (who, _) = parts_of(r.commit(at)?)?
         author = who
     } else if !wish.amend { author = settings.person(self.settings, self.env, self.clock, "author")? }
-    let message = write.tidy(message)
-    if message == "" { return Err("a commit needs a message: give one with -m") }
+    // the hooks see what git noted there for whoever writes it
+    let noted = kind == ["merge"]
+    let clean = |text: Str| write.tidy(if noted { text.lines().filter(|l| !l.starts_with("#")).join("\n") } else { text })
+    message = write.tidy(message)
+    if clean(message) == "" && (wish.no_hooks || !self.hooked(["pre-commit"])) { return Err(no_message()) }
 
-    let g = if wish.all { self.gather([r.at.root], true)? } else { Gathered { puts: [], drops: [], ignored: [] } }
+    let mut g = if wish.all { self.gather([r.at.root], true)? } else { Gathered { puts: [], drops: [], ignored: [], outside: [] } }
+    let note = if picked != "" && others.is_empty() { "commit (cherry-pick): " } else { "" }
     let mut s = write.open(self.w)?
-    let made = self.make(mut s, g.puts, g.drops, wish, last, parents, author, committer, message, was, if picked != "" && others.is_empty() { "commit (cherry-pick): {message.lines().get(0) ?? ""}" } else { "" })
+    let vars = self.told(author: Some(author))
+    // hooks find what is about to be committed in the index, and it is put back
+    // as it was when nothing comes of it
+    let hooked = self.hooked(["prepare-commit-msg"] + if wish.no_hooks { [] } else { ["pre-commit", "commit-msg"] })
+    let mut before = ""
+    if hooked {
+        if let Err(e) = self.settled(s, wish) {
+            s.abandon()
+            return Err(e)
+        }
+        // as git, which does not look again when a hook has staged more
+        let mut enough = self.differs(mut s, wish, last, parents)
+        if wish.all { before = self.w.git.read("index") ?? "" }
+        if g.puts.is_empty() && g.drops.is_empty() { s.abandon() } else {
+            s.change(g.puts, g.drops)?
+            enough = self.differs(mut s, wish, last, parents)
+            s.save()?
+            g = Gathered { puts: [], drops: [], ignored: [], outside: [] }
+        }
+        match self.asked(wish, enough, message, kind, vars) {
+            Ok(text) => { message = text },
+            Err(e) => {
+                if before != "" { write.state(self.w, "index", before)? }
+                return Err(e)
+            },
+        }
+        s = write.open(self.w)?
+    } else if self.outside.is_some() { write.state(self.w, "COMMIT_EDITMSG", message)? }
+    message = clean(message)
+    let made = self.make(mut s, g.puts, g.drops, { wish with empty: wish.empty || hooked }, last, parents, author, committer, message, was, if note == "" { "" } else { "{note}{message.lines().get(0) ?? ""}" }, sign)
     let Ok(id) = made else {
         s.abandon()
+        if before != "" { write.state(self.w, "index", before)? }
         return made.map(|_| "")
     }
     s.save().map_error(|e| "the commit {hex.encode(id)} was made, but the index was not written: {e}")?
     write.end_all(self.w)
-    let mut store = store.open(self.r.at.shared, self.r.wide)
+    let _ = self.hook("post-commit", [], vars: vars)?
+    if wish.amend && let Some(old) = was.id {
+        let _ = self.hook("post-rewrite", ["amend"], text: "{hex.encode(old)} {hex.encode(id)}\n", vars: vars.skip(2))?
+    }
+    let mut store = self.r.store.again()
     let place = if was.branch == "" { "detached HEAD" } else { was.branch.slice(11, was.branch.len()) }
     Ok("[{place}{if parents.is_empty() { " (root-commit)" } else { "" }} {store.brief(id)}] {message.lines().get(0) ?? ""}")
 }
 
-fn make(self: Desk, mut s: write.Stage, puts: List[write.Put], drops: List[Str], wish: Wish, last: Bytes, parents: List[Bytes], author: write.Person, committer: write.Person, message: Str, was: write.Head, note: Str) -> Result[Bytes, Str] {
-    if s.torn() {
-        // git takes them with their marks when told -a
-        for k in s.below("") {
-            if k.side == 0 { continue }
-            let text = self.r.work.read(k.path) ?? ""
-            if !wish.all || text.starts_with("<<<<<<< ") || text.contains("\n<<<<<<< ") { return Err("there are conflicts: put {k.path} right and add it first") }
-        }
+fn no_message() -> Str { "a commit needs a message: give one with -m" }
+
+// What the hooks before a commit make of it: its message.
+fn asked(self: Desk, wish: Wish, enough: Result[Bytes, Str], message: Str, kind: List[Str], vars: List[(Str, Str)]) -> Result[Str, Str] {
+    if !wish.no_hooks && !self.hook("pre-commit", [], vars: vars)? { return Err("the hook pre-commit says no") }
+    let _ = enough?
+    if message.trim() == "" { return Err(no_message()) }
+    self.worded(message, kind, vars, wish.no_hooks)
+}
+
+// Whether nothing is in conflict.
+fn settled(self: Desk, s: write.Stage, wish: Wish) -> Result[(), Str] {
+    if !s.torn() { return Ok(()) }
+    // git takes them with their marks when told -a
+    for k in s.below("") {
+        if k.side == 0 { continue }
+        let text = self.r.work.read(k.path) ?? ""
+        if !wish.all || text.starts_with("<<<<<<< ") || text.contains("\n<<<<<<< ") { return Err("there are conflicts: put {k.path} right and add it first") }
     }
-    s.change(puts, drops)?
+    Ok(())
+}
+
+// The tree that is staged, when that is something to commit.
+fn differs(self: Desk, mut s: write.Stage, wish: Wish, last: Bytes, parents: List[Bytes]) -> Result[Bytes, Str] {
     let tree = s.tree()?
     let nothing = if last.is_empty() { tree == write.empty_tree(self.w) } else { tree == last && parents.len() < 2 }
     if nothing && !wish.empty {
         return Err(if wish.amend { "nothing would be left in this commit; use --allow-empty to have it so" } else { "nothing is staged to commit" })
     }
-    write.commit(self.w, tree, parents, author, committer, message, was, note: note)
+    Ok(tree)
+}
+
+fn make(self: Desk, mut s: write.Stage, puts: List[write.Put], drops: List[Str], wish: Wish, last: Bytes, parents: List[Bytes], author: write.Person, committer: write.Person, message: Str, was: write.Head, note: Str, sign: Option[fn(Bytes) -> Result[Str, Str]]) -> Result[Bytes, Str] {
+    self.settled(s, wish)?
+    s.change(puts, drops)?
+    let tree = self.differs(mut s, wish, last, parents)?
+    write.commit(self.w, tree, parents, author, committer, message, was, note: note, sign: sign)
 }
 
 // Who wrote a commit, and its message.

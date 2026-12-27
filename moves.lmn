@@ -22,7 +22,7 @@ pub struct Remove {
 }
 
 fn kept(known: index.Index, f: index.Known) -> write.Kept {
-    write.Kept { path: f.path, mode: f.mode, id: f.id, side: f.stage, size: if f.modified >= known.written { 0 } else { f.size }, modified_ms: f.modified }
+    write.Kept { path: f.path, mode: f.mode, id: f.id, side: f.stage, size: if f.modified >= known.written { 0 } else { f.size }, modified_ms: f.modified, away: f.skipped }
 }
 
 fn mark(all: List[Str], one: Str, many: Str, how: Str) -> Str {
@@ -55,8 +55,10 @@ pub fn remove(d: stage.Desk, work: Fs, wish: Remove) -> Result[Str, Str] {
         }
         if !met && !wish.lax { return Err("`{text}` matches no files that git knows") }
     }
-    let files = take.values().sort_by(|f| (f.path, f.stage))
-    if files.is_empty() { return Ok("") }
+    let (files, out) = take.values().sort_by(|f| (f.path, f.stage)).partition(|f| !d.is_out(f.path))
+    if files.is_empty() {
+        return if out.is_empty() { Ok("") } else { Err(stage.is_outside(out.map(|f| f.path))) }
+    }
     if let Some(f) = files.find(|f| changes.is_module(f.mode)) { return Err("{f.path} is a submodule, which is for git to remove") }
     if !wish.force { check(d, work, known, files, wish.cached)? }
     let paths = files.map(|f| f.path).distinct()
@@ -237,6 +239,8 @@ pub fn shift(d: stage.Desk, work: Fs, wish: Move) -> Result[Str, Str] {
         goals[bare(goal)] = true
         ways.push(Way { from: from, to: bare(goal), files: files })
     }
+    let out = ways.flat_map(|x| x.files.flat_map(|f| [f.path, x.to + f.path.slice(x.from.len(), f.path.len())])).filter(|p| d.is_out(p))
+    if !out.is_empty() { return Err(stage.is_outside(out)) }
     // a folder and what is in it cannot both go
     for x in ways {
         if ways.any(|y| y.from.starts_with("{x.from}/")) { return Err("{x.from} cannot be moved together with what is in it") }

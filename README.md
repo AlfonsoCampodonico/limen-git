@@ -22,27 +22,27 @@ limen-lang's own repository: 9,447 files, 989 commits
 
 | | limen-git | on one thread | git | git / limen-git | processor time |
 |---|---|---|---|---|---|
-| `log` | 18.1 | 18.4 | 13.8 | 0.8x | 21 / 13 |
-| `log --oneline` | 17.8 | 17.1 | 12.8 | 0.7x | 20 / 12 |
-| `log -n 10` | 2.4 | - | 2.3 | 0.9x | 2 / 2 |
-| `log -p -n 500` | 845.5 | 2421.4 | 2191.7 | **2.6x** | 2701 / 2184 |
-| `diff HEAD~500 HEAD` | 417.4 | 687.2 | 515.6 | 1.2x | 1010 / 513 |
-| `status`, nothing changed | 36.2 | 70.3 | 40.9 | 1.1x | 83 / 61 |
-| `status`, 200 files changed | 36.0 | 73.3 | 43.1 | 1.2x | 83 / 64 |
-| `diff`, 200 files changed | 26.9 | 52.9 | 26.2 | 1.0x | 75 / 46 |
+| `log` | 17.0 | 17.4 | 13.1 | 0.8x | 19 / 13 |
+| `log --oneline` | 16.7 | 16.3 | 12.3 | 0.7x | 18 / 12 |
+| `log -n 10` | 2.2 | - | 2.0 | 0.9x | 2 / 2 |
+| `log -p -n 500` | 709.5 | 2116.8 | 1868.8 | **2.6x** | 2228 / 1868 |
+| `diff HEAD~500 HEAD` | 286.5 | 606.8 | 483.0 | **1.7x** | 672 / 482 |
+| `status`, nothing changed | 23.4 | 55.7 | 31.8 | 1.4x | 59 / 51 |
+| `status`, 200 files changed | 25.7 | 58.2 | 36.2 | 1.4x | 64 / 56 |
+| `diff`, 200 files changed | 20.4 | 49.5 | 24.1 | 1.2x | 57 / 43 |
 
 A made-up large one (`dev/big_repo.py`): 50,000 files, 40,000 commits
 
 | | limen-git | on one thread | git | git / limen-git | processor time |
 |---|---|---|---|---|---|
-| `log` | 230.7 | 407.9 | 287.0 | 1.2x | 449 / 286 |
-| `log --oneline` | 220.2 | 403.1 | 264.2 | 1.2x | 438 / 264 |
-| `log -n 10` | 2.2 | - | 1.8 | 0.8x | 2 / 1 |
-| `log -p -n 500` | 93.6 | 178.5 | 79.2 | 0.8x | 262 / 78 |
-| `diff HEAD~500 HEAD` | 65.4 | 107.4 | 64.4 | 1.0x | 147 / 63 |
-| `status`, nothing changed | 52.3 | 154.7 | 88.1 | **1.7x** | 173 / 166 |
-| `status`, 200 files changed | 55.6 | 161.3 | 95.9 | **1.7x** | 182 / 177 |
-| `diff`, 200 files changed | 57.0 | 153.2 | 59.4 | 1.0x | 190 / 133 |
+| `log` | 157.6 | 350.9 | 260.7 | **1.7x** | 352 / 260 |
+| `log --oneline` | 149.9 | 334.6 | 228.1 | **1.5x** | 338 / 227 |
+| `log -n 10` | 2.1 | - | 1.8 | 0.9x | 2 / 1 |
+| `log -p -n 500` | 60.4 | 148.7 | 69.4 | 1.1x | 183 / 69 |
+| `diff HEAD~500 HEAD` | 47.4 | 90.0 | 56.4 | 1.2x | 103 / 56 |
+| `status`, nothing changed | 27.4 | 81.6 | 48.4 | **1.8x** | 82 / 79 |
+| `status`, 200 files changed | 28.8 | 80.7 | 49.5 | **1.7x** | 86 / 79 |
+| `diff`, 200 files changed | 32.0 | 80.1 | 34.1 | 1.1x | 96 / 67 |
 
 What to make of it:
 
@@ -63,38 +63,38 @@ Writing, in the same two repositories:
 | | limen-git | git | limen-git | git |
 |---|---|---|---|---|
 | | 9,447 files | | 50,000 files | |
-| `add` one file | 8 | 10 | 23 | 28 |
-| `add -A`, 1,000 files changed | 106 | 114 | 128 | 153 |
-| `commit`, 1,000 files staged | 46 | 79 | 93 | 159 |
-| `restore` one file | 9 | 9 | 25 | 26 |
-| `restore .`, 1,000 files changed | 41 | 49 | 75 | 108 |
-| `restore --staged .`, 1,000 files | 20 | 19 | 57 | 61 |
-| `reset --soft HEAD~1` | 4 | 5 | 7 | 8 |
-| `reset HEAD~50` | 33 | 138 | 57 | 52 |
-| `reset --hard HEAD~50` | 62 | 77 | 72 | 94 |
-| `stash`, 1 file changed | 33 | 62 | 183 | 214 |
-| `stash`, 1,000 files changed | 176 | 241 | 361 | 453 |
-| `stash pop`, 1 file | 16 | 47 | 51 | 128 |
-| `stash pop`, 1,000 files | 81 | 141 | 141 | 255 |
-| `switch`, 50 commits back | 49 | 85 | 54 | 67 |
-| `merge`, 50 files on each side | 31 | 53 | 62 | 144 |
-| `cherry-pick` of one commit | 22 | 22 | 49 | 58 |
-| `cherry-pick` of 20 | 83 | 233 | 128 | 573 |
-| `revert` of one commit | 19 | 19 | 47 | 57 |
-| `rebase` of 20 commits over 50 | 133 | 408 | 191 | 774 |
-| `rm` of one file | 9 | 9 | 24 | 26 |
-| `rm -r` of a big folder | 222 | 561 | 52 | 133 |
-| `mv` of one file | 8 | 8 | 25 | 25 |
-| `mv` of a big folder | 31 | 91 | 35 | 55 |
-| `clean`, 1,000 files | 24 | 27 | 42 | 44 |
+| `add` one file | 8 | 9 | 23 | 27 |
+| `add -A`, 1,000 files changed | 91 | 122 | 170 | 158 |
+| `commit`, 1,000 files staged | 47 | 90 | 129 | 156 |
+| `restore` one file | 9 | 9 | 23 | 25 |
+| `restore .`, 1,000 files changed | 41 | 52 | 71 | 120 |
+| `restore --staged .`, 1,000 files | 19 | 19 | 51 | 59 |
+| `reset --soft HEAD~1` | 4 | 4 | 7 | 7 |
+| `reset HEAD~50` | 29 | 134 | 53 | 50 |
+| `reset --hard HEAD~50` | 55 | 73 | 65 | 94 |
+| `stash`, 1 file changed | 26 | 63 | 70 | 210 |
+| `stash`, 1,000 files changed | 168 | 251 | 329 | 459 |
+| `stash pop`, 1 file | 15 | 44 | 41 | 127 |
+| `stash pop`, 1,000 files | 79 | 137 | 136 | 255 |
+| `switch`, 50 commits back | 46 | 84 | 43 | 63 |
+| `merge`, 50 files on each side | 30 | 52 | 51 | 142 |
+| `cherry-pick` of one commit | 23 | 23 | 35 | 52 |
+| `cherry-pick` of 20 | 81 | 237 | 101 | 542 |
+| `revert` of one commit | 19 | 19 | 37 | 53 |
+| `rebase` of 20 commits over 50 | 138 | 532 | 162 | 695 |
+| `rm` of one file | 8 | 9 | 21 | 25 |
+| `rm -r` of a big folder | 235 | 552 | 45 | 129 |
+| `mv` of one file | 8 | 8 | 23 | 23 |
+| `mv` of a big folder | 32 | 90 | 29 | 54 |
+| `clean`, 1,000 files | 23 | 26 | 39 | 44 |
 | `tag` | 3 | 2 | 2 | 2 |
 | `tag -m` | 3 | 2 | 2 | 2 |
-| `show` | 4 | 2 | 4 | 2 |
-| `remote -v` | 3 | 2 | 2 | 1 |
-| `remote rename` | 3 | 2 | 2 | 2 |
-| `init` | 2 | 2 | 2 | 3 |
-| `worktree add` | 192 | 222 | 853 | 1,139 |
-| `worktree remove` | 235 | 346 | 448 | 662 |
+| `show` | 5 | 3 | 4 | 2 |
+| `remote -v` | 3 | 1 | 2 | 1 |
+| `remote rename` | 2 | 2 | 2 | 2 |
+| `init` | 2 | 2 | 2 | 2 |
+| `worktree add` | 225 | 273 | 888 | 1,259 |
+| `worktree remove` | 228 | 322 | 318 | 462 |
 
 The big folder has 7,586 files in the first and 2,000 in the second. What takes
 two or three milliseconds is mostly starting, where git is a little faster.
@@ -104,14 +104,14 @@ the other end in a folder of the same machine, unless it says GitHub:
 
 | | limen-git-remote | git |
 |---|---|---|
-| `clone` | 1,409 | 1,585 |
+| `clone` | 1,253 | 1,683 |
 | `clone`, from GitHub | 4,011 | 4,272 |
-| `clone --depth=1` | 663 | 543 |
+| `clone --depth=1` | 573 | 621 |
 | `pull` of one commit | 48 | 41 |
 | `fetch` of all | 1,390 | 1,800 |
 | `fetch` of all, from GitHub | 3,550 | 3,950 |
 | `fetch` with nothing new, from GitHub | 110 | 170 |
-| `push` of all | 2,087 | 1,669 |
+| `push` of all | 1,309 | 1,355 |
 | `push` of 300 commits | 1,385 | 1,750 |
 | `push` of one commit | 29 | 31 |
 
@@ -172,6 +172,8 @@ limen-git-remote pull [REMOTE [REFSPEC...]] [--ff-only | --no-ff | --ff] [--reba
 limen-git-remote fetch [--all | REMOTE [REFSPEC...]] [--prune] [--tags | --no-tags] [--force]
 limen-git-remote push [-u] [REMOTE [REFSPEC...]] [--force | --force-with-lease[=REF[:ID]]]
                       [--delete] [--all] [--tags] [--follow-tags] [--no-verify] [--dry-run]
+limen-git-remote commit | merge | cherry-pick | revert | rebase | tag
+                      # as above, with your hooks, and -S or --gpg-sign[=KEY]; tag -s or -u KEY
 ```
 
 Files that moved are shown as such, as git does; `--no-renames` leaves that
@@ -205,7 +207,9 @@ to the network. It may start others and reach any address, and does this with it
 - **https** goes through `curl`, with the certificates it trusts. A login comes
   from the helper that git is set up to ask (`credential.helper`: the keychain
   of a Mac, `gh`), or from `.netrc`. It goes from the helper to `curl` alone and
-  is in no file or argument. It cannot ask for a password in the terminal.
+  is in no file or argument. When no helper knows one, it asks in the terminal,
+  or has the program in `GIT_ASKPASS`, `core.askPass` or `SSH_ASKPASS` ask, and
+  tells the helpers once the login has worked.
   `http.sslVerify = false` is refused.
 - **ssh** is `ssh`, or what `GIT_SSH_COMMAND` or `core.sshCommand` say, with
   your keys and agent. A command takes two connections, so a key that has to be
@@ -233,9 +237,48 @@ refused.
 sides went different ways. When the other side was rewritten since the last
 fetch, a rebase leaves out what it no longer has, as git does.
 
-It leaves to git: repositories cloned without some of their objects or that are
-mirrors, submodules along with their repository, signed pushes, refspecs that
-leave refs out (`^`), making a clone shorter or longer later on, and `git://`.
+It leaves to git: mirrors, fetching in submodules along with their repository,
+signed pushes, refspecs that leave refs out (`^`), making a clone shorter or
+longer later on, and `git://`.
+
+### Clones without all objects
+
+`clone --filter=blob:none` leaves out what is in the files until it is needed,
+`--filter=blob:limit=SIZE` only big ones, and `--filter=tree:DEPTH` folders too.
+`limen-git-remote` does every command of `limen-git`, and in such a clone it gets
+what is missing from the remote, for many files at once: `limen-git-remote log
+-p` or `switch`. `limen-git` itself cannot, and says which command could.
+
+### Submodules
+
+`clone --recurse-submodules` has the submodules be there too, and theirs, and
+`submodule init` and `submodule update [--init] [--recursive] [--force]` do so
+later. Eight are cloned at a time. What is in `.gitmodules` comes from whoever
+made the repository, so no name may lead out of `.git/modules`, no path may go
+through a link, and an address that is a folder of this disk is only taken with
+`protocol.file.allow = always`, as in git. Adding one, `submodule foreach`,
+`sync` and `deinit`, and updating by a merge or a rebase, are left to git.
+
+## Hooks and signing
+
+`limen-git` starts no other program, so where git would run a hook or sign a
+commit, it says so and stops, unless told `--no-verify` or `--no-gpg-sign`.
+`limen-git-remote` has the same commands, and there hooks run and commits are
+signed as with git:
+
+- `pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`,
+  `pre-merge-commit`, `post-merge`, `pre-rebase`, `post-checkout` and
+  `post-rewrite`, from `core.hooksPath` or `.git/hooks`. They are called as git
+  calls them, may stage files and change the message, and can say no.
+  `--no-verify` skips the ones it skips in git, not all of them. What a hook
+  prints is shown once it is done. `reference-transaction` and
+  `post-index-change` are not run.
+- `commit.gpgSign`, `tag.gpgSign`, `-S` and `tag -s` sign with `gpg`, `gpgsm` or
+  `ssh-keygen`, as `gpg.format`, `gpg.program` and `user.signingKey` say.
+
+Hooks and `gpg` get `PATH`, `HOME` and the other variables named in
+`dev/build.sh`, not all that your shell has. Commits that are picked or rebased
+are written one by one when there are hooks to see them, and at once otherwise.
 
 ## Beside git
 
@@ -258,7 +301,7 @@ the place of a folder it needs. `reset --keep` and `--merge`, `stash -a`, `-S`,
 lost, and `clean` takes `-f` unless `clean.requireForce` says otherwise. They
 go by paths and folders, not by patterns such as `*.o`. Where a file is gone
 halfway, `mv` puts back what it moved. Left to git are submodules, files added
-with `add -N` in `mv`, `clean -i` and `-e`, tags that are signed, `tag` in
+with `add -N` in `mv`, `clean -i` and `-e`, `tag` in
 another order than by name, and `show` of ranges or of some files only.
 
 `merge` puts files together line by line as git does, follows files that one
@@ -283,11 +326,20 @@ or a strategy, and what is left to it in a merge.
 Some of what git does at a commit is not done here. Rather than leave it out
 unsaid, it refuses and says so:
 
-- Hooks, unless `--no-verify`, and signing, unless `--no-gpg-sign`.
+- Hooks, unless `--no-verify`, and signing, unless `--no-gpg-sign`:
+  `limen-git-remote` does both.
 - Files that go through a filter other than Git LFS or are kept in another
   encoding, and files in Git LFS that are not here yet: `git lfs fetch` gets
   them.
-- Split and sparse indexes, sparse worktrees, and branches in a reftable.
+- Split and sparse indexes.
+
+`sparse-checkout set`, `add`, `list`, `reapply`, `init` and `disable` have only some
+folders of a repository on the disk, or with `--no-cone` what patterns say, and
+`clone --sparse` begins with the files of the first folder. All commands keep to
+it as git's do: files outside stay out unless a conflict needs them, are left
+alone by `add`, `rm` and `mv` unless `--sparse` is given, and changed ones stay
+where they are. An index that has whole folders in one entry (`index.sparse`) is
+refused.
 
 Line ends and `$Id$` are changed on the way in and out as `.gitattributes`,
 `core.autocrlf` and `core.eol` say, in `status`, `diff` and `blame` too. Files
@@ -333,20 +385,35 @@ held against git's as well. Where git loses its place, because a file of yours
 is in the way halfway through several commits, limen-git either sees that before
 it begins or does not need to touch that file.
 
+`dev/hooked.py` commits, merges, picks and rebases with hooks that change the
+message, stage files or say no, and with signatures. What each hook was told and
+found has to be the same.
+
 `dev/remotes.py` and `dev/pushes.py` do the same to a repository and its
 remote, with changes on both sides, over a folder or a made-up ssh, and
 `dev/clones.py` makes clones of random repositories, and `dev/pulls.py` pulls
 into two that have changes of their own, with the settings of a person changed
 at random. `dev/clone_cases.py` tries hooks, Git LFS and repositories that mean harm, and
+`dev/push_all.py` pushes thousands of objects, packed in different ways.
 `dev/over_http.py` tries logins, wrong ones and addresses that send on to
 others with a server of its own.
+
+`dev/sparse.py` has worktrees with some of the files go through random steps,
+and `dev/partial.py` clones that were made without some objects.
+`dev/submodules.py` goes through what can be done with submodules, and tries
+some that mean harm.
+
+`dev/reftables.py` gives the same commands to a repository with its refs in
+files and to one with them in reftables, which have to come to the same. A
+second reader, in the test, goes through the tables, and so does git where it
+is 2.45 or newer.
 
 What it does not do:
 
 - Read mailmaps, or put the name of a function after `@@` as the `diff` of a
   language in `.gitattributes` would.
-- Open reftables, split or sparse indexes, or repositories
-  that borrow objects from others. It says so and stops.
+- Open split or sparse indexes, or repositories that borrow objects from
+  others. It says so and stops.
 - Have the branch of a new worktree follow a remote one, as `branch` and
   `switch` do.
 
@@ -354,13 +421,14 @@ What it does not do:
 
 | File | |
 |---|---|
-| `limen_git.lmn`, `blames.lmn` | the commands, and how work is shared out |
+| `limen_git.lmn`, `commands.lmn`, `blames.lmn` | the commands, and how work is shared out |
 | `store.lmn`, `inflate.lmn` | objects, packs and their compression |
 | `places.lmn`, `config.lmn` | where the git data is, and the worktrees |
 | `repo.lmn` | refs, commits and the walk through them |
 | `index.lmn`, `changes.lmn`, `ignore.lmn` | which files differ |
 | `renames.lmn` | which of them moved |
 | `write.lmn` | objects, the index, trees, commits, branches and worktrees written; it uses only Limen's library, for other programs to copy |
+| `reftable.lmn` | branches, tags and their history in reftables |
 | `turn.lmn` | the files of a worktree taken from one commit to another; to copy with `write.lmn` |
 | `merge.lmn` | two changes to one file put together; to copy with `lines.lmn` |
 | `blame.lmn` | who last changed each line; to copy with `lines.lmn` |
@@ -371,7 +439,10 @@ What it does not do:
 | `limen_git_remote.lmn`, `remotes.lmn`, `push.lmn` | `fetch` and `push` |
 | `refspecs.lmn` | how settings write what a remote has and where it is |
 | `clones.lmn`, `pulls.lmn` | `clone` and `pull` |
-| `hooks.lmn` | hooks, and asking Git LFS for files |
+| `modules.lmn`, `promise.lmn` | submodules, and objects that a clone was made without |
+| `sparse.lmn` | worktrees with only some of the files |
+| `asks.lmn` | the commands that make commits and tags, for both programs |
+| `hooks.lmn`, `outside.lmn` | hooks, signing, and asking Git LFS for files |
 | `wire.lmn` | what is said to a remote, over https, ssh or a folder |
 | `packs.lmn` | packs looked through and put together |
 | `settings.lmn`, `attributes.lmn` | who you are, and what is to be done to a file |

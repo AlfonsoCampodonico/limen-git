@@ -5,7 +5,7 @@ none, and one that sends on to another address.
 
     python3 dev/over_http.py LIMEN_GIT_REMOTE
 """
-import base64, http.server, os, shutil, subprocess, sys, tempfile, threading
+import base64, http.server, os, pty, select, shutil, subprocess, sys, tempfile, threading, time
 
 tool = os.path.abspath(sys.argv[1])
 top = os.path.realpath(tempfile.mkdtemp(prefix="http"))
@@ -146,5 +146,71 @@ r = run(top + "/clone0", tool, "pull")
 check("a pull with a login", head(top + "/clone0", "HEAD") == head(work, "main") and "Fast-forward" in r.stdout, r.stderr)
 r = run(work, tool, "fetch", at + "/open/none.git", ok=False)
 check("one that is not there", r.returncode == 1 and "404" in r.stderr, r.stderr)
+
+# asked for: by a program, and at the terminal
+run(top, "git", "config", "--global", "--unset", "credential.helper")
+store = os.path.join(top, "keeps")
+with open(store, "w") as f:
+    f.write('#!/bin/sh\n[ "$1" = store ] && cat >> "$0.kept"\nexit 0\n')
+os.chmod(store, 0o755)
+run(top, "git", "config", "--global", "credential.helper", store)
+ask = os.path.join(top, "asker")
+with open(ask, "w") as f:
+    f.write("#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$0.asked\"\ncase \"$1\" in User*) cat <<'END'\n" + user + "\nEND\n;; *) cat <<'END'\n" + secret + "\nEND\n;; esac\n")
+os.chmod(ask, 0o755)
+env["TMPDIR"] = os.path.join(top, "tmp")
+os.mkdir(env["TMPDIR"])
+
+
+def gone():
+    for _ in range(100):
+        if not os.listdir(env["TMPDIR"]) and not [n for _, _, names in os.walk(top) for n in names if n.startswith("limen_")]:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+env["GIT_ASKPASS"] = ask
+r = run(top, tool, "clone", at + "/shut/up.git", "asked")
+host = f"127.0.0.1:{server.server_port}"
+check("a clone that asks a program", head(top + "/asked", "HEAD") == head(up, "main"), r.stderr)
+check("asked once, in git's words", open(ask + ".asked").read() == f"Username for 'http://{host}': \nPassword for 'http://{user}@{host}': \n", open(ask + ".asked").read())
+check("nothing of it is left", gone())
+check("the helper keeps the login", open(store + ".kept").read() == f"protocol=http\nhost={host}\nusername={user}\npassword={secret}\n\n", open(store + ".kept").read())
+del env["GIT_ASKPASS"]
+
+
+def typed(lines, *cmd, more={}):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(top)
+        os.execve(tool, [tool, *cmd], dict(env, PWD=top, **more))
+    seen, lines = b"", list(lines)
+    while True:
+        try:
+            if not select.select([fd], [], [], 30)[0]:
+                sys.exit(f"stuck after {seen}")
+            part = os.read(fd, 4096)
+        except OSError:
+            break
+        if not part:
+            break
+        seen += part
+        if lines and seen.rstrip(b" ").endswith(b"':"):
+            time.sleep(0.1)
+            os.write(fd, lines.pop(0).encode() + b"\n")
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), seen.decode()
+
+
+os.remove(store + ".kept")
+code, seen = typed([user, secret], "clone", at + "/shut/up.git", "typed")
+check("a clone that asks at the terminal", code == 0 and head(top + "/typed", "HEAD") == head(up, "main"), seen)
+check("the name is seen, the secret is not", user in seen and secret not in seen and secret[:6] not in seen, seen)
+check("nothing of that is left", gone() and os.path.exists(store + ".kept"))
+os.remove(store + ".kept")
+code, seen = typed([user, "wrong"], "clone", at + "/shut/up.git", "typed2")
+check("a wrong one typed", code == 1 and "does not take this login" in seen and gone() and not os.path.exists(store + ".kept"), seen)
+code, seen = typed([], "clone", at + "/shut/up.git", "typed3", more={"GIT_TERMINAL_PROMPT": "0"})
+check("not asked when that is off", code == 1 and "wants a login" in seen and "Username" not in seen, seen)
 server.shutdown()
 shutil.rmtree(top)

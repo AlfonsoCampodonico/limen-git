@@ -72,6 +72,7 @@ pub fn find(mut r: repo.Repo, all: List[changes.Change], disk: Bool, matter: Opt
     if let Some(f) = matter { gone = gone.filter(|i| f(all[i].path)) }
     came = came.filter(|i| !from.contains(i))
     if !gone.is_empty() && !came.is_empty() {
+        changes.ready(mut r, (gone + came).map(|i| all[i]), disk)?
         let olds = by_name(all, gone)
         let news = by_name(all, came)
         let mut pairs: List[Pair] = []

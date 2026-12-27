@@ -1,0 +1,228 @@
+// What the commands that make commits and tags are asked for: limen-git has
+// them, and limen-git-remote, which runs hooks and signs as well.
+use merges
+use picks
+use places
+use stage
+use tags
+
+// Takes out what says that commits are to be signed, and by what key.
+fn signed(d: stage.Desk, args: List[Str]) -> (stage.Desk, List[Str]) {
+    let mut d = d
+    let mut out: List[Str] = []
+    let mut said = false
+    for a in args {
+        // the next word is a message, and can be anything
+        let word = said
+        said = ["-m", "-am", "--message"].contains(a)
+        if word || a != "--gpg-sign" && !a.starts_with("-S") && !a.starts_with("--gpg-sign=") {
+            out.push(a)
+            continue
+        }
+        d = d.signing(key: if a.starts_with("-S") { a.slice(2, a.len()) } else { a.slice(11.min(a.len()), a.len()) })
+    }
+    (d, out)
+}
+
+pub fn tag(out: Stdout, d: stage.Desk, args: List[Str]) -> Result[(), Str] {
+    let mut wish = tags.Wish { name: "", at: "", message: "", noted: false, force: false, no_sign: false }
+    let mut d = d
+    let mut names: List[Str] = []
+    let mut parts: List[Str] = []
+    let mut how = ""
+    let mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        i = i + 1
+        match a {
+            "-l" | "--list" => { how = "list" },
+            "-d" | "--delete" => { how = "drop" },
+            "-f" | "--force" => { wish.force = true },
+            "-a" | "--annotate" => { wish.noted = true },
+            "--no-sign" => { wish.no_sign = true },
+            "-s" | "--sign" => {
+                wish.noted = true
+                d = d.signing()
+            },
+            "-u" | "--local-user" if i < args.len() => {
+                wish.noted = true
+                d = d.signing(key: args[i])
+                i = i + 1
+            },
+            "-m" | "-am" | "--message" if i < args.len() => {
+                parts.push(args[i])
+                i = i + 1
+            },
+            _ if a.starts_with("-m") && a.len() > 2 => parts.push(a.slice(2, a.len())),
+            _ if a.starts_with("--message=") => parts.push(a.slice(10, a.len())),
+            _ if a.starts_with("-") => { return Err("tag does not know {a}") },
+            _ => names.push(a),
+        }
+    }
+    if how == "list" || how == "" && names.is_empty() && !wish.noted && parts.is_empty() {
+        out.write(tags.list(d, names)?)
+        return Ok(())
+    }
+    if how == "drop" {
+        let (said, missed) = tags.drop(d, names)?
+        for s in said { out.print(s) }
+        return if missed.is_empty() { Ok(()) } else { Err("there is no tag {missed.join(", nor ")}") }
+    }
+    if names.is_empty() || names.len() > 2 { return Err("tag takes a name, and a commit after it if you want another than HEAD") }
+    if wish.noted && parts.is_empty() { return Err("a tag with a message takes it with -m: this opens no editor") }
+    wish.noted = !parts.is_empty()
+    wish.message = parts.join("\n\n")
+    wish.name = names[0]
+    wish.at = names.get(1) ?? ""
+    let said = tags.make(d, wish)?
+    if said != "" { out.print(said) }
+    Ok(())
+}
+
+pub fn merge_in(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Result[(), Str] {
+    let (d, args) = signed(d, args)
+    let mut wish = merges.Wish { name: "", message: "", ff: "", no_hooks: false, no_sign: false, called: "", noted: "" }
+    let work = reach.folder(d.r.at.root)
+    let mut i = 0
+    while i < args.len() {
+        match args[i] {
+            "--abort" => {
+                return if args.len() == 1 { merges.stop(d, work) } else { Err("merge takes --abort alone") }
+            },
+            "--no-ff" => { wish.ff = "no" },
+            "--ff" => { wish.ff = "yes" },
+            "--ff-only" => { wish.ff = "only" },
+            "--no-verify" => { wish.no_hooks = true },
+            "--no-gpg-sign" => { wish.no_sign = true },
+            "--no-edit" => {},
+            "-m" if i + 1 < args.len() => {
+                i = i + 1
+                wish.message = if wish.message == "" { args[i] } else { "{wish.message}\n\n{args[i]}" }
+            },
+            a if a.starts_with("-") => { return Err("merge does not know {a}") },
+            a if wish.name != "" => { return Err("merge takes one branch at a time, and there is {a} too") },
+            a => { wish.name = a },
+        }
+        i = i + 1
+    }
+    if wish.name == "" { return Err("merge takes a branch or a commit") }
+    let (said, done) = merges.run(d, work, wish)?
+    out.print(said)
+    if done { Ok(()) } else { Err("there are conflicts") }
+}
+
+// The one word that `--continue` and the like are, if one of them is there.
+fn sequel(args: List[Str]) -> Result[Str, Str] {
+    let Some(what) = args.find(|a| ["--continue", "--skip", "--abort", "--quit"].contains(a)) else { return Ok("") }
+    if let Some(a) = args.find(|a| a != what && !["--no-verify", "--no-gpg-sign", "--no-edit"].contains(a)) { return Err("{what} goes without {a}") }
+    Ok(what)
+}
+
+pub fn pick(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str], undo: Bool) -> Result[(), Str] {
+    let (d, args) = signed(d, args)
+    let me = if undo { "revert" } else { "cherry-pick" }
+    let work = reach.folder(d.r.at.root)
+    let (no_hooks, no_sign) = (args.contains("--no-verify"), args.contains("--no-gpg-sign"))
+    let sequel = sequel(args)?
+    let mut end = ("", true)
+    match sequel {
+        "--continue" | "--skip" => { end = picks.resume(d, work, undo, sequel == "--skip", no_hooks, no_sign)? },
+        "--abort" => { end = (picks.abort(d, work, undo)?, true) },
+        "--quit" => { return picks.quit(d) },
+        _ => {
+            let mut wish = picks.Wish { names: [], undo: undo, no_commit: false, record: false, main: 0, ff: false, empty: false, no_hooks: no_hooks, no_sign: no_sign }
+            let mut i = 0
+            while i < args.len() {
+                let a = args[i]
+                i = i + 1
+                match a {
+                    "-n" | "--no-commit" => { wish.no_commit = true },
+                    "-x" if !undo => { wish.record = true },
+                    "--ff" if !undo => { wish.ff = true },
+                    "--allow-empty" if !undo => { wish.empty = true },
+                    "--no-edit" | "--no-verify" | "--no-gpg-sign" => {},
+                    "-m" | "--mainline" if i < args.len() => {
+                        wish.main = args[i].parse_int() ?? 0
+                        i = i + 1
+                        if wish.main < 1 { return Err("-m takes the number of a parent, from 1") }
+                    },
+                    _ if a.starts_with("-") => { return Err("{me} does not know {a}") },
+                    _ => wish.names.push(a),
+                }
+            }
+            if wish.names.is_empty() { return Err("{me} takes a commit, or more") }
+            if wish.ff && (wish.no_commit || wish.record) { return Err("--ff goes with neither -n nor -x") }
+            end = picks.pick(d, work, wish)?
+        },
+    }
+    if end.0 != "" { out.print(end.0) }
+    if end.1 { Ok(()) } else { Err("it stopped before the end") }
+}
+
+pub fn rebase(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Result[(), Str] {
+    let (d, args) = signed(d, args)
+    let work = reach.folder(d.r.at.root)
+    let (no_hooks, no_sign) = (args.contains("--no-verify"), args.contains("--no-gpg-sign"))
+    let sequel = sequel(args)?
+    let mut end = ("", true)
+    match sequel {
+        "--continue" | "--skip" => { end = picks.rebase_on(d, work, sequel == "--skip", no_hooks, no_sign)? },
+        "--abort" => { return picks.rebase_off(d, work) },
+        "--quit" => { return picks.rebase_quit(d) },
+        _ => {
+            let mut wish = picks.Move { upstream: "", branch: "", onto: "", force: false, no_hooks: no_hooks, no_sign: no_sign, called: "rebase" }
+            let mut names: List[Str] = []
+            let mut i = 0
+            while i < args.len() {
+                let a = args[i]
+                i = i + 1
+                match a {
+                    "--onto" if i < args.len() => {
+                        wish.onto = args[i]
+                        i = i + 1
+                    },
+                    _ if a.starts_with("--onto=") => { wish.onto = a.slice(7, a.len()) },
+                    "-f" | "--force-rebase" | "--no-ff" => { wish.force = true },
+                    "--no-verify" | "--no-gpg-sign" => {},
+                    _ if a.starts_with("-") => { return Err("rebase does not know {a}{if a == "-i" || a == "--interactive" { ": that one is for git" } else { "" }}") },
+                    _ => names.push(a),
+                }
+            }
+            if names.len() > 2 { return Err("rebase takes what to rebase onto, and a branch after it") }
+            wish.upstream = names.get(0) ?? ""
+            wish.branch = names.get(1) ?? ""
+            end = picks.rebase(d, work, wish)?
+        },
+    }
+    if end.0 != "" { out.print(end.0) }
+    if end.1 { Ok(()) } else { Err("it stopped before the end") }
+}
+
+pub fn commit(out: Stdout, d: stage.Desk, args: List[Str]) -> Result[(), Str] {
+    let (d, args) = signed(d, args)
+    let mut wish = stage.Wish { message: "", all: false, amend: false, empty: false, no_hooks: false, no_sign: false }
+    let mut parts: List[Str] = []
+    let mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        i = i + 1
+        match a {
+            "-m" | "-am" | "--message" => {
+                let Some(text) = args.get(i) else { return Err("{a} takes a message") }
+                parts.push(text)
+                wish.all = wish.all || a == "-am"
+                i = i + 1
+            },
+            "-a" | "--all" => { wish.all = true },
+            "--amend" => { wish.amend = true },
+            "--no-edit" => {},
+            "--allow-empty" => { wish.empty = true },
+            "--no-verify" | "-n" => { wish.no_hooks = true },
+            "--no-gpg-sign" => { wish.no_sign = true },
+            _ => { return Err("commit does not know {a}") },
+        }
+    }
+    wish.message = parts.join("\n\n")
+    out.print(d.commit(wish)?)
+    Ok(())
+}

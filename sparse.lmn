@@ -1,0 +1,227 @@
+// Worktrees with only some of the files in them, as `git sparse-checkout` has
+// them: which those are, and how that is changed.
+use branches
+use config
+use ignore
+use places
+use repo
+use stage
+use turn
+use write
+
+// Which files are to be there, as `info/sparse-checkout` says.
+pub struct Rules {
+    text: Str,
+    // when it goes by folders alone, "cone mode": those with all that is in
+    // them, and those with only their own files
+    folders: Bool,
+    whole: Map[Str, Bool],
+    above: Map[Str, Bool],
+    signs: ignore.Rules,
+}
+
+pub fn read(text: Str, cone: Bool) -> Rules {
+    let mut out = Rules { text: text, folders: false, whole: map(), above: map(), signs: ignore.none().with_file("", text) }
+    if !cone { return out }
+    let mut own: List[Str] = []
+    for (n, line) in text.lines().filter(|l| l != "" && !l.starts_with("#")).with_index() {
+        if n < 2 {
+            if line != (if n == 0 { "/*" } else { "!/*/" }) { return out }
+            continue
+        }
+        let up = line.starts_with("!/") && line.ends_with("/*/")
+        if !up && !(line.starts_with("/") && line.ends_with("/") && line.len() > 2) { return out }
+        let Some(path) = bare(if up { line.slice(2, line.len() - 3) } else { line.slice(1, line.len() - 1) }) else { return out }
+        if up {
+            if own.last() != Some(path) { return out }
+            out.whole.remove(path)
+            out.above[path] = true
+        } else {
+            own.push(path)
+            out.whole[path] = true
+        }
+    }
+    out.folders = true
+    out
+}
+
+// A path without the signs that keep others from standing for more than
+// themselves, or `None` when one does.
+fn bare(sign: Str) -> Option[Str] {
+    let b = sign.to_bytes()
+    let mut out = bytes([])
+    let mut i = 0
+    while i < b.len() {
+        if b[i] == 92 {
+            i = i + 1
+            if i == b.len() { return None }
+        } else if b[i] == 42 || b[i] == 63 || b[i] == 91 { return None }
+        out.push(b[i])
+        i = i + 1
+    }
+    Some(out.to_str())
+}
+
+pub fn wants(self: Rules, path: Str) -> Bool {
+    if !self.folders {
+        // what is said of a folder goes for all in it that nothing is said of
+        let mut at = path
+        let mut folder = false
+        while true {
+            if let Some(yes) = self.signs.verdict(at, folder) { return yes }
+            let Some(k) = at.last_index_of("/") else { return false }
+            at = at.slice(0, k)
+            folder = true
+        }
+    }
+    let Some(k) = path.last_index_of("/") else { return true }
+    if self.above.contains(path.slice(0, k)) { return true }
+    write.ends(path).any(|e| self.whole.contains(path.slice(0, e.0)))
+}
+
+// The rules for some folders and all that leads to them, as git writes them.
+fn of_folders(all: List[Str]) -> Str {
+    let given = map(all.map(|p| (p, true)))
+    let covered = |p: Str| write.ends(p).any(|e| given.contains(p.slice(0, e.0)))
+    let whole = given.keys().filter(|p| !covered(p)).sort()
+    let above = whole.flat_map(|p| write.ends(p).map(|e| p.slice(0, e.0))).distinct().sort()
+    let sign = |p: Str| p.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\[")
+    "/*\n!/*/\n" + above.map(|p| "/{sign(p)}/\n!/{sign(p)}/*/\n").join("") + whole.map(|p| "/{sign(p)}/\n").join("")
+}
+
+fn is_on(d: stage.Desk) -> Bool { config.yes(config.get(d.settings, "core", "", "sparsecheckout")) }
+
+fn is_cone(all: List[config.Entry]) -> Bool {
+    let says = config.get(all, "core", "", "sparsecheckoutcone")
+    says == "" || config.yes(says)
+}
+
+// What a worktree is to have, `None` for all of it.
+pub fn of(d: stage.Desk) -> Option[Rules] {
+    if !is_on(d) { return None }
+    // without the file git has all of them there
+    let Ok(text) = d.w.git.read("info/sparse-checkout") else { return None }
+    Some(read(text, is_cone(d.settings)))
+}
+
+// The same place, which is to have other files.
+fn with_rules(d: stage.Desk, rules: Option[Rules]) -> stage.Desk {
+    { d with w: { d.w with last: write.nothing(), sparse: rules.map(|x| write.Sparse {
+        wants: |path| x.wants(path),
+        there: |paths| turn.found(d.r.work, paths),
+    }) } }
+}
+
+pub fn dressed(d: stage.Desk) -> stage.Desk {
+    let rules = of(d)
+    if rules.is_none() { d } else { with_rules(d, rules) }
+}
+
+// As `stage.desk`, for a worktree that may have only some of the files.
+pub fn desk(r: repo.Repo, reach: places.Reach, env: Env, clock: Clock, few: Bool = false) -> Result[stage.Desk, Str] { stage.desk(r, reach, env, clock, few: few).map(dressed) }
+
+// Has a new clone begin with the files of the first folder only.
+pub fn begin(d: stage.Desk) -> Result[(), Str] { keep(d, of_folders([]), true, true, false) }
+
+pub struct Wish {
+    // "init", "set", "add", "reapply" or "disable"
+    pub how: Str,
+    pub names: List[Str],
+    // whether it goes by folders, when that was said
+    pub cone: Option[Bool],
+    pub unchecked: Bool,
+}
+
+pub fn list(d: stage.Desk) -> Result[Str, Str] {
+    if !is_on(d) { return Err("this worktree is not sparse") }
+    let Some(rules) = of(d) else { return Ok("") }
+    Ok(if rules.folders { rules.whole.keys().sort().map(|p| p + "\n").join("") } else { rules.text })
+}
+
+// Does it, and gives what git warns of.
+pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[Str, Str] {
+    if d.r.at.root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
+    let was_on = is_on(d)
+    if (wish.how == "add" || wish.how == "reapply") && !was_on { return Err("there is no sparse checkout to {if wish.how == "add" { "add to" } else { "apply" }}: use set") }
+    let had = d.w.git.read("info/sparse-checkout")
+    let cone = if wish.how == "add" { is_cone(d.settings) } else {
+        wish.cone ?? (if was_on { is_cone(d.settings) } else { true })
+    }
+    let mut text = had ?? "/*\n!/*/\n"
+    if wish.how == "set" || wish.how == "add" {
+        if cone {
+            let old = read(text, true)
+            if wish.how == "add" && !old.folders { return Err("the rules in info/sparse-checkout are not about folders: use set") }
+            let mut names: List[Str] = []
+            for name in wish.names { names.push(folder(d, name, wish.unchecked)?) }
+            text = of_folders(names.filter(|n| n != "") + if wish.how == "add" { old.whole.keys() } else { [] })
+        } else {
+            let new = wish.names.map(|n| n + "\n").join("")
+            text = if wish.how == "set" { new } else {
+                text + (if text == "" || text.ends_with("\n") { "" } else { "\n" }) + new
+            }
+        }
+    }
+    let on = wish.how != "disable"
+    let next = with_rules(d, Some(read(if on { text } else { "/*\n" }, on && cone)))
+    let mut s = write.open(next.w)?
+    let done = turn.thin(mut s, next.w, branches.tree_of(next, work, d.rules()))
+    let done = if done.is_ok() && let Err(e) = keep(d, text, on, cone, had.is_ok()) { Err(e) } else { done }
+    if let Err(e) = done {
+        s.abandon()
+        return Err(e)
+    }
+    s.save()?
+    let left = done?
+    if left.is_empty() { return Ok("") }
+    Ok("warning: The following paths are not up to date and were left despite sparse patterns:\n{left.map(|p| "\t{p}\n").join("")}\nAfter fixing the above paths, you may want to run `git sparse-checkout reapply`.\n")
+}
+
+// A folder as it was given, from the root of the worktree.
+fn folder(d: stage.Desk, name: Str, unchecked: Bool) -> Result[Str, Str] {
+    if !unchecked {
+        if name.starts_with("/") { return Err("say folders, not patterns: {name} starts with a slash") }
+        if name.starts_with("!") || ["*", "?", "[", "]", "\\"].any(|c| name.contains(c)) { return Err("say folders, not patterns: {name}; if a folder really has that name, give --skip-checks") }
+    }
+    let path = d.path_of(name)?
+    let path = if path.ends_with("/") { path.slice(0, path.len() - 1) } else { path }
+    if !unchecked && path != "" && (write.peek(d.w)?).at(path).any(|k| k.mode != write.module_mode()) { return Err("{name} is a file, not a folder; to take it for one, give --skip-checks") }
+    Ok(path)
+}
+
+// Writes down what it is from now on.
+fn keep(d: stage.Desk, text: Str, on: Bool, cone: Bool, had: Bool) -> Result[(), Str] {
+    let git = d.w.git
+    if on || had {
+        if !git.is_dir("info") { write.told(git.make_dir("info"), "info")? }
+        write.state(d.w, "info/sparse-checkout", text)?
+    }
+    // the settings of this worktree alone
+    if !config.yes(config.get(d.r.at.config, "extensions", "", "worktreeconfig")) {
+        if config.yes(config.get(d.r.at.config, "core", "", "bare")) || config.get(d.r.at.config, "core", "", "worktree") != "" { return Err("core.bare or core.worktree is set for all worktrees, which git would move first: use git for it") }
+        write.edit_config(d.w, |old| write.set_key(old, "extensions", "", "worktreeConfig", "true"))?
+    }
+    let mut own = git.read("config.worktree") ?? ""
+    own = write.set_key(own, "core", "", "sparseCheckout", "{on}")
+    own = write.set_key(own, "core", "", "sparseCheckoutCone", "{on && cone}")
+    if !on || config.yes(config.get(d.settings, "index", "", "sparse")) { own = write.set_key(own, "index", "", "sparse", "false") }
+    write.state(d.w, "config.worktree", own)
+}
+
+test "folders" {
+    let r = read(of_folders(["a/b", "d/e", "a/b/c"]), true)
+    assert_eq(r.text, "/*\n!/*/\n/a/\n!/a/*/\n/d/\n!/d/*/\n/a/b/\n/d/e/\n")
+    assert(r.folders)
+    for p in ["top", "a/1", "a/b/2", "a/b/c/d", "d/4", "d/e/x/5"] { assert(r.wants(p)) }
+    for p in ["c/3", "a/x/1", "d/ee/5", "ab/1"] { assert(!r.wants(p)) }
+    assert_eq(read(of_folders(["a*b/c"]), true).whole.keys(), ["a*b/c"])
+}
+
+test "patterns" {
+    let r = read("/a/*\n!/a/b\n*.md\n", false)
+    for p in ["a/1", "a/c/2", "x/y.md", "a/b/c.md"] { assert(r.wants(p)) }
+    for p in ["top", "a/b/2", "x/a/1"] { assert(!r.wants(p)) }
+    // the same rules read both ways
+    let text = of_folders(["a/b", "d"])
+    for p in ["top", "a/1", "a/b/2", "d/4/5", "c/3", "a/x/1"] { assert_eq(read(text, true).wants(p), read(text, false).wants(p)) }
+}

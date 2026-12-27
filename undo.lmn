@@ -51,7 +51,6 @@ pub fn reset(d: stage.Desk, work: Fs, wish: Reset) -> Result[Str, Str] {
 
 fn with_files(d: stage.Desk) -> Result[(), Str] {
     if d.r.at.root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
-    if config.yes(config.get(d.settings, "core", "", "sparsecheckout")) { return Err("this worktree has only some of the repository's files in it, which is for git to do") }
     Ok(())
 }
 
@@ -124,8 +123,10 @@ fn hard_locked(mut s: write.Stage, d: stage.Desk, work: Fs, tree: Bytes) -> Resu
     for p in puts { steps[p.path] = turn.Step { path: p.path, old: None, new: Some(write.File { path: p.path, mode: p.mode, id: p.id }), torn: None } }
     for path in drops { steps[path] = turn.Step { path: path, old: known.find(path).map(|f| write.File { path: path, mode: f.mode, id: f.id }), new: None, torn: None } }
     let steps = steps.values().sort_by(|x| x.path)
-    let made = turn.force(branches.tree_of(d, work, branches.rules_after(d, steps)?), steps)?
+    let t = branches.tree_of(d, work, branches.rules_after(d, steps)?)
+    let made = turn.force(t, steps)?
     s.change(made, drops)?
+    let _ = turn.thin(mut s, d.w, t, all: true)?
     let _ = s.tree()?
     Ok(())
 }
@@ -149,7 +150,7 @@ pub fn restore(d: stage.Desk, work: Fs, wish: Restore) -> Result[(), Str] {
     if !wish.files { return d.unstage(wish.paths, tree) }
     if of_tree && tree.is_empty() && (wish.source == "" || wish.source == "HEAD") { return Err("there is no commit yet to restore from") }
     with_files(d)?
-    let missed = put_back(d, work, tree, of_tree, wish.index, targets)?
+    let missed = put_back(d, work, tree, of_tree, wish.index, targets, lax: true)?
     if missed < 0 { Ok(()) } else { Err("`{wish.paths[missed]}` matches no files that git knows") }
 }
 
@@ -160,7 +161,7 @@ pub fn to_tree(d: stage.Desk, work: Fs, tree: Bytes, targets: List[Str]) -> Resu
 }
 
 // Gives which of the targets matches nothing, when nothing was done, or -1.
-fn put_back(d: stage.Desk, work: Fs, tree: Bytes, of_tree: Bool, staged: Bool, targets: List[Str]) -> Result[Int, Str] {
+fn put_back(d: stage.Desk, work: Fs, tree: Bytes, of_tree: Bool, staged: Bool, targets: List[Str], lax: Bool = false) -> Result[Int, Str] {
     let mut r = d.r
     let known = d.index_of(trees: false)?
     if !of_tree && targets == [""] && !known.away {
@@ -179,7 +180,7 @@ fn put_back(d: stage.Desk, work: Fs, tree: Bytes, of_tree: Bool, staged: Bool, t
             } else if c.how == "D" && (known.find(c.path).map(|k| k.coming) ?? false) { coming[c.path] = true }
             steps.push(turn.Step { path: c.path, old: Some(f), new: Some(f), torn: None })
         }
-        let made = turn.force(branches.tree_of(d, work, branches.rules_after(d, steps, disk: true)?), steps)?
+        let made = turn.force({ branches.tree_of(d, work, branches.rules_after(d, steps, disk: true)?) with wants: None }, steps)?
         d.save(if coming.is_empty() { made } else { made.filter(|p| !coming.contains(p.path)) }, [])?
         return Ok(-1)
     }
@@ -193,6 +194,17 @@ fn put_back(d: stage.Desk, work: Fs, tree: Bytes, of_tree: Bool, staged: Bool, t
         let have = if let Some(f) = one && f.stage == 0 { [f] } else {
             known.under(target)
         }
+        // those that are not to be on the disk are as good as not there, but
+        // for what the tree has another way
+        let off = have.filter(|f| f.skipped && !d.r.work.exists(f.path) && (lax || !of_tree && known.torn))
+        let mut have = have
+        let mut some = some
+        if !off.is_empty() {
+            let other = map(some.map(|f| (f.path, f)))
+            let same = map(off.filter(|f| other.get(f.path).map(|o| o.id == f.id && o.mode == f.mode) ?? true).map(|f| (f.path, true)))
+            have = have.filter(|f| !same.contains(f.path))
+            some = some.filter(|f| !same.contains(f.path))
+        }
         if some.is_empty() && have.is_empty() { return Ok(n) }
         want = want + some
         here = here + have
@@ -201,7 +213,7 @@ fn put_back(d: stage.Desk, work: Fs, tree: Bytes, of_tree: Bool, staged: Bool, t
         want = map(want.map(|f| (f.path, f))).values().sort_by(|f| f.path)
         here = map(here.map(|f| ((f.path, f.stage), f))).values().sort_by(|f| (f.path, f.stage))
     }
-    let kept = |f: index.Known| write.Kept { path: f.path, mode: f.mode, id: f.id, side: 0, size: if f.modified >= known.written { 0 } else { f.size }, modified_ms: f.modified }
+    let kept = |f: index.Known| write.Kept { path: f.path, mode: f.mode, id: f.id, side: 0, size: if f.modified >= known.written { 0 } else { f.size }, modified_ms: f.modified, away: f.skipped }
     let file = |f: index.Known| write.File { path: f.path, mode: f.mode, id: f.id }
     // those that stay the same are looked at on the disk, the others are written
     let mut look: List[write.Kept] = []
@@ -238,7 +250,7 @@ fn put_back(d: stage.Desk, work: Fs, tree: Bytes, of_tree: Bool, staged: Bool, t
         steps.push(turn.Step { path: path, old: Some(file(f)), new: Some(file(f)), torn: None })
     }
     // one that is brought back goes before the files that it is about
-    let made = turn.force(branches.tree_of(d, work, branches.rules_after(d, steps, disk: true)?), steps.sort_by(|x| x.path))?
+    let made = turn.force({ branches.tree_of(d, work, branches.rules_after(d, steps, disk: true)?) with wants: None }, steps.sort_by(|x| x.path))?
     if staged {
         d.save(puts + made, drops)?
     } else if !of_tree {

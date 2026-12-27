@@ -31,8 +31,7 @@ pub fn short(full: Str) -> Str {
 
 // Where HEAD was before the last switch, for `-`.
 fn before(d: stage.Desk) -> Result[Str, Str] {
-    let lines = (d.w.git.read("logs/HEAD") ?? "").lines()
-    for l in lines.reverse() {
+    for l in write.past(d.w, "HEAD").lines().reverse() {
         let Some(at) = l.index_of("\tcheckout: moving from ") else { continue }
         let rest = l.slice(at + 23, l.len())
         let Some(end) = rest.index_of(" to ") else { continue }
@@ -99,6 +98,13 @@ pub fn tree_of(d: stage.Desk, reach: Fs, rules: attributes.Attributes) -> turn.T
         why_not: w.why_not,
         clean: |p, b, id| Ok(keeps(p, b, id)),
         smudge: w.smudge,
+        wants: d.w.sparse.map(|s| s.wants),
+        ready: if d.r.store.less {
+            Some(|ids| {
+                let mut s = d.r.store.fork()
+                s.need(ids)
+            })
+        } else { None },
     }
 }
 
@@ -107,9 +113,7 @@ pub fn tree_of(d: stage.Desk, reach: Fs, rules: attributes.Attributes) -> turn.T
 pub fn switch(d: stage.Desk, work: Fs, wish: Wish) -> Result[Str, Str] {
     let mut r = d.r
     if r.at.root == "" { return Err(no_files()) }
-    let hooks = config.get(d.settings, "core", "", "hookspath")
-    if !wish.no_hooks && (hooks != "" || d.runs("post-checkout")) { return Err("git would run the hook post-checkout now, and this does not: use git, or --no-verify to go without it") }
-    if config.yes(config.get(d.settings, "core", "", "sparsecheckout")) { return Err("this worktree has only some of the repository's files in it, which is for git to do") }
+    d.refuse(["post-checkout"], wish.no_hooks)?
     if let Some(what) = write.unfinished(d.w).find(|x| x != "bisect") { return Err("a {what} is not finished; finish it, or stop it with git, first") }
     let was = write.head(d.w)?
     let who = settings.person(d.settings, d.env, d.clock, "committer")?
@@ -162,18 +166,28 @@ pub fn switch(d: stage.Desk, work: Fs, wish: Wish) -> Result[Str, Str] {
         let new = (r.commit(to)?).tree
         let steps = turn.steps(d.w, old, new, d.reader())?
         turn.turn(d.w, tree_of(d, work, rules_after(d, steps)?), steps)?
+    } else if d.w.sparse.is_some() && was.id.is_some() && moves {
+        // those that are not to be there go at any switch
+        turn.turn(d.w, tree_of(d, work, d.rules()), [])?
     }
     if fresh && let Some(at) = id { write.branch(d.w, name, at, who, "branch: Created from {note}")? }
     let left = if was.branch == "" { hex.encode(was.id ?? bytes([])) } else { short(was.branch) }
     // git tells nothing of going from a commit to that same commit
     if full != "" || was.branch != "" || id != was.id { write.go(d.w, full, id, was, who, "checkout: moving from {left} to {name}")? }
+    // what is left of a merge that is over
+    write.end_merge(d.w)
     // the way back to what no branch may have
     let mut out = if was.branch == "" && id != was.id && let Some(at) = was.id { "Previous HEAD position was {brief(mut r, at)}\n" } else { "" }
     if follow.0 != "" {
         write.follow(d.w, name, follow.0, follow.1)?
         out = out + "branch '{name}' set up to track '{follow.0}/{short(follow.1)}'.\n"
     }
-    Ok(out + if loose { "HEAD is now at {brief(mut r, id ?? bytes([]))}" } else if fresh { "Switched to a new branch '{name}'" } else if was.branch == full { "Already on '{name}'" } else { "Switched to branch '{name}'" })
+    let mut well = true
+    if !wish.no_hooks && let Some(at) = id {
+        well = d.hook("post-checkout", [was.id.map(|x| hex.encode(x)) ?? (0..<d.r.wide).map(|_| "00").join(""), hex.encode(at), "1"])?
+    }
+    let said = out + if loose { "HEAD is now at {brief(mut r, id ?? bytes([]))}" } else if fresh { "Switched to a new branch '{name}'" } else if was.branch == full { "Already on '{name}'" } else { "Switched to branch '{name}'" }
+    if well { Ok(said) } else { Err("{said}\nthat is done, but the hook post-checkout failed") }
 }
 
 // A commit's short name and what its message begins with.
@@ -244,7 +258,7 @@ pub fn drop(d: stage.Desk, name: Str, force: Bool) -> Result[Str, Str] {
 // What git says of a HEAD that is on no branch: where it was last sent, and
 // whether it is still there.
 fn detached(mut r: repo.Repo, id: Bytes) -> Str {
-    for l in (r.git.read("logs/HEAD") ?? "").lines().reverse() {
+    for l in r.past("HEAD").reverse() {
         let Some(at) = l.index_of("\tcheckout: moving from ") else { continue }
         let rest = l.slice(at + 23, l.len())
         let Some(end) = rest.index_of(" to ") else { continue }

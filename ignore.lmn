@@ -43,7 +43,10 @@ pub fn with_file(self: Rules, under: Str, text: Str) -> Rules {
 }
 
 // The last rule that names it decides.
-pub fn ignores(self: Rules, path: Str, folder: Bool) -> Bool {
+pub fn ignores(self: Rules, path: Str, folder: Bool) -> Bool { self.verdict(path, folder) ?? false }
+
+// The same, `None` when no rule names it.
+pub fn verdict(self: Rules, path: Str, folder: Bool) -> Option[Bool] {
     let name = path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
     let mut i = self.all.len() - 1
     while i >= 0 {
@@ -52,10 +55,10 @@ pub fn ignores(self: Rules, path: Str, folder: Bool) -> Bool {
         if r.folder && !folder || !path.starts_with(r.under) { continue }
         let what = if r.path { path.slice(r.under.len(), path.len()) } else { name }
         if if r.plain { what == r.sign } else { fits(r.sign.to_bytes(), 0, what.to_bytes(), 0) } {
-            return !r.not
+            return Some(!r.not)
         }
     }
-    false
+    None
 }
 
 // Whether a path is one of those that signs stand for.

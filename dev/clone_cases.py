@@ -59,7 +59,7 @@ check("the settings of the template are there", run("hooked", "git", "config", "
 put("up/a", "two\n")
 run("up", "git", "commit", "-q", "-am", "two")
 r = run("hooked", tool, "pull")
-check("post-merge is run", "merge 0" in r.out and read("merged") == b"two\n", r.out + r.err)
+check("post-merge is run", "merge 0" in r.out + r.err and read("merged") == b"two\n", r.out + r.err)
 os.remove(top + "/merged")
 run("hooked", tool, "pull")
 check("but not when there is nothing new", not os.path.exists(top + "/merged"))

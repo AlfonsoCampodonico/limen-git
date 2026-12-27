@@ -1,0 +1,334 @@
+// Submodules: `submodule init`, `submodule update` and what `clone
+// --recurse-submodules` does with them. Where they come from is for the
+// repository to say, which anyone may have written: no name leads out of
+// `.git/modules`, no path goes through a link, and an address that is a folder
+// of this disk is only taken with `protocol.file.allow` set to `always`, as in
+// git.
+use branches
+use clones
+use config
+use hex
+use ignore
+use places
+use promise
+use refspecs
+use remotes
+use repo
+use settings
+use sparse
+use stage
+use undo
+use wire
+use write
+
+pub struct Wish {
+    // only these, from the worktree's folder
+    pub paths: List[Str],
+    // to set up those that are not yet, and theirs as well
+    pub begin: Bool,
+    pub deep: Bool,
+    // what was changed in them is given up
+    pub force: Bool,
+    // the repository is a new clone
+    pub new: Bool,
+    pub no_fetch: Bool,
+}
+
+// What it takes to work in one.
+pub struct Hands {
+    pub reach: places.Reach,
+    pub exec: Exec,
+    pub dress: fn(stage.Desk) -> stage.Desk,
+    pub tell: fn(Str),
+}
+
+struct Module {
+    path: Str,
+    id: Bytes,
+    // "" when `.gitmodules` does not know it
+    name: Str,
+    // as `.gitmodules` has them
+    url: Str,
+    update: Str,
+    shallow: Bool,
+}
+
+// The submodules of the index that are meant.
+fn all(d: stage.Desk, wish: Wish) -> Result[List[Module], Str] {
+    if d.r.at.root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
+    if d.r.work.read_link(".gitmodules").is_ok() { return Err(".gitmodules is a link, which it may not be") }
+    let said = config.parse(d.r.work.read(".gitmodules") ?? "").filter(|e| e.section == "submodule")
+    let known = (d.index_of()?).files().filter(|f| f.mode == write.module_mode())
+    for p in wish.paths {
+        if !known.any(|f| is_at(p, f.path)) { return Err("`{p}` matches no submodule") }
+    }
+    let mut out: List[Module] = []
+    for f in known {
+        if !wish.paths.is_empty() && !wish.paths.any(|p| is_at(p, f.path)) { continue }
+        if f.stage != 0 { return Err("{f.path} is in conflict: put it right and add it first") }
+        let name = said.find(|e| e.key == "path" && trimmed(e.value) == f.path).map(|e| e.name) ?? ""
+        if name != "" && !is_name(name) { return Err("a submodule cannot be called `{name}`") }
+        // what begins with a dash could be taken for an option
+        let url = config.get(said, "submodule", name, "url")
+        out.push(Module { path: f.path, id: f.id, name: name, url: if url.starts_with("-") { "" } else { url }, update: config.get(said, "submodule", name, "update"), shallow: config.yes(config.get(said, "submodule", name, "shallow")) })
+    }
+    Ok(out)
+}
+
+fn trimmed(path: Str) -> Str {
+    if path.ends_with("/") { path.slice(0, path.len() - 1) } else { path }
+}
+
+fn is_at(wanted: Str, path: Str) -> Bool {
+    let w = trimmed(wanted)
+    w == "" || path == w || path.starts_with("{w}/")
+}
+
+fn is_name(name: Str) -> Bool { name != "" && !name.starts_with("/") && !name.contains("\n") && !name.replace("\\", "/").split("/").any(|p| p == ".." || p == "." || p == "" || p.to_lower() == ".git") }
+
+// Whether it is one of those that are used here.
+fn is_active(d: stage.Desk, m: Module) -> Result[Bool, Str] {
+    if m.name == "" { return Ok(false) }
+    let own = config.get(d.settings, "submodule", m.name, "active")
+    if own != "" { return Ok(config.yes(own)) }
+    let some = d.settings.filter(|e| e.section == "submodule" && e.name == "" && e.key == "active").map(|e| e.value)
+    if some.is_empty() { return Ok(config.get(d.settings, "submodule", m.name, "url") != "") }
+    if let Some(p) = some.find(|p| p.starts_with(":")) { return Err("submodule.active is {p}, which is for git to understand") }
+    Ok(some.any(|p| p == "." || is_at(p, m.path) || ignore.matches(p, m.path)))
+}
+
+// An address that begins with `./` or `../` goes on from the remote's own.
+fn whole(d: stage.Desk, url: Str) -> Result[Str, Str] {
+    if !url.starts_with("./") && !url.starts_with("../") { return Ok(url) }
+    let base = config.get(d.settings, "remote", remotes.usual(d), "url")
+    joined(if base == "" { d.r.at.root } else { base }, url)
+}
+
+fn joined(base: Str, url: Str) -> Result[Str, Str] {
+    let mut at = base
+    let mut rest = url
+    let mut sign = "/"
+    while at.ends_with("/") { at = at.slice(0, at.len() - 1) }
+    if !at.contains(":") && !at.starts_with("/") && !at.starts_with("./") && !at.starts_with("../") { at = "./{at}" }
+    while true {
+        if rest.starts_with("./") {
+            rest = rest.slice(2, rest.len())
+        } else if rest.starts_with("../") {
+            rest = rest.slice(3, rest.len())
+            if let Some(k) = at.last_index_of("/") {
+                at = at.slice(0, k)
+            } else if let Some(k) = at.last_index_of(":") {
+                at = at.slice(0, k)
+                sign = ":"
+            } else { return Err("{url} goes out of {base}") }
+        } else { break }
+    }
+    let out = "{at}{sign}{rest}"
+    Ok(if out.ends_with("/") { out.slice(0, out.len() - 1) } else { out })
+}
+
+// Notes in the settings which submodules are used, and where they come from.
+pub fn begin(d: stage.Desk, wish: Wish, tell: fn(Str)) -> Result[(), Str] { begin_under(d, wish, tell, "") }
+
+fn begin_under(d: stage.Desk, wish: Wish, tell: fn(Str), under: Str) -> Result[(), Str] {
+    let some = d.settings.any(|e| e.section == "submodule" && e.name == "" && e.key == "active")
+    let mut news: List[(Str, Str, Str)] = []
+    for m in all(d, wish)? {
+        let active = is_active(d, m)?
+        if wish.paths.is_empty() && some && !active { continue }
+        if m.name == "" || m.url == "" { return Err(".gitmodules does not say where {under}{m.path} comes from") }
+        if !active { news.push((m.name, "active", "true")) }
+        if config.get(d.settings, "submodule", m.name, "url") == "" {
+            let url = whole(d, m.url)?
+            news.push((m.name, "url", url))
+            tell("Submodule '{m.name}' ({wire.hidden(url)}) registered for path '{under}{m.path}'\n")
+        }
+        if m.update != "" && config.get(d.settings, "submodule", m.name, "update") == "" {
+            if m.update.starts_with("!") { return Err(".gitmodules has {m.name} updated by a command of its own, which it may not") }
+            news.push((m.name, "update", m.update))
+        }
+    }
+    if news.is_empty() { return Ok(()) }
+    write.edit_config(d.w, |text| {
+        let mut out = text
+        for (name, key, value) in news { out = write.set_key(out, "submodule", name, key, value) }
+        out
+    })
+}
+
+// Has the submodules be at the commits that the index has of them.
+pub fn update(d: stage.Desk, hands: Hands, wish: Wish) -> Result[(), Str] { update_under(d, hands, wish, "") }
+
+// How one stands.
+struct One {
+    m: Module,
+    url: Str,
+    how: Str,
+    // its folder, and that of its history
+    root: Str,
+    git: Str,
+    // what came of cloning it, "" for all well
+    bad: Str,
+    after: Option[clones.After],
+}
+
+fn update_under(d: stage.Desk, hands: Hands, wish: Wish, under: Str) -> Result[(), Str] {
+    let mut d = d
+    if wish.begin {
+        begin_under(d, wish, hands.tell, under)?
+        d = { d with settings: d.settings.filter(|e| e.section != "submodule") + config.parse(d.r.at.shared.read("config") ?? "").filter(|e| e.section == "submodule") }
+    }
+    let mut some: List[One] = []
+    for m in all(d, wish)? {
+        if !is_active(d, m)? {
+            if !wish.paths.is_empty() { (hands.tell)("Submodule path '{under}{m.path}' is not set up yet: `submodule update --init` does that\n") }
+            continue
+        }
+        let set = config.get(d.settings, "submodule", m.name, "update")
+        let how = if set != "" { set } else { m.update }
+        if how == "none" {
+            (hands.tell)("Skipping submodule '{under}{m.path}'\n")
+            continue
+        }
+        for path in write.ends(m.path).map(|e| m.path.slice(0, e.0)) + [m.path] {
+            if d.r.work.read_link(path).is_ok() { return Err("{under}{m.path} goes through a link, where no submodule may be") }
+        }
+        let own = config.get(d.settings, "submodule", m.name, "url")
+        let url = if own != "" { own } else { whole(d, m.url)? }
+        if url == "" { return Err(".gitmodules does not say where {under}{m.path} comes from") }
+        // one is not to be in the history of another
+        let parts = m.name.split("/")
+        for n in 1..<parts.len() {
+            if d.r.git.exists("modules/{parts.take(n).join("/")}/HEAD") { return Err("the history of {m.name} would be inside that of another submodule") }
+        }
+        some.push(One { m: m, url: url, how: how, root: places.join(d.r.at.root, m.path), git: places.join(d.r.at.git_path, "modules/{m.name}"), bad: "", after: None })
+    }
+    // several at once; whoever needs a login asked for waits for the others
+    let lanes = 8
+    // git has it so for those of a new clone only
+    let single = if wish.new { Some(false) } else { None }
+    let done = group g {
+        for lane in 0..<lanes.min(some.len()) {
+            g.go(|| (0..<some.len()).filter(|k| k % lanes == lane).map(|k| (k, fetched(d, hands, some[k], true, single))))
+        }
+    }
+    for part in done {
+        for (k, x) in part { some[k] = x }
+    }
+    let mut bad: List[Str] = []
+    for x in some {
+        let x = if x.bad.contains(wire.no_login()) { fetched(d, hands, x, false, single) } else { x }
+        let done = if x.bad != "" { Err(x.bad) } else { put(d, hands, wish, x, under) }
+        if let Err(e) = done { bad.push("{under}{x.m.path}: {e}") }
+    }
+    if bad.is_empty() { Ok(()) } else { Err(bad.join("\n")) }
+}
+
+// Has the history of one be here.
+fn fetched(d: stage.Desk, hands: Hands, one: One, mute: Bool, single: Option[Bool]) -> One {
+    let mut x = { one with bad: "" }
+    let to = hands.reach.folder(x.root)
+    if to.exists(".git") { return x }
+    match cloned(d, hands, x, mute, single) {
+        Ok(after) => { x.after = Some(after) },
+        Err(e) => { x.bad = e },
+    }
+    x
+}
+
+fn cloned(d: stage.Desk, hands: Hands, x: One, mute: Bool, single: Option[Bool]) -> Result[clones.After, Str] {
+    write.make_folders(d.r.work, "{x.m.path}/x")?
+    let to = hands.reach.folder(x.root)
+    if !(to.list("").map_error(|e| "{x.root}: {e.message()}")?).is_empty() { return Err("its folder has files in it already") }
+    let git = hands.reach.folder(x.git)
+    if git.exists("HEAD") {
+        // it was here before
+        if git.exists("index") { git.remove("index").map_error(|e| "{x.git}/index: {e.message()}")? }
+        write.told(to.write(".git", "gitdir: {places.way(x.root, x.git)}\n"), ".git")?
+        let text = git.read("config").map_error(|e| "{x.git}/config: {e.message()}")?
+        write.told(git.write("config", write.set_key(text, "core", "", "worktree", places.way(x.git, x.root))), "config")?
+        return Ok(clones.after("origin"))
+    }
+    let far = wire.far(refspecs.spelled(d.settings, x.url, false))?
+    if far.is_here() {
+        let own = config.get(d.settings, "protocol", "file", "allow")
+        let set = if own != "" { own } else { config.get(d.settings, "protocol", "", "allow") }
+        if set != "always" { return Err("it comes from {x.url}, a folder of this disk, which is only taken with protocol.file.allow set to always") }
+    }
+    write.make_folders(d.r.git, "modules/{x.m.name}/x")?
+    (hands.tell)("Cloning into '{x.root}'...\n")
+    let wish = { clones.wish(x.url) with apart: x.git, mute: mute, deep: if x.m.shallow { 1 } else { 0 }, single: single }
+    let done = clones.fill(to, x.root, hands.reach, hands.exec, d.env, d.clock, wish, hands.tell)
+    if done.is_err() {
+        let _ = write.wipe(git, "")
+        let _ = to.remove(".git")
+        write.tidy_folders(d.r.git, "modules/{x.m.name}", "")
+        write.make_folders(d.r.work, "{x.m.path}/x")?
+    }
+    done
+}
+
+// Has the files of one be those of its commit, and goes on in it.
+fn put(d: stage.Desk, hands: Hands, wish: Wish, x: One, under: Str) -> Result[(), Str] {
+    let reach = places.reach(hands.reach.folder(x.root), hands.reach.folder("/"))
+    let open = || {
+        let Some(at) = reach.open(x.root)? else { return Err("it is no repository") }
+        let r = promise.known(repo.open(reach, at)?, reach, hands.exec, d.env, d.clock, hands.tell)
+        Ok((hands.dress)(sparse.desk(r, reach, d.env, d.clock)?))
+    }
+    let mut s = open()?
+    let mut r = s.r
+    let name = hex.encode(x.m.id)
+    if x.m.id.len() != r.wide { return Err("it names its objects another way") }
+    let at = write.head(s.w)?
+    if x.after.is_some() || at.id != Some(x.m.id) || wish.force {
+        if !remotes.there_is(mut r, x.m.id) {
+            if wish.no_fetch { return Err("commit {name} is not here, and was not to be fetched") }
+            let ask = |specs: List[Str]| remotes.fetch(s, hands.exec, remotes.Fetch { from: "", specs: specs, prune: None, tags: None, force: false, said: "fetch" })
+            if x.after.is_none() {
+                let _ = ask([])?
+            }
+            s = open()?
+            r = s.r
+            if !remotes.there_is(mut r, x.m.id) {
+                // no branch has it, or not in what was cut short
+                let _ = ask([name])?
+                s = open()?
+                r = s.r
+            }
+        }
+        if !remotes.there_is(mut r, x.m.id) { return Err("its remote does not have the commit {name}") }
+        let c = r.commit(x.m.id)?
+        let who = settings.person(s.settings, d.env, d.clock, "committer") ?? remotes.who(s)
+        let from = if at.branch != "" { branches.short(at.branch) } else { hex.encode(at.id ?? bytes([])) }
+        let note = "checkout: moving from {from} to {name}"
+        if let Some(after) = x.after {
+            if at.id != Some(x.m.id) || at.branch != "" { write.go(s.w, "", Some(x.m.id), at, who, note)? }
+            clones.files(reach, hands.exec, d.env, d.clock, { after with commit: x.m.id }, hands.tell)?
+        } else if ["merge", "rebase"].contains(x.how) || x.how.starts_with("!") {
+            return Err("submodule.{x.m.name}.update is {x.how}, which is for git to do")
+        } else if wish.force {
+            undo.hard(s, reach.folder(x.root), c.tree)?
+            if at.id != Some(x.m.id) || at.branch != "" { write.go(s.w, "", Some(x.m.id), at, who, note)? }
+        } else {
+            let _ = branches.switch(s, reach.folder(x.root), branches.Wish { name: name, fresh: false, from: "", loose: true, no_hooks: false })?
+        }
+        (hands.tell)("Submodule path '{under}{x.m.path}': checked out '{name}'\n")
+    }
+    if !wish.deep { return Ok(()) }
+    s = open()?
+    if !s.r.work.exists(".gitmodules") { return Ok(()) }
+    update_under(s, { hands with reach: reach }, { wish with paths: [] }, "{under}{x.m.path}/")
+}
+
+test "addresses that go on from another" {
+    for (base, url, want) in [
+        ("https://example.com/a/b.git", "../c.git", "https://example.com/a/c.git"),
+        ("https://example.com/a/b/", "./c/", "https://example.com/a/b/c"),
+        ("ann@host:b.git", "../c.git", "ann@host:c.git"),
+        ("/x/y", "../../z", "/z"),
+        ("../up", "../sub", "../sub"),
+        ("up", "../sub", "./sub"),
+    ] { assert_eq(joined(base, url), Ok(want)) }
+    assert(!is_name("../x") && !is_name("a/../b") && is_name("a/b") && !is_name("a/.git/b"))
+}
