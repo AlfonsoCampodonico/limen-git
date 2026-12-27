@@ -33,7 +33,7 @@ pub fn reset(d: stage.Desk, work: Fs, wish: Reset) -> Result[Str, Str] {
     let tree = if let Some(id) = to { (r.commit(id)?).tree } else { bytes([]) }
     match wish.how {
         "soft" => {
-            if !write.merging(d.w).is_empty() || (d.index_of()?).torn && (write.peek(d.w)?).torn() { return Err("a merge is not finished: a soft reset would leave it half done") }
+            if !write.merging(d.w).is_empty() || (index.read(d.r.git, d.r.wide, trees: false)?).torn && (write.peek(d.w)?).torn() { return Err("a merge is not finished: a soft reset would leave it half done") }
         },
         "hard" => hard(d, work, tree)?,
         _ => d.unstage([r.at.root], tree)?,
@@ -111,7 +111,7 @@ fn unsettled(path: Str) -> Str { "{path} is in conflict: put it right and add it
 
 fn hard_locked(mut s: write.Stage, d: stage.Desk, work: Fs, tree: Bytes) -> Result[(), Str] {
     let mut r = d.r
-    let known = index.read(r.git, r.wide)?
+    let known = d.index_of()?
     let mut met: Map[Str, Bool] = map()
     let (puts, drops) = d.away(mut r, known, tree, [""], mut met)?
     // what they were only matters for those that go
@@ -162,7 +162,7 @@ pub fn to_tree(d: stage.Desk, work: Fs, tree: Bytes, targets: List[Str]) -> Resu
 // Gives which of the targets matches nothing, when nothing was done, or -1.
 fn put_back(d: stage.Desk, work: Fs, tree: Bytes, of_tree: Bool, staged: Bool, targets: List[Str]) -> Result[Int, Str] {
     let mut r = d.r
-    let known = index.read(r.git, r.wide, trees: false)?
+    let known = d.index_of(trees: false)?
     if !of_tree && targets == [""] && !known.away {
         // as `git status` finds them, which takes less than the ways below
         if known.pieces.is_empty() { return Ok(0) }

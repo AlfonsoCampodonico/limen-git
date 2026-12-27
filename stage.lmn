@@ -47,6 +47,7 @@ pub fn dressed(r: repo.Repo, env: Env, all: List[config.Entry], soon: Bool = fal
 // from it.
 // `few` is for what will ask for few objects.
 pub fn desk(r: repo.Repo, reach: places.Reach, env: Env, clock: Clock, few: Bool = false) -> Result[Desk, Str] {
+    let now = clock.now_ms().value()
     let all = settings.read(r, env)?
     let r = dressed(r, env, all)
     let mut store = r.store.fork()
@@ -64,8 +65,10 @@ pub fn desk(r: repo.Repo, reach: places.Reach, env: Env, clock: Clock, few: Bool
         has: has,
         tag: "{clock.now_ns().value() % 1000000000}",
         log: if keep == "" { r.at.root != "" } else { config.yes(keep) || keep.to_lower() == "always" },
+        now: now,
+        last: write.nothing(),
     }
-    Ok(Desk { r: r, w: w, settings: all, env: env, clock: clock, now: clock.now_ms().value() })
+    Ok(Desk { r: r, w: w, settings: all, env: env, clock: clock, now: now })
 }
 
 // Whether git would run a hook that has something to do. Those that Git LFS
@@ -81,7 +84,13 @@ pub fn runs(self: Desk, hook: Str) -> Bool {
 // What `.gitattributes` says as it is on the disk.
 pub fn rules(self: Desk) -> attributes.Attributes { attributes.open(self.r, self.settings, settings.attributes(self.r, self.env, self.settings)) }
 
-pub fn index_of(self: Desk) -> Result[index.Index, Str] { index.read(self.r.git, self.r.wide) }
+// Without `trees` nothing is known of whole folders, which is faster. What is
+// read is kept for when the index is opened to write.
+pub fn index_of(self: Desk, trees: Bool = true) -> Result[index.Index, Str] {
+    let Ok(x) = write.read(self.w) else { return index.read(self.r.git, self.r.wide, trees: trees) }
+    if x.changed { return index.read(self.r.git, self.r.wide, trees: trees) }
+    Ok(index.of(x.b, x.starts, x.written, self.r.wide, if trees { x.raw } else { bytes([]) }))
+}
 
 // Gives what is in some objects, in the order they are asked for.
 pub fn reader(self: Desk) -> fn(List[Bytes]) -> Result[List[Bytes], Str] {
@@ -179,7 +188,7 @@ fn gather(self: Desk, given: List[Str], known_only: Bool) -> Result[Gathered, St
     let r = self.r
     // for files that are there and named, the others need no look
     if !known_only && let Some(g) = self.named(given)? { return Ok(g) }
-    let known = index.read(r.git, r.wide)?
+    let known = self.index_of()?
     let mut disk = changes.disk(r, known, !known_only, by_size: true)?
     // where a `.gitattributes` goes, git looks at the rest without it
     let without = disk.changed.filter(|c| c.how == "D" && c.path.ends_with(".gitattributes"))
@@ -249,7 +258,7 @@ fn named(self: Desk, given: List[Str]) -> Result[Option[Gathered], Str] {
         if path == "" || path.ends_with("/") || r.work.read_link(path).is_err() && !(r.work.info(path).map(|i| i.is_file) ?? false) { return Ok(None) }
         paths[path] = true
     }
-    let known = index.read(r.git, r.wide, trees: false)?
+    let known = self.index_of(trees: false)?
     let mut todo: List[(Str, Option[changes.Change])] = []
     for path in paths.keys() {
         if let Some(f) = known.find(path) {
@@ -368,7 +377,7 @@ pub fn away(self: Desk, mut r: repo.Repo, known: index.Index, root: Bytes, targe
 // be a file that git knows.
 pub fn unstage(self: Desk, given: List[Str], root: Bytes, strict: Bool = true) -> Result[(), Str] {
     let mut r = self.r
-    let known = index.read(r.git, r.wide)?
+    let known = self.index_of()?
     let mut met: Map[Str, Bool] = map()
     let mut targets: List[Str] = []
     for text in given { targets.push(self.inside(text)?) }

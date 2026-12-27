@@ -94,6 +94,30 @@ pub fn read(git: Fs, wide: Int, trees: Bool = true) -> Result[Index, Str] {
     Ok(Index { data: arena.forever(b), wide: wide, pieces: pieces, trees: known, written: info.modified_ms.value(), modules: modules, away: away, torn: torn })
 }
 
+// The same of entries that were read already, whose starts are known, with
+// where the last one ends.
+pub fn of(b: Bytes, starts: List[Int], written: Int, wide: Int, raw: Bytes) -> Index {
+    let mark = 40 + wide
+    let count = starts.len() - 1
+    let mut out = Index { data: arena.forever(b), wide: wide, pieces: [], trees: map(), written: written, modules: false, away: false, torn: false }
+    let mut first = 0
+    for i in 0..<count {
+        let flags = b.u16_be(starts[i] + mark).to_int()
+        if i - first >= 512 && flags & 0x3000 == 0 {
+            out.pieces.push(Piece { at: starts[first], count: i - first })
+            first = i
+        }
+        out.torn = out.torn || flags & 0x7000 != 0
+        out.away = out.away || flags & 0x8000 != 0
+        out.modules = out.modules || b.u32_be(starts[i] + 24).to_int() == 57344
+    }
+    if count > first { out.pieces.push(Piece { at: starts[first], count: count - first }) }
+    if !raw.is_empty() {
+        let _ = tree(raw, 0, raw.len(), wide, "", mut out.trees)
+    }
+    out
+}
+
 // Where an entry's path starts.
 fn path_at(at: Int, mark: Int, flags: Int) -> Int { at + mark + 2 + (flags >> 14 & 1) * 2 }
 

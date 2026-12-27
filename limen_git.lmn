@@ -61,7 +61,7 @@ fn main(root: Root) -> Result[(), Str] {
         "cherry-pick" | "revert" => pick(root.stdout, desk()?, places.reach(here, disk), rest, args[0] == "revert"),
         "rebase" => rebase(root.stdout, desk()?, places.reach(here, disk), rest),
         "commit" => commit(root.stdout, desk()?, rest),
-        "show" => show(root.stdout, stage.dressed(r, root.env, settings.read(r, root.env) ?? [], soon: true), rest),
+        "show" => show(root.stdout, stage.dressed(r, root.env, settings.read(r, root.env) ?? [], soon: !rest.contains("-s")), rest),
         "tag" => tag(root.stdout, desk()?, rest),
         "remote" => remote(root.stdout, desk()?, rest),
         "rm" => remove(root.stdout, desk()?, places.reach(here, disk), rest),
@@ -396,7 +396,7 @@ fn reset(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Re
     if let Some(first) = names.get(0) {
         // a commit first, if it is one, and files after it
         if first == "HEAD" || r.resolve(first).is_ok() {
-            if !plain && let Ok(at) = d.path_of(first) && (d.r.work.exists(at) || (d.index_of()?).find(at).is_some()) { return Err("{first} is a commit and a file: put -- after it, or before it, to say which") }
+            if !plain && let Ok(at) = d.path_of(first) && (d.r.work.exists(at) || d.r.work.read_link(at).is_ok()) { return Err("{first} is a commit and a file: put -- after it, or before it, to say which") }
             name = first
             names = names.skip(1)
         }

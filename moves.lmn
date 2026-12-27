@@ -36,7 +36,7 @@ fn beyond(work: Fs, path: Str) -> Bool { write.ends(path).any(|e| work.read_link
 // Gives what git says of each.
 pub fn remove(d: stage.Desk, work: Fs, wish: Remove) -> Result[Str, Str] {
     let mut r = d.r
-    let known = index.read(r.git, r.wide, trees: false)?
+    let known = d.index_of(trees: false)?
     let mut take: Map[(Str, Int), index.Known] = map()
     for text in wish.paths {
         let target = d.path_of(text)?
@@ -210,7 +210,7 @@ fn is_folder(work: Fs, path: Str) -> Bool { path == "" || work.read_link(path).i
 
 pub fn shift(d: stage.Desk, work: Fs, wish: Move) -> Result[Str, Str] {
     let r = d.r
-    let known = index.read(r.git, r.wide, trees: false)?
+    let known = d.index_of(trees: false)?
     let to = d.path_of(wish.to)?
     let into = is_folder(work, bare(to))
     if !into && wish.from.len() > 1 { return Err("{wish.to} is no folder, and more than one is to go there") }
