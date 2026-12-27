@@ -1,6 +1,6 @@
 [package]
 name = "limen-git"
-version = "0.6.0"
+version = "0.7.0"
 description = "Git's everyday commands, written in Limen"
 
 # What `limen run` gives the program: the folder it is started in, to read.

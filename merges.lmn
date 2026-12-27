@@ -65,9 +65,10 @@ struct Side {
 
 fn side(mut r: repo.Repo, base: Bytes, tree: Bytes) -> Result[List[changes.Change], Str] { changes.trees(mut r, base, tree) }
 
-// One side's changes with its renames, given what the other did: a file that
-// went matters when the other side did something to it.
-fn known(mut r: repo.Repo, mine: List[changes.Change], other: List[changes.Change], moves: Bool) -> Result[Side, Str] {
+// One side's changes with its renames, given its tree and what the other did: a
+// file that went matters when the other side did something to it, or has new
+// files in a folder that is all gone here.
+fn known(mut r: repo.Repo, tree: Bytes, mine: List[changes.Change], other: List[changes.Change], moves: Bool) -> Result[Side, Str] {
     let mut all = mine
     if moves {
         let mut touched: Map[Str, Bool] = map()
@@ -76,6 +77,17 @@ fn known(mut r: repo.Repo, mine: List[changes.Change], other: List[changes.Chang
             if c.how == "A" {
                 for (k, _) in write.ends(c.path) { fresh[c.path.slice(0, k)] = true }
             } else { touched[c.path] = true }
+        }
+        let mut left: Map[Str, Bool] = map()
+        for c in mine {
+            if c.how != "D" { continue }
+            for (k, _) in write.ends(c.path) {
+                let up = c.path.slice(0, k)
+                if fresh.contains(up) && !left.contains(up) { left[up] = changes.has_folder(mut r, tree, up)? }
+            }
+        }
+        for (up, is_left) in left.entries() {
+            if is_left { fresh.remove(up) }
         }
         all = renames.find(mut r, mine, false, matter: Some(|p: Str| touched.contains(p) || write.ends(p).any(|e| fresh.contains(p.slice(0, e.0)))))?
     }
@@ -92,10 +104,46 @@ fn new_of(c: changes.Change) -> Option[Kind] {
     if c.new_mode == 0 { None } else { Some(Kind { path: c.path, mode: c.new_mode, id: c.new }) }
 }
 
-// All that changed, by path.
+// What ours did to the files that theirs changed, which is all that matters
+// while none of them went from where it was in ours, and no folder went from
+// either. `None` when that is not so.
+fn few_of(mut r: repo.Repo, base: Bytes, ours: Bytes, theirs: Bytes, y: List[changes.Change]) -> Result[Option[List[changes.Change]], Str] {
+    if y.len() > 1000 { return Ok(None) }
+    let up = |p: Str| p.slice(0, p.last_index_of("/") ?? 0)
+    let paths = y.map(|c| c.path)
+    let new = y.filter(|c| c.how == "A").map(|c| up(c.path)).filter(|p| p != "").distinct()
+    let less = y.filter(|c| c.how == "D").map(|c| up(c.path)).filter(|p| p != "").distinct()
+    if !less.is_empty() {
+        let left = changes.at_paths(mut r, theirs, less)?
+        if less.any(|p| !left.contains(p)) { return Ok(None) }
+    }
+    let here = changes.at_paths(mut r, ours, paths + new)?
+    let gone = new.filter(|p| !here.contains(p))
+    if !gone.is_empty() {
+        // one that is new in theirs has nothing above it that ours lost
+        let ups = gone.flat_map(|p| write.ends(p).map(|e| p.slice(0, e.0)) + [p]).distinct()
+        let (was, now) = (changes.at_paths(mut r, base, ups)?, changes.at_paths(mut r, ours, ups)?)
+        if ups.any(|p| was.contains(p) && !now.contains(p) || now.get(p).map(|e| e.0 != 16384) ?? false) { return Ok(None) }
+    }
+    let mut out: List[changes.Change] = []
+    for c in y {
+        let Some((mode, id)) = here.get(c.path) else {
+            if c.how == "A" { continue }
+            return Ok(None)
+        }
+        if c.how == "A" || mode == 16384 { return Ok(None) }
+        if mode == c.old_mode && id == c.old { continue }
+        out.push({ c with how: if mode >> 12 == c.old_mode >> 12 { "M" } else { "T" }, new: id, new_mode: mode })
+    }
+    Ok(Some(out))
+}
+
+// All that changed on either side, by path, but for what ours alone did where
+// that is of no matter.
 fn fates(mut r: repo.Repo, base: Bytes, ours: Bytes, theirs: Bytes, moves: Bool, folders: Bool) -> Result[List[Fate], Str] {
-    let (x, y) = (side(mut r, base, ours)?, side(mut r, base, theirs)?)
-    let (a, b) = (known(mut r, x, y, moves)?, known(mut r, y, x, moves)?)
+    let y = side(mut r, base, theirs)?
+    let x = if let Some(few) = few_of(mut r, base, ours, theirs, y)? { few } else { side(mut r, base, ours)? }
+    let (a, b) = (known(mut r, ours, x, y, moves)?, known(mut r, theirs, y, x, moves)?)
     if folders {
         moved_folder(mut r, a, b, ours)?
         moved_folder(mut r, b, a, theirs)?
@@ -235,9 +283,9 @@ fn make(h: How, all: List[Fate]) -> Result[List[Made], Str] {
             continue
         }
         let m = merge.texts(three[0], three[1], three[2], all: h.names.all)
-        // where a side has it under another name, git says so
+        // where the sides have it under two names, git says so
         let (x, y) = (f.ours.map(|k| k.path) ?? f.path, f.theirs.map(|k| k.path) ?? f.path)
-        let names = if x == y && f.base.map(|k| k.path == x) ?? true { h.names } else {
+        let names = if x == y { h.names } else {
             { h.names with ours: "{h.names.ours}:{x}", theirs: "{h.names.theirs}:{y}", base: "{h.names.base}:{f.base.map(|k| k.path) ?? f.path}" }
         }
         out.push(Made { text: m.text(names), clean: m.is_clean(), binary: false })
@@ -485,14 +533,18 @@ pub fn stop(d: stage.Desk, work: Fs) -> Result[(), Str] {
     if write.merging(d.w).is_empty() { return Err("there is no merge to stop") }
     let was = write.head(d.w)?
     let Some(id) = was.id else { return Err("there is no commit to go back to") }
-    let tree = (r.commit(id)?).tree
-    let paths = (write.files(d.w, tree, d.reader())?).map(|f| f.path)
-    // attributes that only the other side has go before the files are written
-    let torn = (d.index_of()?).files().filter(|f| f.stage > 0 && f.path.ends_with(".gitattributes") && !paths.contains(f.path))
-    let rules = branches.rules_of(d, tree, paths, torn.map(|f| (f.path.slice(0, f.path.len() - 14), "")))?
-    turn.back(d.w, branches.tree_of(d, work, rules), tree)?
+    back(d, work, (r.commit(id)?).tree)?
     // git does this with a reset, and tells of that
     write.keep_head(d.w, id)?
     write.end_merge(d.w)
     write.go(d.w, was.branch, Some(id), was, settings.person(d.settings, d.env, d.clock, "committer")?, "reset: moving to HEAD")
+}
+
+// Takes the files and the index to a tree, over what is in conflict.
+pub fn back(d: stage.Desk, work: Fs, tree: Bytes) -> Result[(), Str] {
+    let paths = (write.files(d.w, tree, d.reader())?).map(|f| f.path)
+    // attributes that only the other side has go before the files are written
+    let torn = (d.index_of()?).files().filter(|f| f.stage > 0 && f.path.ends_with(".gitattributes") && !paths.contains(f.path))
+    let rules = branches.rules_of(d, tree, paths, torn.map(|f| (f.path.slice(0, f.path.len() - 14), "")))?
+    turn.back(d.w, branches.tree_of(d, work, rules), tree)
 }

@@ -85,7 +85,7 @@ def upstream():
 
 def state(d):
     out = {k: git(d, *a, ok=k != "fsck") for k, a in {"refs": ["for-each-ref"], "status": ["status", "--porcelain=v2", "--branch"], "index": ["ls-files", "-s"], "config": ["config", "--local", "--list"], "fsck": ["fsck", "--no-dangling", "--no-reflogs"]}.items()}
-    for n in ("HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "MERGE_MODE", "MERGE_MSG"):
+    for n in ("HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "REBASE_HEAD"):
         p = os.path.join(d, ".git", n)
         out[n] = open(p).read() if os.path.exists(p) else ""
     for at, _, some in os.walk(d):
@@ -116,7 +116,7 @@ def both(*a, **k):
         git(d, *a, **k)
 
 
-for key, values in {"pull.rebase": ["false", "false", "false", "true"], "pull.ff": ["only", "false", "true"], "branch.main.rebase": ["false", "true"], "merge.ff": ["false", "only"], "fetch.prune": ["true"]}.items():
+for key, values in {"pull.rebase": ["false", "false", "true", "true"], "pull.ff": ["only", "false", "true"], "branch.main.rebase": ["false", "true"], "merge.ff": ["false", "only"], "fetch.prune": ["true"]}.items():
     if rng.random() < (0.6 if key == "pull.rebase" else 0.15):
         both("config", key, rng.choice(values))
 
@@ -149,7 +149,7 @@ for n in range(rounds):
         both("config", f"branch.new{n}.merge", "refs/heads/main")
     args = []
     if rng.random() < 0.3:
-        args.append(rng.choice(["--ff-only", "--no-ff", "--ff", "--no-rebase", "--no-rebase", "--rebase"]))
+        args.append(rng.choice(["--ff-only", "--no-ff", "--ff", "--no-rebase", "--no-rebase", "--rebase", "--rebase"]))
     if rng.random() < 0.15:
         args.append(rng.choice(["--tags", "--prune", "--no-tags"]))
     if rng.random() < 0.25:
@@ -163,11 +163,7 @@ for n in range(rounds):
     said = a.stderr.decode() + a.stdout.decode()
     # what is left to git by design
     left = next((w for w in ("for git to do", "which is for git to merge", "with a message of its own") if w in said), "")
-    if "up to date" in said and "rebased and updated" in b.stderr.decode():
-        # it makes commits anew that are on top already, as when the remote
-        # went back or there are merges among them
-        left = "rebase"
-    kinds = "left to git" if left else "conflicts" if "there are conflicts" in said else "refused" if a.returncode else "merged" if "Merge made" in said else "nothing new" if "up to date" in said else "forward"
+    kinds = "left to git" if left else "conflicts" if "there are conflicts" in said else "rebased" if "rebased and updated" in said else "refused" if a.returncode else "merged" if "Merge made" in said else "nothing new" if "up to date" in said else "forward"
     x, y = state(mine), state(theirs)
     if kinds == "refused" and b.returncode:
         # git can get further before it sees that it cannot be
