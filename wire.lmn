@@ -192,6 +192,7 @@ pub fn ask(self: Line, mut to: Far, service: Str, question: Bytes, first: Bool, 
     }
     self.at.write(put, question.to_str()).map_error(|e| "{put}: {e.message()}")?
     self.at.write(got, "").map_error(|e| "{got}: {e.message()}")?
+    self.sweep(got)
     match to.way {
         Http => self.over_http(mut to, service, question.len(), first, new, put, got, more)?,
         _ => self.over_pipe(to, service, new, put, got, false)?,
@@ -201,6 +202,17 @@ pub fn ask(self: Line, mut to: Far, service: Str, question: Bytes, first: Bool, 
 
 // What there is of the answer from a place on, while `ask` waits for it.
 pub fn so_far(self: Line, at: Int) -> Bytes { self.at.read_at("limen_got_{self.tag}", at, 1 << 20) ?? bytes([]) }
+
+// Takes away what one that was killed has left, once it is a day older than
+// a file that is new.
+fn sweep(self: Line, new: Str) {
+    let Ok(now) = self.at.info(new) else { return }
+    for name in self.at.list("") ?? [] {
+        if name.starts_with("limen_") && let Ok(i) = self.at.info(name) && i.modified_ms + 86400000ms < now.modified_ms {
+            let _ = self.at.remove(name)
+        }
+    }
+}
 
 // The same with a question that is still being made: `make` gives it to what
 // it is called with a part at a time, and stops when that says no. Not over
@@ -215,6 +227,7 @@ pub fn ask_while(self: Line, to: Far, service: Str, make: fn(fn(Bytes) -> Bool) 
         }
     }
     self.at.write(got, "").map_error(|e| "{got}: {e.message()}")?
+    self.sweep(got)
     let (over, count, fault) = (shared(false), shared(0), shared(""))
     let give = |part: Bytes| {
         if over.get() || fault.get() != "" { return false }
