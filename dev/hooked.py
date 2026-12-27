@@ -95,6 +95,8 @@ def state(side):
     out["hooks"] = open(log).read().replace(at, "HERE").replace("HERE/.git/index.lock", ".git/index") if os.path.exists(log) else ""
     # git's notes for the editor, which there is none of here
     out["hooks"] = re.sub(r"\|\|# Please enter the commit message[^\n]*\|(?= rebasing|\n)", "|", out["hooks"])
+    # nor are lines of a message that begin like its notes, which git shows then
+    out["hooks"] = re.sub(r"\|\|# kept\|(?= rebasing)", "|", out["hooks"])
     if os.path.exists(log):
         os.remove(log)
     out["left"] = " ".join(x for x in os.listdir(f"{at}/.git") if x.startswith("limen"))

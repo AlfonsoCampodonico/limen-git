@@ -406,10 +406,12 @@ fn end_picks(d: stage.Desk, work: Fs, mut k: Work, orig: Bytes, all: List[repo.C
     let torn = s.joined.map(|j| j.torn) ?? []
     if let Some(j) = s.joined { turn.turn(d.w, branches.tree_of(d, work, j.rules), j.steps)? }
     write.state(d.w, "MERGE_MSG", ends_line(s.message) + hints(torn))?
-    if !(wish.no_commit && !wish.undo) && !(wish.undo && torn.is_empty() && s.why == "") { write.state(d.w, mark, "{hex.encode(s.c.id)}\n")? }
+    if !(wish.no_commit && !wish.undo) && !(wish.undo && torn.is_empty()) { write.state(d.w, mark, "{hex.encode(s.c.id)}\n")? }
     let which = "{k.r.store.brief(s.c.id)} ({title(message_of(s.c))})"
     let me = "limen-git {what(wish)}"
-    k.said.push(if s.why != "" {
+    k.said.push(if s.why != "" && wish.undo && !many {
+        "{which} is not taken back: {s.why}. What it comes to is staged: `limen-git-remote commit` tries it again, `limen-git reset --hard` gives it up."
+    } else if s.why != "" {
         "{which} is not committed: {s.why}. Use `{me} --continue` to try it again, `{me} --skip` to leave it out, or `{me} --abort` to go back."
     } else if torn.is_empty() {
         "Nothing is left of {which}, as all of it is here already. To leave it out, use `{me} --skip`; to commit it all the same, `limen-git commit --allow-empty`."

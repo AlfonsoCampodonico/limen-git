@@ -578,7 +578,7 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
     let noted = kind == ["merge"]
     let clean = |text: Str| write.tidy(if noted { text.lines().filter(|l| !l.starts_with("#")).join("\n") } else { text })
     message = write.tidy(message)
-    if clean(message) == "" { return Err("a commit needs a message: give one with -m") }
+    if clean(message) == "" && (wish.no_hooks || !self.hooked(["pre-commit"])) { return Err(no_message()) }
 
     let mut g = if wish.all { self.gather([r.at.root], true)? } else { Gathered { puts: [], drops: [], ignored: [], outside: [] } }
     let note = if picked != "" && others.is_empty() { "commit (cherry-pick): " } else { "" }
@@ -629,10 +629,13 @@ pub fn commit(self: Desk, wish: Wish) -> Result[Str, Str] {
     Ok("[{place}{if parents.is_empty() { " (root-commit)" } else { "" }} {store.brief(id)}] {message.lines().get(0) ?? ""}")
 }
 
+fn no_message() -> Str { "a commit needs a message: give one with -m" }
+
 // What the hooks before a commit make of it: its message.
 fn asked(self: Desk, wish: Wish, enough: Result[Bytes, Str], message: Str, kind: List[Str], vars: List[(Str, Str)]) -> Result[Str, Str] {
     if !wish.no_hooks && !self.hook("pre-commit", [], vars: vars)? { return Err("the hook pre-commit says no") }
     let _ = enough?
+    if message.trim() == "" { return Err(no_message()) }
     self.worded(message, kind, vars, wish.no_hooks)
 }
 

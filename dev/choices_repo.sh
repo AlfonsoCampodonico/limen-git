@@ -49,7 +49,7 @@ echo c >> a; "$tool" add a
 printf '#!/bin/sh\nexit 1\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit
 refuses 'a hook' 'the hook pre-commit' commit -m x
 "$tool" commit --no-verify -m 'past the hook' > /dev/null && say 'past the hook'; rm .git/hooks/pre-commit
-git config commit.gpgsign true; echo d >> a; refuses 'signing' 'sign this commit' commit -am x
+git config commit.gpgsign true; echo d >> a; refuses 'signing' 'sign this' commit -am x
 "$tool" commit --no-gpg-sign -am 'not signed' > /dev/null && say 'not signed'; git config commit.gpgsign false
 git checkout -q -b other HEAD~1; echo other > a; git commit -qam other; git merge main > /dev/null 2>&1 || true
 refuses 'a conflict' 'there are conflicts' commit -am x

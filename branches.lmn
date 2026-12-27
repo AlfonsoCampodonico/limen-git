@@ -175,6 +175,8 @@ pub fn switch(d: stage.Desk, work: Fs, wish: Wish) -> Result[Str, Str] {
     let left = if was.branch == "" { hex.encode(was.id ?? bytes([])) } else { short(was.branch) }
     // git tells nothing of going from a commit to that same commit
     if full != "" || was.branch != "" || id != was.id { write.go(d.w, full, id, was, who, "checkout: moving from {left} to {name}")? }
+    // what is left of a merge that is over
+    write.end_merge(d.w)
     // the way back to what no branch may have
     let mut out = if was.branch == "" && id != was.id && let Some(at) = was.id { "Previous HEAD position was {brief(mut r, at)}\n" } else { "" }
     if follow.0 != "" {
