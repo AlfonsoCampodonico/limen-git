@@ -27,6 +27,10 @@ pub struct Tree {
     // index has of it, and the other way
     pub clean: fn(Str, Bytes, Bytes) -> Result[Bytes, Str],
     pub smudge: fn(Str, Bytes) -> Result[Bytes, Str],
+    // which files are to be there, where that is only some of them
+    pub wants: Option[fn(Str) -> Bool],
+    // gets what is in some objects, where it may not be here
+    pub ready: Option[fn(List[Bytes]) -> Result[(), Str]],
 }
 
 // The way of a file from one commit to another: `None` where it is not.
@@ -129,7 +133,9 @@ pub fn steps(w: write.Where, from: Bytes, to: Bytes, read: fn(List[Bytes]) -> Re
 pub fn look(w: write.Where, t: Tree, steps: List[Step]) -> Result[Turn, Str] { look_at(write.peek(w)?, w, t, steps) }
 
 // Whether there is to be a file at the end.
-fn is_there(self: Step) -> Bool { self.torn.map(|c| c.text.is_some()) ?? self.new.is_some() }
+fn is_there(self: Step, t: Tree) -> Bool { self.torn.map(|c| c.text.is_some()) ?? (self.new.is_some() && t.has(self.path)) }
+
+fn has(self: Tree, path: Str) -> Bool { self.wants.map(|f| f(path)) ?? true }
 
 fn stays(self: Step) -> Bool { self.torn.map(|c| c.stays) ?? false }
 
@@ -178,8 +184,11 @@ fn look_at(s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -> Result
     out.changed = out.changed.sort()
     let mut met: Map[Str, Bool] = map()
     let mut folders: Map[Str, Bool] = map()
-    let near = out.steps.filter(|x| x.is_there() && !x.stays()).map(|x| x.path)
-    let sight = see(t, near)
+    // what is in the folder of a submodule is its own affair
+    let mut near = out.steps.filter(|x| x.is_there(t) && !x.stays())
+    near = near.filter(|x| !(x.torn.is_none() && x.new.map(|f| f.mode == write.module_mode()) ?? false) || !t.to.is_dir(x.path))
+    let near = near.map(|x| x.path)
+    let sight = see(t.to, near)
     for path in near {
         let clear = if !sight.is_real(path) { sight.is_free(path) } else if let Some(i) = sight.items.get(path) { !i.is_dir && going.contains(path) } else { true }
         // most have nothing there, or what goes
@@ -191,7 +200,8 @@ fn look_at(s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -> Result
 
 // Adds why a file cannot be made here.
 fn refuse(t: Tree, x: Step, mut out: Turn, forced: Bool = false) {
-    if !forced && x.is_there() && (t.here == x.path || t.here.starts_with("{x.path}/")) && x.new.map(|f| f.mode != write.module_mode()) ?? true { out.refused.push((x.path, "is to be a file, and is the folder this was started in")) }
+    if !forced && x.is_there(t) && (t.here == x.path || t.here.starts_with("{x.path}/")) && x.new.map(|f| f.mode != write.module_mode()) ?? true { out.refused.push((x.path, "is to be a file, and is the folder this was started in")) }
+    if x.torn.is_none() && !x.is_there(t) { return }
     if x.torn.is_none() && let Some(f) = x.new && f.mode >> 12 == 8 {
         let why = (t.why_not)(x.path, f.id)
         if why != "" { out.refused.push((x.path, why)) }
@@ -203,7 +213,7 @@ fn refuse(t: Tree, x: Step, mut out: Turn, forced: Bool = false) {
 // index is to have of those that were written.
 pub fn force(t: Tree, steps: List[Step]) -> Result[List[write.Put], Str] {
     fits(t, steps)?
-    pour(t, steps)
+    pour(t, steps, all: true)
 }
 
 // Whether all of them can be made as git would.
@@ -236,7 +246,7 @@ pub fn first(w: write.Where, t: Tree, steps: List[Step]) -> Result[(), Str] {
 
 fn first_locked(mut s: write.Stage, t: Tree, steps: List[Step]) -> Result[(), Str] {
     fits(t, steps)?
-    let all = steps.flat_map(|x| x.new.map(|f| [f]) ?? [])
+    let (all, away) = steps.flat_map(|x| x.new.map(|f| [f]) ?? []).partition(|f| t.has(f.path))
     let plain = all.filter(|f| f.mode >> 12 == 8).map(|f| (f.path.slice(0, f.path.last_index_of("/") ?? 0), (f, None))).sort_by(|m| m.0)
     let none = Sight { folders: map(), items: map() }
     // small pieces: what one waits for on the disk is time for another
@@ -266,6 +276,7 @@ fn first_locked(mut s: write.Stage, t: Tree, steps: List[Step]) -> Result[(), St
         }
         puts.push(write.Put { path: f.path, mode: f.mode, id: f.id, seen: write.unseen() })
     }
+    for f in away { puts.push(write.Put { path: f.path, mode: f.mode, id: f.id, seen: write.unseen() }) }
     s.change(puts, [])?
     let _ = s.tree()?
     Ok(())
@@ -294,7 +305,7 @@ fn changed_of(w: write.Where, t: Tree, all: List[write.Kept], gone: Bool = false
         let mut here: List[write.Kept] = []
         while at < all.len() && all[at].path.starts_with(up) && !all[at].path.slice(up.len(), all[at].path.len()).contains("/") {
             // a submodule's own files are its own affair
-            if all[at].mode != write.module_mode() { here.push(all[at]) } else if gone && !t.to.is_dir(all[at].path) { out.push(all[at].path) }
+            if all[at].away {} else if all[at].mode != write.module_mode() { here.push(all[at]) } else if gone && !t.to.is_dir(all[at].path) { out.push(all[at].path) }
             at = at + 1
         }
         // behind a link is another file, and what is gone has no changes
@@ -352,7 +363,7 @@ fn is_free(self: Sight, path: Str) -> Bool {
 
 // Looks at all of them a folder at a time, which takes a fraction of what
 // asking for each does.
-fn see(t: Tree, paths: List[Str]) -> Sight {
+fn see(to: Fs, paths: List[Str]) -> Sight {
     let mut out = Sight { folders: map([("", true)]), items: map() }
     // the names to look for in each folder
     let mut names: Map[Str, List[Str]] = map()
@@ -383,7 +394,7 @@ fn see(t: Tree, paths: List[Str]) -> Sight {
     while !level.is_empty() {
         let parts = group g {
             for piece in level.chunks((level.len() / 16).max(8)) {
-                g.go(|| piece.map(|up| (up, path.items(t.to, up, only: Some(names.get(up) ?? [])) ?? [])))
+                g.go(|| piece.map(|up| (up, path.items(to, up, only: Some(names.get(up) ?? [])) ?? [])))
             }
         }
         let mut next: List[Str] = []
@@ -508,32 +519,74 @@ fn back_locked(mut s: write.Stage, w: write.Where, t: Tree, tree: Bytes) -> Resu
 }
 
 fn do_it(mut s: write.Stage, t: Tree, plan: Turn) -> Result[(), Str] {
-    if plan.steps.is_empty() { return Ok(()) }
+    if plan.steps.is_empty() {
+        let _ = thin(mut s, s.w, t)?
+        return Ok(())
+    }
     let mut drops: List[Str] = []
     let mut sides: List[write.Kept] = []
     for x in plan.steps {
         if let Some(torn) = x.torn { sides = sides + torn.sides } else if x.new.is_none() { drops.push(x.path) }
     }
     s.change(pour(t, plan.steps)?, drops)?
+    let _ = thin(mut s, s.w, t)?
     if !sides.is_empty() { s.tear(sides) } else {
         let _ = s.tree()?
     }
     Ok(())
 }
 
+// Has just those files on the disk that are wanted there, and gives those that
+// stay for what was done to them: none with `all`.
+pub fn thin(mut s: write.Stage, w: write.Where, t: Tree, all: Bool = false) -> Result[List[Str], Str] {
+    if t.wants.is_none() { return Ok([]) }
+    let mut come: List[Step] = []
+    let mut go: List[write.Kept] = []
+    for k in s.below("") {
+        if k.side != 0 || k.away != t.has(k.path) { continue }
+        if k.away { come.push(Step { path: k.path, old: None, new: Some(write.File { path: k.path, mode: k.mode, id: k.id }), torn: None }) } else { go.push(k) }
+    }
+    if come.is_empty() && go.is_empty() { return Ok([]) }
+    let mut left: Map[Str, Bool] = map()
+    let found = group g {
+        for piece in if all { [] } else { go }.chunks((go.len() / 16).max(64)) { g.go(|| changed_of(w, t, piece)) }
+    }
+    for part in found {
+        for path in part? { left[path] = true }
+    }
+    // where something else has the name of a folder, they stay away
+    let sight = see(t.to, come.map(|x| x.path))
+    let come = come.filter(|x| sight.is_real(x.path) || sight.is_free(x.path))
+    fits(t, come)?
+    let gone = go.filter(|k| !left.contains(k.path)).map(|k| Step { path: k.path, old: Some(write.File { path: k.path, mode: k.mode, id: k.id }), new: None, torn: None })
+    let puts = pour(t, (come + gone).sort_by(|x| x.path))?
+    s.change(puts + gone.flat_map(|x| x.old.map(|f| [write.Put { path: f.path, mode: f.mode, id: f.id, seen: write.unseen() }]) ?? []), [])?
+    Ok(left.keys().sort())
+}
+
+// Those of some paths that are on the disk.
+pub fn found(to: Fs, paths: List[Str]) -> Map[Str, Bool] {
+    let sight = see(to, paths)
+    map(paths.filter(|p| sight.items.contains(p)).map(|p| (p, true)))
+}
+
 // Writes and removes the files, and gives what the index is to have of them.
-fn pour(t: Tree, steps: List[Step]) -> Result[List[write.Put], Str] {
+// With `all` those go too that are not wanted and are there all the same.
+fn pour(t: Tree, steps: List[Step], all: Bool = false) -> Result[List[write.Put], Str] {
     let mut make: List[(write.File, Option[Bytes])] = []
     let mut puts: List[write.Put] = []
     for x in steps {
         if let Some(torn) = x.torn {
             if !torn.stays && let Some(b) = torn.text { make.push((write.File { path: x.path, mode: torn.mode, id: bytes([]) }, Some(b))) }
-        } else if let Some(f) = x.new { make.push((f, None)) }
+        } else if let Some(f) = x.new {
+            if t.has(f.path) { make.push((f, None)) } else { puts.push(write.Put { path: f.path, mode: f.mode, id: f.id, seen: write.unseen() }) }
+        }
     }
-    let mut sight = see(t, steps.map(|x| x.path))
+    if let Some(ready) = t.ready { ready(make.filter(|m| m.1.is_none() && m.0.mode != write.module_mode()).map(|m| m.0.id))? }
+    let mut sight = see(t.to, steps.map(|x| x.path))
     let mut gone: List[Str] = []
     for x in steps {
-        if x.stays() || x.is_there() || x.old.is_none() || !sight.is_real(x.path) { continue }
+        if x.stays() || x.is_there(t) || x.old.is_none() && !(all && x.torn.is_none() && x.new.is_some()) || !sight.is_real(x.path) { continue }
         if x.old.map(|f| f.mode == write.module_mode()) ?? false {
             // a submodule is an empty folder until it is fetched
             let _ = t.to.remove(x.path)
@@ -554,7 +607,7 @@ fn pour(t: Tree, steps: List[Step]) -> Result[List[write.Put], Str] {
             last = up
             write.tidy_folders(t.to, path, if path.starts_with("{t.here}/") { t.here } else { "" })
         }
-        if !make.is_empty() { sight = see(t, make.map(|m| m.0.path)) }
+        if !make.is_empty() { sight = see(t.to, make.map(|m| m.0.path)) }
     }
     let mut folders = make_folders(t, make.map(|m| m.0.path), sight)
     for (f, _) in make {

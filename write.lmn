@@ -29,6 +29,15 @@ pub struct Where {
     pub now: Int,
     // the index as it was last read, so that it need not be read again
     pub last: Last,
+    // where only some of the files are to be in the worktree
+    pub sparse: Option[Sparse],
+}
+
+// Which files are to be in a worktree that has only some of them.
+pub struct Sparse {
+    pub wants: fn(Str) -> Bool,
+    // those of some paths that are on the disk all the same
+    pub there: fn(List[Str]) -> Map[Str, Bool],
 }
 
 // Something to remember one reading of an index in.
@@ -150,7 +159,7 @@ fn unlock(fs: Fs, path: Str) {
 // The index while it is locked: `open` it, change it, and `save` or `abandon`
 // it, or git will find it locked.
 pub struct Stage {
-    w: Where,
+    pub w: Where,
     version: Int,
     // the entries as versions 2 and 3 have them, after 12 bytes for the start
     // of the file
@@ -193,6 +202,9 @@ pub fn unseen() -> Seen { Seen { size: 0, modified_ms: 0, fresh: true } }
 fn count(self: Stage) -> Int { self.starts.len() - 1 }
 
 fn flags(self: Stage, i: Int) -> Int { self.b.u16_be(self.starts[i] + 40 + self.w.wide).to_int() }
+
+// Not in the worktree, which has only some of the files.
+fn is_away(self: Stage, i: Int) -> Bool { self.flags(i) & 0x4000 != 0 && self.b.u16_be(self.starts[i] + 42 + self.w.wide).to_int() & 0x4000 != 0 }
 
 fn stage_of(self: Stage, i: Int) -> Int { self.flags(i) >> 12 & 3 }
 
@@ -243,6 +255,8 @@ pub struct Kept {
     // how it was on the disk; a size of 0 means that is not known
     pub size: Int,
     pub modified_ms: Int,
+    // it is not to be on the disk, and is not
+    pub away: Bool,
 }
 
 fn kept(self: Stage, i: Int) -> Kept {
@@ -254,6 +268,7 @@ fn kept(self: Stage, i: Int) -> Kept {
         side: self.stage_of(i),
         size: self.b.u32_be(from + 36).to_int(),
         modified_ms: self.b.u32_be(from + 8).to_int() * 1000 + self.b.u32_be(from + 12).to_int() / 1000000,
+        away: self.is_away(i),
     }
 }
 
@@ -298,7 +313,7 @@ pub fn tear(mut self: Stage, sides: List[Kept]) {
     for s in sides.sort_by(|s| (s.path, s.side)) {
         self.leave(s.path, mut out)
         self.spoil(s.path)
-        let mut e = entry(self.w, Put { path: s.path, mode: s.mode, id: s.id, seen: unseen() })
+        let mut e = entry(self.w, Put { path: s.path, mode: s.mode, id: s.id, seen: unseen() }, false)
         let at = 40 + self.w.wide
         e[at] = e[at] | s.side << 4
         new.push((self.first(s.path), e))
@@ -402,6 +417,7 @@ fn parse(w: Where, b: Bytes, end: Int, written: Int) -> Result[Read, Str] {
     if at > most { return Err(bad) }
     starts.push(at)
     s.starts = starts
+    if let Some(only) = w.sparse { present(only, wide, mut s, mut e) }
     if s.version != 4 { i = at }
     s.b = e
     while i + 8 <= end {
@@ -418,6 +434,28 @@ fn parse(w: Where, b: Bytes, end: Int, written: Int) -> Result[Read, Str] {
         i = i + size
     }
     Ok(s)
+}
+
+// Those that are not to be on the disk and are there count as any other, as
+// they do in git: someone put them there.
+fn present(only: Sparse, wide: Int, mut s: Read, mut e: Bytes) {
+    let mut paths: List[Str] = []
+    let mut places: List[Int] = []
+    for i in 0..<s.starts.len() - 1 {
+        let at = s.starts[i] + 40 + wide
+        let flags = e.u16_be(at).to_int()
+        if flags & 0x4000 == 0 || e[at + 2] & 0x40 == 0 { continue }
+        paths.push(e.slice(at + 4, if flags & 0xfff < 0xfff { at + 4 + (flags & 0xfff) } else { zero(e, at + 4) }).to_str())
+        places.push(at + 2)
+    }
+    if paths.is_empty() { return }
+    let there = (only.there)(paths)
+    for (k, path) in paths.with_index() {
+        if there.contains(path) {
+            e[places[k]] = e[places[k]] & 0xbf
+            s.changed = true
+        }
+    }
 }
 
 // The entries of version 4, which leave out what a path shares with the one
@@ -552,7 +590,9 @@ pub fn change(mut self: Stage, puts: List[Put], drops: List[Str]) -> Result[(), 
             let at = self.first(up)
             if at < self.count() && self.path_of(at) == up && self.stage_of(at) == 0 { out[at] = true }
         }
-        added.push((k, entry(self.w, p)))
+        // what was not taken from the disk need not be there
+        let away = p.seen.modified_ms == 0 && !(self.w.sparse.map(|s| (s.wants)(p.path)) ?? true)
+        added.push((k, entry(self.w, p, away)))
     }
     self.splice(out.keys().sort(), added)
     Ok(())
@@ -646,7 +686,7 @@ fn known(self: Stage) -> Map[Str, (Int, Bytes)] {
     trees
 }
 
-fn entry(w: Where, p: Put) -> Bytes {
+fn entry(w: Where, p: Put, away: Bool) -> Bytes {
     let mut b = bytes_of(0, 40)
     let when = p.seen.modified_ms
     if when > 0 {
@@ -658,8 +698,12 @@ fn entry(w: Where, p: Put) -> Bytes {
     if !p.seen.fresh { b.put_u32_be(36, p.seen.size.to_uint32()) }
     b.push_all(p.id)
     let size = p.path.len().min(0xfff)
-    b.push(size >> 8)
+    b.push(size >> 8 | if away { 0x40 } else { 0 })
     b.push(size & 255)
+    if away {
+        b.push(0x40)
+        b.push(0)
+    }
     b.push_all(p.path.to_bytes())
     b.push_all(bytes_of(0, 8 - b.len() % 8))
     b
@@ -677,12 +721,23 @@ fn text(mut self: Stage) -> Bytes {
     } else {
         let _ = self.write_trees(mut trees, self.known(), "", "", 0)
     }
+    // the third version is the second with more to say of some files
+    let mut version = self.version
+    if version == 3 || version == 2 && self.w.sparse.is_some() {
+        version = 2
+        for i in 0..<count {
+            if self.flags(i) & 0x4000 != 0 {
+                version = 3
+                break
+            }
+        }
+    }
     let mut b = if self.version == 4 { self.shortened() } else { self.b }
     // so that nobody else has them, and they need not be copied
     self.b = bytes([])
     if self.version != 4 { b.truncate(end) }
     b.put_u32_be(0, 0x44495243.to_uint32())
-    b.put_u32_be(4, self.version.to_uint32())
+    b.put_u32_be(4, version.to_uint32())
     b.put_u32_be(8, count.to_uint32())
     if !trees.is_empty() {
         b.push_all("TREE".to_bytes())
@@ -933,22 +988,28 @@ pub fn value(w: Where, name: Str) -> Result[Option[Bytes], Str] {
 }
 
 // Keeps a commit that nothing leads to yet.
-pub fn commit_object(w: Where, tree: Bytes, parents: List[Bytes], author: Person, committer: Person, message: Str) -> Result[Bytes, Str] {
+// `sign` gives a signature for the commit, where there is to be one.
+pub fn commit_object(w: Where, tree: Bytes, parents: List[Bytes], author: Person, committer: Person, message: Str, sign: Option[fn(Bytes) -> Result[Str, Str]] = None) -> Result[Bytes, Str] {
     if message.contains(bytes([0]).to_str()) { return Err("a message cannot have a zero byte in it") }
     for p in [author, committer] {
         if bare(p.name) == "" { return Err("a commit needs the name of who makes it") }
     }
     let mut text = "tree {hex.encode(tree)}\n"
     for p in parents { text = text + "parent {hex.encode(p)}\n" }
-    text = text + "author {author.line()}\ncommitter {committer.line()}\n\n{message}"
+    text = text + "author {author.line()}\ncommitter {committer.line()}\n"
+    if let Some(f) = sign {
+        let by = f("{text}\n{message}".to_bytes())?
+        text = "{text}gpgsig{if w.wide == 32 { "-sha256" } else { "" }} {by.trim().replace("\n", "\n ")}\n"
+    }
+    text = "{text}\n{message}"
     object(w, "commit", text.to_bytes())
 }
 
 // Keeps a commit and moves the branch to it, or HEAD when it is on none.
 // `was` is what `head` gave when the work began: when the branch is somewhere
 // else by now nothing is moved. To replace the last commit give its parents.
-pub fn commit(w: Where, tree: Bytes, parents: List[Bytes], author: Person, committer: Person, message: Str, was: Head, note: Str = "") -> Result[Bytes, Str] {
-    let id = commit_object(w, tree, parents, author, committer, message)?
+pub fn commit(w: Where, tree: Bytes, parents: List[Bytes], author: Person, committer: Person, message: Str, was: Head, note: Str = "", sign: Option[fn(Bytes) -> Result[Str, Str]] = None) -> Result[Bytes, Str] {
+    let id = commit_object(w, tree, parents, author, committer, message, sign: sign)?
     let what = if was.id.is_none() { "commit (initial)" } else if parents.get(0) != was.id { "commit (amend)" } else { "commit" }
     let what = if parents.len() > 1 && what == "commit" { "commit (merge)" } else { what }
     let note = if note != "" { note } else { "{what}: {message.lines().get(0) ?? ""}" }
@@ -1279,7 +1340,7 @@ pub fn rename_branch(w: Where, old: Str, new: Str, who: Person) -> Result[(), St
     for name in w.shared.list("worktrees") ?? [] { all.push(w.shared.under("worktrees/{name}")) }
     for git in all {
         if (git.read("HEAD") ?? "").trim() == "ref: {from}" {
-            let there = { w with git: git, last: nothing() }
+            let there = { w with git: git, last: nothing(), sparse: None }
             // as git tells it: gone from the one, and back at the other
             add_log(there, git, "HEAD", Some(id), bytes_of(0, w.wide), who, note)?
             go(there, to, Some(id), Head { branch: from, id: None }, who, note)?
@@ -1540,6 +1601,8 @@ pub struct Plan {
     // a file as it is to be on the disk, from its path and its object
     pub smudge: fn(Str, Bytes) -> Result[Bytes, Str],
     pub who: Person,
+    // files of its own git data that the one it is made from has as well
+    pub own: List[(Str, Str)],
 }
 
 // Makes a worktree, or nothing at all.
@@ -1607,6 +1670,11 @@ fn fill_tree(w: Where, p: Plan, read: fn(List[Bytes]) -> Result[List[Bytes], Str
     told(git.write("commondir", "../..\n"), "commondir")?
     told(git.write("HEAD", if p.branch == "" { "{hex.encode(p.commit)}\n" } else { "ref: refs/heads/{p.branch}\n" }), "HEAD")?
     told(p.to.write(".git", "gitdir: {p.shared_path}/{own}\n"), "{p.path}/.git")?
+    for (name, text) in p.own {
+        make_folders(git, name)?
+        told(git.write(name, text), name)?
+    }
+    let has = |f: File| w.sparse.map(|s| (s.wants)(f.path)) ?? true
     // where `A` and `a` are one, only one of two such files could be there
     if p.to.exists(".GIT") {
         let mut seen: Map[Str, Str] = map()
@@ -1618,6 +1686,7 @@ fn fill_tree(w: Where, p: Plan, read: fn(List[Bytes]) -> Result[List[Bytes], Str
     }
     let mut last = ""
     for f in p.files {
+        if !has(f) { continue }
         let up = f.path.slice(0, (f.path.last_index_of("/") ?? -1) + 1)
         if up != last { make_folders(p.to, f.path)? }
         last = up
@@ -1625,17 +1694,17 @@ fn fill_tree(w: Where, p: Plan, read: fn(List[Bytes]) -> Result[List[Bytes], Str
         if f.mode == module_mode() { make_folders(p.to, "{f.path}/x")? }
     }
     let done = group g {
-        for piece in p.files.filter(|f| f.mode >> 12 == 8).chunks(256) { g.go(|| fill(p, piece, read)) }
+        for piece in p.files.filter(|f| f.mode >> 12 == 8 && has(f)).chunks(256) { g.go(|| fill(p, piece, read)) }
     }
     let mut puts: List[Put] = []
     for part in done { puts = puts + part? }
     // after the files, so that none is written through one
-    let links = p.files.filter(|f| f.mode == link_mode())
+    let links = p.files.filter(|f| f.mode == link_mode() && has(f))
     if let Some(link) = p.link && !links.is_empty() {
         for (k, to) in (read(links.map(|f| f.id))?).with_index() { link(p.to, links[k].path, to.to_str())? }
     }
     for f in p.files {
-        if f.mode >> 12 != 8 { puts.push(Put { path: f.path, mode: f.mode, id: f.id, seen: unseen() }) }
+        if f.mode >> 12 != 8 || !has(f) { puts.push(Put { path: f.path, mode: f.mode, id: f.id, seen: unseen() }) }
     }
     let there = { w with git: git, last: nothing() }
     let mut s = open(there)?
@@ -1681,7 +1750,7 @@ pub fn remove_tree(w: Where, to: Fs, locked_too: Bool = false) -> Result[(), Str
     if !locked_too && let Ok(why) = w.shared.read("{own}/locked") { return Err("this worktree is locked{if why.trim() == "" { "" } else { ": {why.trim()}" }}") }
     // Limen before 0.9.23 does not remove links that lead out, so those go
     // first: when they cannot, everything is as it was
-    let files = peek({ w with git: w.shared.under(own), last: nothing() }).map(|s| s.below("")) ?? []
+    let files = peek({ w with git: w.shared.under(own), last: nothing(), sparse: None }).map(|s| s.below("")) ?? []
     for f in files {
         if f.mode == link_mode() && to.read_link(f.path).is_ok() && to.full_path(f.path).is_err() { told(to.remove(f.path), f.path)? }
     }
@@ -1772,7 +1841,7 @@ fn place(fs: Fs) -> Where {
         let _ = fs.make_dir(d)
     }
     let _ = fs.write("HEAD", "ref: refs/heads/main\n")
-    Where { git: fs, shared: fs, wide: 20, has: |_| false, tag: "t", log: true, now: 0, last: nothing() }
+    Where { git: fs, shared: fs, wide: 20, has: |_| false, tag: "t", log: true, now: 0, last: nothing(), sparse: None }
 }
 
 fn someone() -> Person { Person { name: "A U Thor", mail: "a@example.com", at: 1700000000, zone: -210 } }

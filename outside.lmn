@@ -1,0 +1,74 @@
+// The programs that git starts at a commit: hooks, and gpg or ssh-keygen to
+// sign. Only limen-git-remote may, so only it gives its desk one of these.
+use config
+use hooks
+use remotes
+use settings
+use stage
+use wire
+use write
+
+// `disk` is all of the disk, to see whether a hook is there. What a hook
+// prints goes to `tell`.
+pub fn of(d: stage.Desk, exec: Exec, disk: Fs, tell: fn(Str)) -> stage.Outside {
+    let line = remotes.line_to(d, exec)
+    stage.Outside {
+        has: |name| {
+            let path = hooks.path_of(d, name)
+            path.starts_with("/") && disk.exists(path.slice(1, path.len()))
+        },
+        hook: |name, args, text, vars| {
+            let done = hooks.run(d, line, name, args, text, vars)?
+            if done.stdout != "" { tell(done.stdout) }
+            Ok(done.code == 0)
+        },
+        sign: |key, who, text| sign(d, line, key, who, text),
+    }
+}
+
+// The signature of a text, by a key, or with "" by the one that `who` has.
+fn sign(d: stage.Desk, line: wire.Line, key: Str, who: Str, text: Bytes) -> Result[Str, Str] {
+    let kind = config.get(d.settings, "gpg", "", "format").to_lower()
+    let kind = if kind == "" { "openpgp" } else { kind }
+    if !["openpgp", "x509", "ssh"].contains(kind) { return Err("gpg.format is `{kind}`, which git does not know") }
+    let own = config.get(d.settings, "gpg", kind, "program")
+    let set = if own == "" && kind == "openpgp" { config.get(d.settings, "gpg", "", "program") } else { own }
+    let home = d.env.get("HOME") ?? ""
+    let program = if set != "" { settings.at_home(set, home) } else if kind == "openpgp" { "gpg" } else if kind == "x509" { "gpgsm" } else { "ssh-keygen" }
+    let put = "limen_sign_{d.w.tag}"
+    defer {
+        for name in [put, "{put}.sig", "{put}.key"] {
+            if line.at.exists(name) {
+                let _ = line.at.remove(name)
+            }
+        }
+    }
+    write.told(line.at.write(put, text.to_str()), put)?
+    let path = "{line.path}/{put}"
+    if kind != "ssh" {
+        let done = line.run(wire.finds() + "exec \"$1\" --status-fd=2 -bsau \"$2\" < \"$3\"", [program, if key == "" { who } else { key }, path])?
+        if done.code != 0 || !"\n{done.stderr}".contains("\n[GNUPG:] SIG_CREATED ") { return Err("{program} did not sign it:\n{plain(done.stderr)}") }
+        return Ok(done.stdout.replace("\r", ""))
+    }
+    let mut key = key
+    if key == "" {
+        let ask = config.get(d.settings, "gpg", "ssh", "defaultkeycommand")
+        if ask == "" { return Err("user.signingKey or gpg.ssh.defaultKeyCommand has to be set to sign with ssh") }
+        let done = line.run(wire.finds() + ask, [])?
+        key = done.stdout.lines().find(|l| l.starts_with("ssh-") || l.starts_with("key::")) ?? ""
+        if done.code != 0 || key == "" { return Err("gpg.ssh.defaultKeyCommand gave no key: {plain(done.stderr)}") }
+    }
+    // the key itself, and an agent that has the rest of it
+    let mut more: List[Str] = []
+    if key.starts_with("ssh-") || key.starts_with("key::") {
+        write.told(line.at.write("{put}.key", "{if key.starts_with("key::") { key.slice(5, key.len()) } else { key }}\n"), put)?
+        key = "{path}.key"
+        more = ["-U"]
+    } else { key = settings.at_home(key, home) }
+    let done = line.run(wire.finds() + "p=$1; shift; exec \"$p\" -Y sign -n git -f \"$@\" >&2", [program, key] + more + [path])?
+    if done.code != 0 { return Err("{program} did not sign it:\n{plain(done.stderr)}") }
+    Ok((write.told(line.at.read("{put}.sig"), "{put}.sig")?).replace("\r", ""))
+}
+
+// What a program said, without what gpg says for others to read.
+fn plain(text: Str) -> Str { wire.plain(text.lines().filter(|l| !l.starts_with("[GNUPG:] ")).join("\n").to_bytes()).trim() }

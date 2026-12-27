@@ -15,6 +15,8 @@ pub struct Repo {
     pub wide: Int,
     // whether to look at which files can be run
     pub modes: Bool,
+    // whether the worktree has only some of the files
+    pub sparse: Bool,
     // a file of the disk as git would keep it: its path, what is in it, and
     // the object the index has of it, or none
     pub keeps: fn(Str, Bytes, Bytes) -> Bytes,
@@ -47,7 +49,7 @@ pub fn open(reach: places.Reach, at: places.Places) -> Result[Repo, Str] {
     if config.get(at.config, "extensions", "", "refstorage").to_lower() == "reftable" { return Err("this repository keeps its branches in a reftable, which is not read yet") }
     if at.shared.exists("objects/info/alternates") { return Err("this repository borrows objects from another one, which is not read yet") }
     let wide = if config.get(at.config, "extensions", "", "objectformat").to_lower() == "sha256" { 32 } else { 20 }
-    Ok(Repo { work: at.work, git: at.git, at: at, reach: reach, store: store.open(at.shared, wide), wide: wide, modes: config.get(at.config, "core", "", "filemode").to_lower() != "false", keeps: |_, b, _| b, shows: |_| 2, dress: |r| r, ahead: Ahead { asked: 0, hits: 0, pack: -1, starts: bytes([]), got: map(), size: 256, wait: 40 } })
+    Ok(Repo { work: at.work, git: at.git, at: at, reach: reach, store: { store.open(at.shared, wide) with less: at.config.any(|e| e.section == "extensions" && e.key == "partialclone" || e.section == "remote" && e.key == "promisor" && config.yes(e.value)) }, wide: wide, modes: config.get(at.config, "core", "", "filemode").to_lower() != "false", sparse: config.yes(config.get(at.config, "core", "", "sparsecheckout")), keeps: |_, b, _| b, shows: |_| 2, dress: |r| r, ahead: Ahead { asked: 0, hits: 0, pack: -1, starts: bytes([]), got: map(), size: 256, wait: 40 } })
 }
 
 // The same repository for another task.

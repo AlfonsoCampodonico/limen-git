@@ -172,6 +172,8 @@ limen-git-remote pull [REMOTE [REFSPEC...]] [--ff-only | --no-ff | --ff] [--reba
 limen-git-remote fetch [--all | REMOTE [REFSPEC...]] [--prune] [--tags | --no-tags] [--force]
 limen-git-remote push [-u] [REMOTE [REFSPEC...]] [--force | --force-with-lease[=REF[:ID]]]
                       [--delete] [--all] [--tags] [--follow-tags] [--no-verify] [--dry-run]
+limen-git-remote commit | merge | cherry-pick | revert | rebase | tag
+                      # as above, with your hooks, and -S or --gpg-sign[=KEY]; tag -s or -u KEY
 ```
 
 Files that moved are shown as such, as git does; `--no-renames` leaves that
@@ -205,7 +207,9 @@ to the network. It may start others and reach any address, and does this with it
 - **https** goes through `curl`, with the certificates it trusts. A login comes
   from the helper that git is set up to ask (`credential.helper`: the keychain
   of a Mac, `gh`), or from `.netrc`. It goes from the helper to `curl` alone and
-  is in no file or argument. It cannot ask for a password in the terminal.
+  is in no file or argument. When no helper knows one, it asks in the terminal,
+  or has the program in `GIT_ASKPASS`, `core.askPass` or `SSH_ASKPASS` ask, and
+  tells the helpers once the login has worked.
   `http.sslVerify = false` is refused.
 - **ssh** is `ssh`, or what `GIT_SSH_COMMAND` or `core.sshCommand` say, with
   your keys and agent. A command takes two connections, so a key that has to be
@@ -233,9 +237,48 @@ refused.
 sides went different ways. When the other side was rewritten since the last
 fetch, a rebase leaves out what it no longer has, as git does.
 
-It leaves to git: repositories cloned without some of their objects or that are
-mirrors, submodules along with their repository, signed pushes, refspecs that
-leave refs out (`^`), making a clone shorter or longer later on, and `git://`.
+It leaves to git: mirrors, fetching in submodules along with their repository,
+signed pushes, refspecs that leave refs out (`^`), making a clone shorter or
+longer later on, and `git://`.
+
+### Clones without all objects
+
+`clone --filter=blob:none` leaves out what is in the files until it is needed,
+`--filter=blob:limit=SIZE` only big ones, and `--filter=tree:DEPTH` folders too.
+`limen-git-remote` does every command of `limen-git`, and in such a clone it gets
+what is missing from the remote, for many files at once: `limen-git-remote log
+-p` or `switch`. `limen-git` itself cannot, and says which command could.
+
+### Submodules
+
+`clone --recurse-submodules` has the submodules be there too, and theirs, and
+`submodule init` and `submodule update [--init] [--recursive] [--force]` do so
+later. Eight are cloned at a time. What is in `.gitmodules` comes from whoever
+made the repository, so no name may lead out of `.git/modules`, no path may go
+through a link, and an address that is a folder of this disk is only taken with
+`protocol.file.allow = always`, as in git. Adding one, `submodule foreach`,
+`sync` and `deinit`, and updating by a merge or a rebase, are left to git.
+
+## Hooks and signing
+
+`limen-git` starts no other program, so where git would run a hook or sign a
+commit, it says so and stops, unless told `--no-verify` or `--no-gpg-sign`.
+`limen-git-remote` has the same commands, and there hooks run and commits are
+signed as with git:
+
+- `pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`,
+  `pre-merge-commit`, `post-merge`, `pre-rebase`, `post-checkout` and
+  `post-rewrite`, from `core.hooksPath` or `.git/hooks`. They are called as git
+  calls them, may stage files and change the message, and can say no.
+  `--no-verify` skips the ones it skips in git, not all of them. What a hook
+  prints is shown once it is done. `reference-transaction` and
+  `post-index-change` are not run.
+- `commit.gpgSign`, `tag.gpgSign`, `-S` and `tag -s` sign with `gpg`, `gpgsm` or
+  `ssh-keygen`, as `gpg.format`, `gpg.program` and `user.signingKey` say.
+
+Hooks and `gpg` get `PATH`, `HOME` and the other variables named in
+`dev/build.sh`, not all that your shell has. Commits that are picked or rebased
+are written one by one when there are hooks to see them, and at once otherwise.
 
 ## Beside git
 
@@ -258,7 +301,7 @@ the place of a folder it needs. `reset --keep` and `--merge`, `stash -a`, `-S`,
 lost, and `clean` takes `-f` unless `clean.requireForce` says otherwise. They
 go by paths and folders, not by patterns such as `*.o`. Where a file is gone
 halfway, `mv` puts back what it moved. Left to git are submodules, files added
-with `add -N` in `mv`, `clean -i` and `-e`, tags that are signed, `tag` in
+with `add -N` in `mv`, `clean -i` and `-e`, `tag` in
 another order than by name, and `show` of ranges or of some files only.
 
 `merge` puts files together line by line as git does, follows files that one
@@ -283,11 +326,20 @@ or a strategy, and what is left to it in a merge.
 Some of what git does at a commit is not done here. Rather than leave it out
 unsaid, it refuses and says so:
 
-- Hooks, unless `--no-verify`, and signing, unless `--no-gpg-sign`.
+- Hooks, unless `--no-verify`, and signing, unless `--no-gpg-sign`:
+  `limen-git-remote` does both.
 - Files that go through a filter other than Git LFS or are kept in another
   encoding, and files in Git LFS that are not here yet: `git lfs fetch` gets
   them.
-- Split and sparse indexes, sparse worktrees, and branches in a reftable.
+- Split and sparse indexes, and branches in a reftable.
+
+`sparse-checkout set`, `add`, `list`, `reapply`, `init` and `disable` have only some
+folders of a repository on the disk, or with `--no-cone` what patterns say, and
+`clone --sparse` begins with the files of the first folder. All commands keep to
+it as git's do: files outside stay out unless a conflict needs them, are left
+alone by `add`, `rm` and `mv` unless `--sparse` is given, and changed ones stay
+where they are. An index that has whole folders in one entry (`index.sparse`) is
+refused.
 
 Line ends and `$Id$` are changed on the way in and out as `.gitattributes`,
 `core.autocrlf` and `core.eol` say, in `status`, `diff` and `blame` too. Files
@@ -333,13 +385,23 @@ held against git's as well. Where git loses its place, because a file of yours
 is in the way halfway through several commits, limen-git either sees that before
 it begins or does not need to touch that file.
 
+`dev/hooked.py` commits, merges, picks and rebases with hooks that change the
+message, stage files or say no, and with signatures. What each hook was told and
+found has to be the same.
+
 `dev/remotes.py` and `dev/pushes.py` do the same to a repository and its
 remote, with changes on both sides, over a folder or a made-up ssh, and
 `dev/clones.py` makes clones of random repositories, and `dev/pulls.py` pulls
 into two that have changes of their own, with the settings of a person changed
 at random. `dev/clone_cases.py` tries hooks, Git LFS and repositories that mean harm, and
+`dev/push_all.py` pushes thousands of objects, packed in different ways.
 `dev/over_http.py` tries logins, wrong ones and addresses that send on to
 others with a server of its own.
+
+`dev/sparse.py` has worktrees with some of the files go through random steps,
+and `dev/partial.py` clones that were made without some objects.
+`dev/submodules.py` goes through what can be done with submodules, and tries
+some that mean harm.
 
 What it does not do:
 
@@ -354,7 +416,7 @@ What it does not do:
 
 | File | |
 |---|---|
-| `limen_git.lmn`, `blames.lmn` | the commands, and how work is shared out |
+| `limen_git.lmn`, `commands.lmn`, `blames.lmn` | the commands, and how work is shared out |
 | `store.lmn`, `inflate.lmn` | objects, packs and their compression |
 | `places.lmn`, `config.lmn` | where the git data is, and the worktrees |
 | `repo.lmn` | refs, commits and the walk through them |
@@ -371,7 +433,10 @@ What it does not do:
 | `limen_git_remote.lmn`, `remotes.lmn`, `push.lmn` | `fetch` and `push` |
 | `refspecs.lmn` | how settings write what a remote has and where it is |
 | `clones.lmn`, `pulls.lmn` | `clone` and `pull` |
-| `hooks.lmn` | hooks, and asking Git LFS for files |
+| `modules.lmn`, `promise.lmn` | submodules, and objects that a clone was made without |
+| `sparse.lmn` | worktrees with only some of the files |
+| `asks.lmn` | the commands that make commits and tags, for both programs |
+| `hooks.lmn`, `outside.lmn` | hooks, signing, and asking Git LFS for files |
 | `wire.lmn` | what is said to a remote, over https, ssh or a folder |
 | `packs.lmn` | packs looked through and put together |
 | `settings.lmn`, `attributes.lmn` | who you are, and what is to be done to a file |

@@ -23,6 +23,19 @@ pub struct How {
     pub merges: Bool,
 }
 
+// Has the files that some commits changed be here before they are shown, where
+// a clone was made without them.
+pub fn ready(mut r: repo.Repo, all: List[repo.Commit], how: How) -> Result[(), Str] {
+    if !r.store.less { return Ok(()) }
+    let mut some: List[changes.Change] = []
+    for c in all {
+        if c.parents.len() > 1 && !how.merges { continue }
+        let before = if c.parents.is_empty() { bytes([]) } else { (r.commit(c.parents[0])?).tree }
+        some = some + changes.trees(mut r, before, c.tree)?
+    }
+    changes.ready(mut r, some, false)
+}
+
 // Commits one after another. `first` says that nothing was printed before.
 pub fn commits(shared: repo.Repo, all: List[repo.Commit], how: How, first: Bool) -> Result[Bytes, Str] {
     let mut r = shared.fork()

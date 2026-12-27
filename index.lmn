@@ -36,6 +36,8 @@ pub struct Known {
     pub stage: Int,
     // told not to look at it
     pub away: Bool,
+    // and it is not to be on the disk, which has only some of the files
+    pub skipped: Bool,
     // only said to be coming, with `git add -N`
     pub coming: Bool,
 }
@@ -175,6 +177,7 @@ pub fn entry(self: Index, at: Int) -> (Known, Int) {
         modified: self.modified(at),
         stage: flags >> 12 & 3,
         away: (flags & 0x8000 | more & 0x4000) != 0,
+        skipped: more & 0x4000 != 0,
         coming: more & 0x2000 != 0,
     }
     (known, after(b, at, mark, flags))

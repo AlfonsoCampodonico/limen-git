@@ -314,7 +314,7 @@ pub fn names(kind: Int, id: Bytes, b: Bytes, wide: Int, ends: Map[Bytes, Bool], 
 
 // Keeps a pack that was looked through: few objects each in a file of its own,
 // as git does, and more with an index beside them.
-pub fn keep(t: Taken, w: write.Where) -> Result[(), Str] {
+pub fn keep(t: Taken, w: write.Where, promised: Bool = false) -> Result[(), Str] {
     if t.few.len() == t.ids.len() {
         // what is named by others goes first
         for kind in [3, 2, 1, 4] {
@@ -329,6 +329,8 @@ pub fn keep(t: Taken, w: write.Where) -> Result[(), Str] {
     let name = "objects/pack/pack-{hex.encode(t.pack.slice(t.pack.len() - t.wide, t.pack.len()))}"
     // the pack first: git looks for the index
     write.beside(w, "{name}.pack", t.pack)?
+    // what it needs and is not here, the remote has
+    if promised { write.beside(w, "{name}.promisor", bytes([]))? }
     write.beside(w, "{name}.idx", t.index())
 }
 
@@ -616,7 +618,7 @@ test "a change that makes one of the other" {
 
 test "a pack made and taken" (fs: virtual Fs) {
     let _ = fs.make_dir("objects")
-    let w = write.Where { git: fs, shared: fs, wide: 20, has: |_| false, tag: "t", log: false, now: 0, last: write.nothing() }
+    let w = write.Where { git: fs, shared: fs, wide: 20, has: |_| false, tag: "t", log: false, now: 0, last: write.nothing(), sparse: None }
     let text = (0..<500).map(|i| "line {i}\n").join("")
     let one = write.object(w, "blob", text.to_bytes()) ?? panic("one")
     let two = write.object(w, "blob", "{text}more\n".to_bytes()) ?? panic("two")

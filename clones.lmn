@@ -7,9 +7,11 @@ use hex
 use hooks
 use path
 use places
+use promise
 use remotes
 use repo
 use settings
+use sparse
 use stage
 use turn
 use wire
@@ -28,8 +30,22 @@ pub struct Wish {
     pub single: Option[Bool],
     pub no_tags: Bool,
     pub no_files: Bool,
+    // only the files of the first folder
+    pub sparse: Bool,
     // how many commits of each branch, 0 for all
     pub deep: Int,
+    // which objects to leave out until they are needed, "" for none
+    pub filter: Str,
+    // which submodules to clone as well: paths, "." for all, or none
+    pub modules: List[Str],
+    // of a submodule, the folder for its history, which is not beside its
+    // files then, and that nobody is to be asked for a login
+    pub apart: Str,
+    pub mute: Bool,
+}
+
+pub fn wish(from: Str) -> Wish {
+    Wish { from: from, to: "", remote: "", branch: "", bare: false, single: None, no_tags: false, no_files: false, sparse: false, deep: 0, filter: "", modules: [], apart: "", mute: false }
 }
 
 // The folder git would take for what is at an address.
@@ -56,8 +72,9 @@ pub fn folder_of(url: Str, bare: Bool) -> Str {
     if words == "" || !bare { words } else { "{words}.git" }
 }
 
-// Makes the clone, or nothing at all. `tell` says how far it is.
-pub fn run(reach: places.Reach, exec: Exec, env: Env, clock: Clock, wish: Wish, tell: fn(Str)) -> Result[(), Str] {
+// Makes the clone, or nothing at all, and gives where it is. `tell` says how
+// far it is.
+pub fn run(reach: places.Reach, exec: Exec, env: Env, clock: Clock, wish: Wish, tell: fn(Str)) -> Result[Str, Str] {
     let far = wire.far(wish.from)?
     // a folder is written with its whole path
     let mut url = wish.from
@@ -88,7 +105,7 @@ pub fn run(reach: places.Reach, exec: Exec, env: Env, clock: Clock, wish: Wish, 
         if made_all.is_ok() { made_all = in_parent(reach, p, |fs, name| fs.make_dir(name)).map_error(|e| "{p}: {e.message()}") }
     }
     let done = match made_all {
-        Ok(_) => fill(reach.folder(to), to, reach, exec, env, clock, { wish with from: url }),
+        Ok(_) => fill(reach.folder(to), to, reach, exec, env, clock, { wish with from: url }, tell),
         Err(e) => Err(e),
     }
     match done {
@@ -104,7 +121,7 @@ pub fn run(reach: places.Reach, exec: Exec, env: Env, clock: Clock, wish: Wish, 
         },
         Ok(after) => {
             if after.note != "" { tell("{after.note}\n") }
-            files(places.reach(reach.folder(to), reach.folder("/")), exec, env, clock, after).map_error(|e| "the clone is there, but not its files: {e}\n`limen-git status` shows what is missing, and `git restore --source=HEAD :/` writes it")
+            files(places.reach(reach.folder(to), reach.folder("/")), exec, env, clock, after, tell).map(|_| to).map_error(|e| "the clone is there, but not its files: {e}\n`limen-git status` shows what is missing, and `git restore --source=HEAD :/` writes it")
         },
     }
 }
@@ -115,20 +132,28 @@ fn in_parent(reach: places.Reach, path: Str, does: fn(Fs, Str) -> Result[(), IoE
 }
 
 // What is left to do once the history is here.
-struct After {
+pub struct After {
     remote: Str,
     // the commit whose files are to be written, none for no files
-    commit: Bytes,
+    pub commit: Bytes,
+    sparse: Bool,
     // what a person is to know
     note: Str,
 }
 
-fn fill(to: Fs, path: Str, reach: places.Reach, exec: Exec, env: Env, clock: Clock, wish: Wish) -> Result[After, Str] {
-    let git = if wish.bare { to } else { to.under(".git") }
-    if !wish.bare { write.make_folders(to, ".git/x")? }
+pub fn after(remote: Str) -> After { After { remote: remote, commit: bytes([]), sparse: false, note: "" } }
+
+// A new repository in a folder that is there, but for its files.
+pub fn fill(to: Fs, path: Str, reach: places.Reach, exec: Exec, env: Env, clock: Clock, wish: Wish, tell: fn(Str)) -> Result[After, Str] {
+    let git = if wish.bare { to } else if wish.apart != "" { reach.folder(wish.apart) } else { to.under(".git") }
+    if wish.apart != "" { write.told(to.write(".git", "gitdir: {places.way(path, wish.apart)}\n"), "{path}/.git")? } else if !wish.bare { write.make_folders(to, ".git/x")? }
     births.bones(git)?
     let mut wide = 20
-    let mut core = births.first_config(git, wish.bare, wide)?
+    let first = |wide: Int| {
+        let text = births.first_config(git, wish.bare, wide)?
+        Ok(if wish.apart == "" { text } else { write.set_key(text, "core", "", "worktree", places.way(wish.apart, path)) })
+    }
+    let mut core = first(wide)?
     write.told(git.write("config", core), "config")?
     let open = || {
         let there = places.reach(to, reach.folder("/"))
@@ -153,13 +178,13 @@ fn fill(to: Fs, path: Str, reach: places.Reach, exec: Exec, env: Env, clock: Clo
     let single = wish.single ?? (wish.deep > 0)
 
     // what is there: it says itself which way it names its objects
-    let line = remotes.line_to(d, exec)
+    let line = { remotes.line_to(d, exec) with mute: wish.mute }
     let mut far = (remotes.remote(d, wish.from, false)?).far
     let starts = if wish.no_tags && wish.branch == "" { ["HEAD", "refs/heads/"] } else { ["HEAD", "refs/heads/", "refs/tags/"] }
     let mut asked = remotes.ask_refs(line, mut far, "upload-pack", starts, wide)
     if asked == Err(remotes.other_names()) {
         wide = 32
-        core = core.replace(births.first_config(git, wish.bare, 20)?, births.first_config(git, wish.bare, wide)?)
+        core = core.replace(first(20)?, first(wide)?)
         write.told(git.write("config", core), "config")?
         d = open()?
         asked = remotes.ask_refs(line, mut far, "upload-pack", starts, wide)
@@ -204,13 +229,29 @@ fn fill(to: Fs, path: Str, reach: places.Reach, exec: Exec, env: Env, clock: Clo
     let spec = if wish.bare && !single { "" } else if !single { "+refs/heads/*:{under}*" } else if let Some(t) = on {
         if t.name.starts_with("refs/tags/") { "+{t.name}:{t.name}" } else { "+{t.name}:{under}{remotes.short(t.name)}" }
     } else { "" }
+    if !wish.modules.is_empty() { core = "{core}[submodule]\n{wish.modules.map(|p| "\tactive = {write.quoted(p)}\n").join("")}" }
     let mut text = "{core}[remote \"{quoted_name(name)}\"]\n\turl = {write.quoted(wish.from)}\n"
     if spec != "" && !wish.bare { text = "{text}\tfetch = {spec}\n" }
     if wish.no_tags { text = "{text}\ttagOpt = --no-tags\n" }
     write.told(git.write("config", text), "config")?
 
     if !wants.is_empty() {
-        let cuts = remotes.get(d, line, mut far, there, wants.distinct(), [], !wish.no_tags, whole: true, deep: wish.deep)?
+        let filter = spelled(wish.filter)?
+        let mut got = remotes.get(d, line, mut far, there, wants.distinct(), [], !wish.no_tags, whole: true, deep: wish.deep, filter: filter)
+        let mut partial = filter != ""
+        if partial && let Err(e) = got && ["filter", "leave objects out", "sent nothing"].any(|w| e.contains(w)) {
+            tell("warning: the remote cannot leave objects out, so all of them come\n")
+            partial = false
+            let line = { line with tag: "{line.tag}-all" }
+            got = remotes.get(d, line, mut far, there, wants.distinct(), [], !wish.no_tags, whole: true, deep: wish.deep)
+        }
+        let cuts = got?
+        if partial {
+            text = write.set_key(text, "core", "", "repositoryformatversion", "1")
+            text = write.set_key(text, "remote", name, "promisor", "true")
+            text = write.set_key(text, "remote", name, "partialclonefilter", filter)
+            write.told(git.write("config", text), "config")?
+        }
         if !cuts.is_empty() { write.told(git.write("shallow", cuts.distinct().map(|id| hex.encode(id)).sort().map(|l| "{l}\n").join("")), "shallow")? }
     }
     d = open()?
@@ -237,7 +278,7 @@ fn fill(to: Fs, path: Str, reach: places.Reach, exec: Exec, env: Env, clock: Clo
         if how != "always" && how != "remote" { return Ok(()) }
         write.told(git.append("config", "\trebase = true\n"), "config")
     }
-    let mut out = After { remote: name, commit: bytes([]), note: "" }
+    let mut out = After { remote: name, commit: bytes([]), sparse: wish.sparse, note: "" }
     let Some(at) = if let Some(t) = on { Some(t.id) } else { head.map(|h| h.id) } else {
         // nothing is there yet, or its HEAD is on a branch that is not
         let full = if there.unborn != "" && write.is_ref(there.unborn) { there.unborn } else { "refs/heads/{usual}" }
@@ -263,13 +304,32 @@ fn fill(to: Fs, path: Str, reach: places.Reach, exec: Exec, env: Env, clock: Clo
     Ok(out)
 }
 
+// What to leave out, as it is told to a remote: sizes have no letters there.
+fn spelled(filter: Str) -> Result[Str, Str] {
+    if filter == "" || filter == "blob:none" { return Ok(filter) }
+    let bad = "clone --filter knows blob:none, blob:limit=SIZE and tree:DEPTH, not {filter}"
+    if filter.starts_with("tree:") {
+        return if filter.slice(5, filter.len()).parse_int().is_some() { Ok(filter) } else { Err(bad) }
+    }
+    if !filter.starts_with("blob:limit=") { return Err(bad) }
+    let size = filter.slice(11, filter.len()).to_lower()
+    let k = "kmg".index_of(size.slice((size.len() - 1).max(0), size.len())) ?? -1
+    let Some(n) = size.slice(0, if k < 0 { size.len() } else { size.len() - 1 }).parse_int() else { return Err(bad) }
+    Ok("blob:limit={n << ((k + 1) * 10)}")
+}
+
 fn quoted_name(name: Str) -> Str { name.replace("\\", "\\\\").replace("\"", "\\\"") }
 
 // Writes the files of the commit that the clone is on.
-fn files(reach: places.Reach, exec: Exec, env: Env, clock: Clock, after: After) -> Result[(), Str] {
+pub fn files(reach: places.Reach, exec: Exec, env: Env, clock: Clock, after: After, tell: fn(Str)) -> Result[(), Str] {
     if after.commit.is_empty() { return Ok(()) }
     let Some(at) = reach.open(reach.path)? else { return Err("it is not a repository any more") }
-    let d = stage.desk(repo.open(reach, at)?, reach, env, clock)?
+    let mut d = sparse.desk(promise.known(repo.open(reach, at)?, reach, exec, env, clock, tell), reach, env, clock)?
+    if after.sparse {
+        sparse.begin(d)?
+        let Some(at) = reach.open(reach.path)? else { return Err("it is not a repository any more") }
+        d = sparse.desk(promise.known(repo.open(reach, at)?, reach, exec, env, clock, tell), reach, env, clock)?
+    }
     let mut r = d.r
     let tree = (r.commit(after.commit)?).tree
     let steps = turn.steps(d.w, bytes([]), tree, d.reader())?

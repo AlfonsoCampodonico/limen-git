@@ -1,0 +1,46 @@
+// Objects that a clone was made without, as with `clone --filter`: they are got
+// from the remote it was made of once they are needed.
+use config
+use places
+use remotes
+use repo
+use stage
+use wire
+
+// Which remote has them, by its name, or "" where nothing is left out.
+pub fn holder(all: List[config.Entry]) -> Str {
+    let old = config.get(all, "extensions", "", "partialclone")
+    if old != "" { return old }
+    all.find(|e| e.section == "remote" && e.key == "promisor" && config.yes(e.value)).map(|e| e.name) ?? ""
+}
+
+// The repository, which gets what it misses.
+pub fn known(r: repo.Repo, reach: places.Reach, exec: Exec, env: Env, clock: Clock, tell: fn(Str)) -> repo.Repo {
+    if holder(r.at.config) == "" { return r }
+    // one asks what the remote speaks, for all
+    let met: Shared[Option[(wire.Far, remotes.Answer)]] = shared(None)
+    let count = shared(0)
+    let more = |ids: List[Bytes]| {
+        let d = stage.desk(r, reach, env, clock)?
+        let name = holder(d.settings)
+        let from = remotes.remote(d, name, false)?
+        count.set(count.get() + 1)
+        let plain = remotes.line_to(d, exec)
+        let line = { plain with tag: "{plain.tag}-{count.get()}" }
+        let mut far = from.far
+        let mut there: Option[remotes.Answer] = None
+        if let Some((f, a)) = met.get() {
+            far = f
+            there = Some(a)
+        }
+        let there = if let Some(a) = there { a } else {
+            let a = remotes.ask_refs(line, mut far, "upload-pack", ["HEAD"], r.wide)?
+            met.set(Some((far, a)))
+            a
+        }
+        if ids.len() > 100 { tell("Getting {ids.len()} objects that the clone was made without\n") }
+        let _ = remotes.get(d, line, mut far, there, ids, [], false, filter: "blob:none", lone: true)?
+        Ok(())
+    }
+    { r with store: r.store.with_more(Some(more)) }
+}

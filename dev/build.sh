@@ -3,8 +3,8 @@
 # files, as git may, and read a few variables; it cannot reach the network or
 # start a program. Commands of it that only show something give up the right to
 # write before they begin. The second, for `clone`, `fetch`, `pull` and
-# `push`, starts curl, ssh, hooks, git-lfs and what git is set up to ask for a
-# login.
+# `push`, and for commits with hooks and signing, starts curl, ssh, hooks, gpg,
+# git-lfs and what git is set up to ask for a login.
 set -e
 cd "$(dirname "$0")/.."
 mkdir -p build
@@ -16,6 +16,7 @@ done
 "${LIMEN:-limen}" build limen_git.lmn --grant fs=. --grant folder=disk=/ "$@" -o build/limen-git
 for name in USER LOGNAME TMPDIR SSH_AUTH_SOCK GIT_SSH GIT_SSH_COMMAND SSH_ASKPASS DISPLAY \
     GH_TOKEN GITHUB_TOKEN GH_CONFIG_DIR http_proxy https_proxy HTTPS_PROXY ALL_PROXY all_proxy \
+    GNUPGHOME GPG_TTY GIT_ASKPASS GIT_TERMINAL_PROMPT TERM LANG LC_ALL LC_CTYPE SHELL \
     NO_PROXY no_proxy CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR; do
     set -- "$@" --grant "env=$name"
 done

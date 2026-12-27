@@ -27,6 +27,14 @@ pub struct Change {
     pub dirty: Bool,
 }
 
+// Has what is in some files be here, all at once, where a clone was made
+// without it. With `disk` the new ones are read from there.
+pub fn ready(mut r: repo.Repo, all: List[Change], disk: Bool) -> Result[(), Str] {
+    if !r.store.less { return Ok(()) }
+    let held = |id: Bytes, mode: Int| if id.is_empty() || mode == 0 || mode >> 12 == 14 { [] } else { [id] }
+    r.store.need(all.flat_map(|c| held(c.old, c.old_mode) + if disk { [] } else { held(c.new, c.new_mode) }))
+}
+
 // A file of a tree, or a folder that is as it was.
 struct Leaf {
     path: Str,
@@ -370,7 +378,7 @@ pub fn disk(r: repo.Repo, index: index.Index, untracked: Bool, by_size: Bool = f
     }
     let ready = arena.forever(known)
     let found = group g {
-        for piece in index.pieces { g.go(|| look(work, r.modes, keeps, by_size, index, ready, piece, untracked, modules)) }
+        for piece in index.pieces { g.go(|| look(work, r.modes, r.sparse, keeps, by_size, index, ready, piece, untracked, modules)) }
     }
     let mut changed: List[Change] = []
     let mut strange: Map[Str, List[Str]] = map()
@@ -622,7 +630,7 @@ pub fn folders_of(index: index.Index, piece: index.Piece) -> List[Folder] {
     out
 }
 
-fn look(work: Fs, modes: Bool, keeps: fn(Str, Bytes, Bytes) -> Bytes, by_size: Bool, index: index.Index, ready: Map[Str, List[path.Item]], piece: index.Piece, untracked: Bool, modules: Modules) -> Found {
+fn look(work: Fs, modes: Bool, sparse: Bool, keeps: fn(Str, Bytes, Bytes) -> Bytes, by_size: Bool, index: index.Index, ready: Map[Str, List[path.Item]], piece: index.Piece, untracked: Bool, modules: Modules) -> Found {
     let mut changed: List[Change] = []
     let mut strange: List[(Str, List[Str])] = []
     let mut fault = ""
@@ -661,7 +669,7 @@ fn look(work: Fs, modes: Bool, keeps: fn(Str, Bytes, Bytes) -> Bytes, by_size: B
             if file.stage > 0 {
                 if file.path != torn { changed.push(unmerged(index, at, f.files.len() - i, file)) }
                 torn = file.path
-            } else if file.away {
+            } else if file.away && !(sparse && here && file.skipped) {
                 continue
             } else if is_module(file.mode) && here && items[k].is_dir {
                 match module(modules, file, untracked) {

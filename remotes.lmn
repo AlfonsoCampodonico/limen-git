@@ -39,6 +39,7 @@ pub fn line_to(d: stage.Desk, exec: Exec) -> wire.Line {
         settings: d.settings,
         env: d.env,
         read: |path| reach.folder(places.parent(path)).read(path.slice((path.last_index_of("/") ?? -1) + 1, path.len())) ?? "",
+        mute: false,
     }
 }
 
@@ -122,7 +123,6 @@ pub struct Answer {
 pub fn fetch(d: stage.Desk, exec: Exec, wish: Fetch) -> Result[(Str, Bool), Str] {
     let mut r = d.r
     let wide = r.wide
-    if d.settings.any(|e| e.section == "extensions" && e.key == "partialclone" || e.section == "remote" && e.key == "promisor") { return Err("this repository was cloned without some of its objects, which is not known here: use git for it") }
     let name = if wish.from == "" { usual(d) } else { wish.from }
     let from = remote(d, name, false)?
     let line = line_to(d, exec)
@@ -130,6 +130,8 @@ pub fn fetch(d: stage.Desk, exec: Exec, wish: Fetch) -> Result[(Str, Bool), Str]
     let own = d.settings.filter(|e| e.section == "remote" && e.name == from.name && from.name != "" && e.key == "fetch").map(|e| refspecs.spec(e.value))
     let asked = wish.specs.map(|s| refspecs.spec(s))
     if (own + asked).any(|s| s.from.starts_with("^")) { return Err("a refspec that leaves refs out is not known here: use git for it") }
+    // it goes on without what the clone was made without
+    let filter = if from.name != "" && (config.yes(config.get(d.settings, "remote", from.name, "promisor")) || config.get(d.settings, "extensions", "", "partialclone") == from.name) { config.get(d.settings, "remote", from.name, "partialclonefilter") } else { "" }
     let tagopt = if from.name == "" { "" } else { config.get(d.settings, "remote", from.name, "tagopt") }
     let every = wish.tags ?? (tagopt == "--tags")
     let follow = wish.tags != Some(false) && (tagopt != "--no-tags" || every)
@@ -234,8 +236,8 @@ pub fn fetch(d: stage.Desk, exec: Exec, wish: Fetch) -> Result[(Str, Bool), Str]
         if moves.any(|m| m.id == to) || there_is(mut r, to) { early[t.name] = true }
     }
     if !wants.is_empty() {
-        let _ = get(d, line, mut far, there, wants.distinct(), seen.tips, !new_tags.is_empty())?
-        r = { r with store: store.open(r.at.shared, r.wide) }
+        let _ = get(d, line, mut far, there, wants.distinct(), seen.tips, !new_tags.is_empty(), filter: filter)?
+        r = { r with store: r.store.again() }
     }
     for t in new_tags {
         let to = if t.peeled.is_empty() { t.id } else { t.peeled }
@@ -485,6 +487,7 @@ fn refs_in(b: Bytes, wide: Int) -> Result[Answer, Str] {
                     new = true
                     // what it can do, up to a flush
                     while let Text(does) = l.next()? {
+                        can = "{can} {wire.text(does).trim().replace("=", " ")}"
                         if wire.text(does).starts_with("object-format=") && wire.text(does) != (if wide == 32 { "object-format=sha256" } else { "object-format=sha1" }) { return Err(other_names()) }
                     }
                     continue
@@ -531,13 +534,20 @@ pub fn other_names() -> Str { "the remote names its objects another way (SHA-1 o
 // Gets what is wanted with all it needs, and keeps it once it was looked
 // through. `whole` is for a new clone: it stays one pack, and with `deep` not
 // 0 has only so many commits of each. Gives those that miss what is before
-// them.
-pub fn get(d: stage.Desk, line: wire.Line, mut far: wire.Far, there: Answer, wants: List[Bytes], tips: List[Bytes], tags: Bool, whole: Bool = false, deep: Int = 0) -> Result[List[Bytes], Str] {
+// them. `filter` is what to leave out, and with `lone` it is not for some
+// commits but for objects that were left out before.
+pub fn get(d: stage.Desk, line: wire.Line, mut far: wire.Far, there: Answer, wants: List[Bytes], tips: List[Bytes], tags: Bool, whole: Bool = false, deep: Int = 0, filter: Str = "", lone: Bool = false) -> Result[List[Bytes], Str] {
     let new = there.new
+    let mut filter = filter
     let mut r = d.r
     let wide = r.wide
-    let mut ends = r.shallow()
+    let mut ends = if lone { map() } else { r.shallow() }
     let mut q = bytes([])
+    // where that was not said, as one was asked at once, it is tried
+    if filter != "" && there.can != "" && !there.can.split(" ").contains("filter") {
+        if !lone { return Err("the remote cannot leave objects out") }
+        filter = ""
+    }
     let haves = sample(mut r, tips, ends)?
     if new {
         wire.say(mut q, "command=fetch")
@@ -549,17 +559,19 @@ pub fn get(d: stage.Desk, line: wire.Line, mut far: wire.Far, there: Answer, wan
         if tags { wire.say(mut q, "include-tag") }
         for id in ends.keys() { wire.say(mut q, "shallow {hex.encode(id)}\n") }
         if deep > 0 { wire.say(mut q, "deepen {deep}\n") }
+        if filter != "" { wire.say(mut q, "filter {filter}\n") }
         for id in wants { wire.say(mut q, "want {hex.encode(id)}\n") }
         for id in haves { wire.say(mut q, "have {hex.encode(id)}\n") }
         wire.say(mut q, "done\n")
         wire.flush(mut q)
     } else {
         for (k, id) in wants.with_index() {
-            let can = if k > 0 { "" } else { " side-band-64k ofs-delta no-progress{if tags { " include-tag" } else { "" }}{if deep > 0 { " shallow" } else { "" }}{if wide == 32 { " object-format=sha256" } else { "" }} {agent()}" }
+            let can = if k > 0 { "" } else { " side-band-64k ofs-delta no-progress{if tags { " include-tag" } else { "" }}{if deep > 0 { " shallow" } else { "" }}{if filter != "" { " filter" } else { "" }}{if wide == 32 { " object-format=sha256" } else { "" }} {agent()}" }
             wire.say(mut q, "want {hex.encode(id)}{can}\n")
         }
         for id in ends.keys() { wire.say(mut q, "shallow {hex.encode(id)}\n") }
         if deep > 0 { wire.say(mut q, "deepen {deep}\n") }
+        if filter != "" { wire.say(mut q, "filter {filter}\n") }
         wire.flush(mut q)
         for id in haves { wire.say(mut q, "have {hex.encode(id)}\n") }
         wire.say(mut q, "done\n")
@@ -579,15 +591,15 @@ pub fn get(d: stage.Desk, line: wire.Line, mut far: wire.Far, there: Answer, wan
     if whole {
         for id in cuts { ends[id] = true }
     }
-    let t = packs.take(pack, wide, if whole { -1 } else { most - 1 }, ends, before: ahead.recv())?
+    let t = packs.take(pack, wide, if whole || filter != "" || lone { -1 } else { most - 1 }, ends, before: ahead.recv())?
     let came = map(t.ids.map(|id| (id, true)))
-    for id in t.needs {
+    for id in if filter != "" || r.store.less { [] } else { t.needs } {
         if !there_is(mut r, id) { return Err("the remote left out {hex.encode(id)}, which what it sent needs; nothing was changed") }
     }
     for id in wants {
         if !came.contains(id) && !there_is(mut r, id) { return Err("the remote did not send {hex.encode(id)}; nothing was changed") }
     }
-    packs.keep(t, d.w)?
+    packs.keep(t, d.w, promised: filter != "" || lone)?
     Ok(cuts)
 }
 

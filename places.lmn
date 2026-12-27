@@ -56,6 +56,20 @@ pub fn join(from: Str, path: Str) -> Str {
     "/{out.join("/")}"
 }
 
+// The way from one folder to another, both by their whole paths.
+pub fn way(from: Str, to: Str) -> Str {
+    let a = from.split("/").filter(|p| p != "")
+    let b = to.split("/").filter(|p| p != "")
+    let mut n = 0
+    while n < a.len() && n < b.len() && a[n] == b[n] { n = n + 1 }
+    (a.skip(n).map(|_| "..") + b.skip(n)).join("/")
+}
+
+test "the way from one folder to another" {
+    assert(way("/x/a/b", "/x/.git/modules/m") == "../../.git/modules/m")
+    assert(way("/x/.git/modules/m", "/x/a/b") == "../../../a/b")
+}
+
 // The repository a folder is in, looking in the folders above it as well.
 pub fn find(self: Reach, from: Str) -> Result[Places, Str] {
     let mut at = from
