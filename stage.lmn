@@ -342,7 +342,7 @@ fn keep(r: repo.Repo, w: write.Where, k: Keeping, todo: List[(Str, Option[change
 // it and what to take out. Whether each of them met a file is in `met`.
 pub fn away(self: Desk, mut r: repo.Repo, known: index.Index, root: Bytes, targets: List[Str], mut met: Map[Str, Bool]) -> Result[(List[write.Put], List[Str]), Str] {
     let staged = changes.staged(mut r, root, known)?
-    let files = known.files()
+    let mut files: Option[List[index.Known]] = None
     let mut puts: Map[Str, write.Put] = map()
     let mut drops: Map[Str, Bool] = map()
     for target in targets {
@@ -352,7 +352,9 @@ pub fn away(self: Desk, mut r: repo.Repo, known: index.Index, root: Bytes, targe
             met[target] = true
             if c.old_mode == 0 { drops[c.path] = true } else { puts[c.path] = write.Put { path: c.path, mode: c.old_mode, id: c.old, seen: write.unseen() } }
         }
-        for f in files {
+        if !known.torn && met.contains(target) { continue }
+        if files.is_none() { files = Some(known.files()) }
+        for f in files ?? [] {
             if f.stage == 0 && !f.coming && met.contains(target) || !covers(target, f.path) { continue }
             met[target] = true
             if f.stage == 0 && !f.coming { continue }

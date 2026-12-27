@@ -424,7 +424,7 @@ pub fn run(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
         hooks(["post-merge"])?
         write.keep_head(d.w, ours)?
         let steps = turn.steps(d.w, from.tree, to.tree, d.reader())?
-        turn.turn(d.w, branches.tree_of(d, work, branches.rules_of(d, to.tree, steps.map(|s| s.path))?), steps)?
+        turn.turn(d.w, branches.tree_of(d, work, branches.rules_after(d, steps)?), steps)?
         write.advance(d.w, was, theirs, settings.anyone(d.settings, d.env, d.clock), "{noted}: Fast-forward{if wish.message == "" { "" } else { " (no commit created; -m option ignored)" }}")?
         return Ok(("Updating {r.store.brief(ours)}..{r.store.brief(theirs)}\nFast-forward", true))
     }

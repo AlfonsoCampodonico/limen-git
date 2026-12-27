@@ -75,7 +75,7 @@ pub fn run(d: stage.Desk, reach: places.Reach, exec: Exec, wish: Wish, tell: fn(
     let Some(ours) = was.id else {
         let steps = turn.steps(d.w, bytes([]), tree, d.reader())?
         hooks.large(d, line, from, theirs, tree, steps, false)?
-        turn.turn(d.w, branches.tree_of(d, work, branches.rules_of(d, tree, steps.map(|s| s.path))?), steps)?
+        turn.turn(d.w, branches.tree_of(d, work, branches.rules_after(d, steps)?), steps)?
         write.advance(d.w, was, theirs, remotes.who(d), "initial pull")?
         return Ok(("", true))
     }

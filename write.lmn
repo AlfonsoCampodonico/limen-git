@@ -122,18 +122,20 @@ fn unlock(fs: Fs, path: Str) {
 pub struct Stage {
     w: Where,
     version: Int,
-    files: List[Entry],
-    // of each folder, "" or ending in "/", whose tree is known: how many files
+    // the entries as versions 2 and 3 have them, after 12 bytes for the start
+    // of the file
+    b: Bytes,
+    // where each of them starts in that, and where the last one ends
+    starts: List[Int],
+    // which trees are known, as git wrote it, and the folders where that is no
+    // longer right: "" or ending in "/"
+    raw: Bytes,
+    stale: Map[Str, Bool],
+    // once those are read: of each folder whose tree is known, how many files
     // are under it, and the tree
-    trees: Map[Str, (Int, Bytes)],
+    trees: Option[Map[Str, (Int, Bytes)]],
     // what resolved conflicts were, as git wrote it
     undo: Bytes,
-}
-
-struct Entry {
-    path: Str,
-    // as in the file, up to the path: times, mode, size, object and flags
-    head: Bytes,
 }
 
 // How a file is on the disk when it is staged. Git takes a file with the same
@@ -157,14 +159,25 @@ pub struct Put {
 // For a file that is not taken from the disk.
 pub fn unseen() -> Seen { Seen { size: 0, modified_ms: 0, fresh: true } }
 
-fn stage_of(self: Entry, w: Where) -> Int { self.head.u16_be(40 + w.wide).to_int() >> 12 & 3 }
+// How many files are in it, with each side of a conflict.
+fn count(self: Stage) -> Int { self.starts.len() - 1 }
 
-fn mode_of(self: Entry) -> Int { self.head.u32_be(24).to_int() }
+fn flags(self: Stage, i: Int) -> Int { self.b.u16_be(self.starts[i] + 40 + self.w.wide).to_int() }
 
-fn id_of(self: Entry, w: Where) -> Bytes { self.head.slice(40, 40 + w.wide) }
+fn stage_of(self: Stage, i: Int) -> Int { self.flags(i) >> 12 & 3 }
+
+fn mode_of(self: Stage, i: Int) -> Int { self.b.u32_be(self.starts[i] + 24).to_int() }
+
+fn id_of(self: Stage, i: Int) -> Bytes { self.b.slice(self.starts[i] + 40, self.starts[i] + 40 + self.w.wide) }
 
 // Only said to be coming, with `git add -N`: it is in no tree.
-fn is_coming(self: Entry, w: Where) -> Bool { self.head.len() > 42 + w.wide && self.head.u16_be(42 + w.wide).to_int() & 0x2000 != 0 }
+fn is_coming(self: Stage, i: Int) -> Bool { self.flags(i) & 0x4000 != 0 && self.b.u16_be(self.starts[i] + 42 + self.w.wide).to_int() & 0x2000 != 0 }
+
+fn path_of(self: Stage, i: Int) -> Str {
+    let flags = self.flags(i)
+    let from = self.starts[i] + 42 + self.w.wide + (flags >> 14 & 1) * 2
+    self.b.slice(from, if flags & 0xfff < 0xfff { from + (flags & 0xfff) } else { zero(self.b, from) }).to_str()
+}
 
 pub fn open(w: Where) -> Result[Stage, Str] {
     lock(w.git, "index")?
@@ -173,11 +186,10 @@ pub fn open(w: Where) -> Result[Stage, Str] {
     read
 }
 
-// Whether nothing is in it.
 // An index of its own, to make a tree with.
-pub fn blank(w: Where) -> Stage { Stage { w: w, version: 2, files: [], trees: map(), undo: bytes([]) } }
+pub fn blank(w: Where) -> Stage { Stage { w: w, version: 2, b: bytes_of(0, 12), starts: [12], raw: bytes([]), stale: map(), trees: None, undo: bytes([]) } }
 
-pub fn is_empty(self: Stage) -> Bool { self.files.is_empty() }
+pub fn is_empty(self: Stage) -> Bool { self.count() == 0 }
 
 // What the index says of a file: one, or up to three sides of a conflict.
 pub struct Kept {
@@ -191,22 +203,23 @@ pub struct Kept {
     pub modified_ms: Int,
 }
 
-fn kept(self: Entry, w: Where) -> Kept {
+fn kept(self: Stage, i: Int) -> Kept {
+    let from = self.starts[i]
     Kept {
-        path: self.path,
-        mode: self.mode_of(),
-        id: self.id_of(w),
-        side: self.stage_of(w),
-        size: self.head.u32_be(36).to_int(),
-        modified_ms: self.head.u32_be(8).to_int() * 1000 + self.head.u32_be(12).to_int() / 1000000,
+        path: self.path_of(i),
+        mode: self.mode_of(i),
+        id: self.id_of(i),
+        side: self.stage_of(i),
+        size: self.b.u32_be(from + 36).to_int(),
+        modified_ms: self.b.u32_be(from + 8).to_int() * 1000 + self.b.u32_be(from + 12).to_int() / 1000000,
     }
 }
 
 pub fn at(self: Stage, path: Str) -> List[Kept] {
     let mut out: List[Kept] = []
     let mut i = self.first(path)
-    while i < self.files.len() && self.files[i].path == path {
-        out.push(self.files[i].kept(self.w))
+    while i < self.count() && self.path_of(i) == path {
+        out.push(self.kept(i))
         i = i + 1
     }
     out
@@ -216,8 +229,10 @@ pub fn at(self: Stage, path: Str) -> List[Kept] {
 pub fn below(self: Stage, under: Str) -> List[Kept] {
     let mut out: List[Kept] = []
     let mut i = self.first(under)
-    while i < self.files.len() && self.files[i].path.starts_with(under) {
-        out.push(self.files[i].kept(self.w))
+    while i < self.count() {
+        let k = self.kept(i)
+        if !k.path.starts_with(under) { break }
+        out.push(k)
         i = i + 1
     }
     out
@@ -227,24 +242,26 @@ pub fn below(self: Stage, under: Str) -> List[Kept] {
 pub fn peek(w: Where) -> Result[Stage, Str] { read_index(w) }
 
 // Whether there are files in conflict.
-pub fn torn(self: Stage) -> Bool { self.files.any(|e| e.stage_of(self.w) != 0) }
+pub fn torn(self: Stage) -> Bool {
+    for i in 0..<self.count() {
+        if self.stage_of(i) != 0 { return true }
+    }
+    false
+}
 
 // Has the sides of conflicts at these paths, in place of what is there.
 pub fn tear(mut self: Stage, sides: List[Kept]) {
     let mut out: Map[Int, Bool] = map()
-    for s in sides { self.leave(s.path, mut out) }
-    let mut files: List[Entry] = []
-    for (i, f) in self.files.with_index() {
-        if !out.contains(i) { files.push(f) }
-    }
-    for s in sides {
+    let mut new: List[(Int, Bytes)] = []
+    for s in sides.sort_by(|s| (s.path, s.side)) {
+        self.leave(s.path, mut out)
+        self.spoil(s.path)
         let mut e = entry(self.w, Put { path: s.path, mode: s.mode, id: s.id, seen: unseen() })
         let at = 40 + self.w.wide
-        e.head[at] = e.head[at] | s.side << 4
-        files.push(e)
+        e[at] = e[at] | s.side << 4
+        new.push((self.first(s.path), e))
     }
-    let w = self.w
-    self.files = files.sort_by(|f| (f.path, f.stage_of(w)))
+    self.splice(out.keys().sort(), new)
 }
 
 pub fn abandon(self: Stage) { unlock(self.w.git, "index") }
@@ -256,113 +273,14 @@ pub fn save(self: Stage) -> Result[(), Str] {
     done
 }
 
-// Has these in the index and not those, as `change` and `save` do: the way to
-// go for a few files, which leaves the rest of a large index as it is.
+// Has these in the index and not those, as `change` and `save` do.
 pub fn put(w: Where, puts: List[Put], drops: List[Str]) -> Result[(), Str] {
-    if drops.is_empty() && puts.len() <= 64 {
-        lock(w.git, "index")?
-        let text = swapped(w, puts)
-        if let Some(b) = text {
-            let done = put_file(w.git, "index.lock/new", "index", b.to_str())
-            unlock(w.git, "index")
-            return done
-        }
-        unlock(w.git, "index")
-    }
     let mut s = open(w)?
     if let Err(e) = s.change(puts, drops) {
         s.abandon()
         return Err(e)
     }
     s.save()
-}
-
-// The index with some files put in it, `None` when that takes more than to
-// have their entries where they belong.
-fn swapped(w: Where, puts: List[Put]) -> Option[Bytes] {
-    let Ok(info) = w.git.info("index") else { return None }
-    let Ok(text) = w.git.read("index") else { return None }
-    let mut b = text.to_bytes()
-    let wide = w.wide
-    let end = b.len() - wide
-    if end < 12 || b.u32_be(0).to_int() != 0x44495243 { return None }
-    let sum = b.slice(end, b.len())
-    if sum != bytes_of(0, wide) && sum != name_of(w, b.slice(0, end)) { return None }
-    let version = b.u32_be(4).to_int()
-    if version != 2 && version != 3 { return None }
-    let written = info.modified_ms.value()
-    // where each entry starts
-    let mut at: List[Int] = []
-    let mut i = 12
-    for _ in 0..<b.u32_be(8).to_int() {
-        if i + 44 + wide > end { return None }
-        let flags = b.u16_be(i + 40 + wide).to_int()
-        if flags & 0x3000 != 0 || b.u32_be(i + 24).to_int() == 16384 { return None }
-        // see `read_index`
-        if b.u32_be(i + 8).to_int() * 1000 + b.u32_be(i + 12).to_int() / 1000000 >= written { b.put_u32_be(i + 36, 0.to_uint32()) }
-        at.push(i)
-        let from = i + 42 + wide + (flags >> 14 & 1) * 2
-        let to = if flags & 0xfff < 0xfff { from + (flags & 0xfff) } else { zero(b, from) }
-        i = i + (to - i + 8) / 8 * 8
-    }
-    let after = i
-    if after > end { return None }
-    let path_of = |i: Int| {
-        let from = i + 42 + wide + (b.u16_be(i + 40 + wide).to_int() >> 14 & 1) * 2
-        b.slice(from, zero(b, from)).to_str()
-    }
-    let first = |path: Str| at.partition_point(|i| path_of(i) < path)
-    let mut out = b.slice(0, 12)
-    let mut done = 12
-    let mut more = 0
-    let mut stale: Map[Str, Bool] = map([("", true)])
-    let mut last = ""
-    for p in puts.sort_by(|p| p.path) {
-        if !is_path(p.path) || p.id.len() != wide || p.path == last || last != "" && p.path.starts_with("{last}/") { return None }
-        last = p.path
-        for (k, _) in ends(p.path) {
-            let up = p.path.slice(0, k)
-            let j = first(up)
-            if j < at.len() && path_of(at[j]) == up { return None }
-            stale["{up}/"] = true
-        }
-        let k = first(p.path)
-        let here = if k < at.len() { at[k] } else { after }
-        let next = if k + 1 < at.len() { at[k + 1] } else { after }
-        let there = k < at.len() && path_of(here) == p.path
-        if !there {
-            let under = "{p.path}/"
-            let j = first(under)
-            if j < at.len() && path_of(at[j]).starts_with(under) { return None }
-            more = more + 1
-        }
-        out.push_all(b.slice(done, here))
-        let from = out.len()
-        let e = entry(w, p)
-        out.push_all(e.head)
-        out.push_all(p.path.to_bytes())
-        out.push_all(bytes_of(0, 8 - (out.len() - from) % 8))
-        done = if there { next } else { here }
-    }
-    out.push_all(b.slice(done, after))
-    out.put_u32_be(8, (at.len() + more).to_uint32())
-    i = after
-    while i + 8 <= end {
-        let name = b.slice(i, i + 4).to_str()
-        let size = b.u32_be(i + 4).to_int()
-        if i + 8 + size > end || name >= "a" { return None }
-        if name == "TREE" {
-            let mut trees = bytes([])
-            let _ = without(b, i + 8, i + 8 + size, wide, "", stale, mut trees)
-            out.push_all("TREE".to_bytes())
-            push_u32(mut out, trees.len())
-            out.push_all(trees)
-        }
-        if name == "REUC" { out.push_all(b.slice(i, i + 8 + size)) }
-        i = i + 8 + size
-    }
-    out.push_all(name_of(w, out))
-    Some(out)
 }
 
 // What is known of trees, but not of the folders in `stale`.
@@ -391,7 +309,7 @@ fn without(b: Bytes, at: Int, end: Int, wide: Int, under: Str, stale: Map[Str, B
 }
 
 fn read_index(w: Where) -> Result[Stage, Str] {
-    let mut s = blank(w)
+    let s = blank(w)
     if !w.git.exists("index") { return Ok(s) }
     let info = told(w.git.info("index"), "index")?
     let b = (told(w.git.read("index"), "index")?).to_bytes()
@@ -401,53 +319,55 @@ fn read_index(w: Where) -> Result[Stage, Str] {
     let end = b.len() - wide
     let sum = b.slice(end, b.len())
     // it may have been told to go without one
-    if sum != bytes_of(0, wide) && sum != name_of(w, b.slice(0, end)) { return Err(bad) }
+    let done = group g {
+        g.go(|| if sum == bytes_of(0, wide) || sum == name_of(w, b.slice(0, end)) { Ok(None) } else { Err(bad) })
+        g.go(|| parse(w, b, end, info.modified_ms.value()).map(|s| Some(s)))
+    }
+    let _ = done[0]?
+    Ok(done[1]? ?? s)
+}
+
+fn parse(w: Where, b: Bytes, end: Int, written: Int) -> Result[Stage, Str] {
+    let mut s = blank(w)
+    let wide = w.wide
+    let bad = "the index is damaged"
     s.version = b.u32_be(4).to_int()
     if s.version < 2 || s.version > 4 { return Err("the index has version {s.version}, which cannot be written") }
-    let written = info.modified_ms.value()
+    let count = b.u32_be(8).to_int()
     let mut i = 12
-    let mut last = ""
-    for _ in 0..<b.u32_be(8).to_int() {
-        let from = i
-        i = i + 42 + wide
-        if i + 2 > end { return Err(bad) }
-        let flags = b.u16_be(i - 2).to_int()
-        if flags & 0x4000 != 0 { i = i + 2 }
-        let mut head = b.slice(from, i)
+    if s.version == 4 {
+        let (whole, to) = spelled(b, count, wide, end)?
+        s.b = whole
+        i = to
+    }
+    let mut e = if s.version == 4 { s.b } else { b }
+    let most = if s.version == 4 { e.len() } else { end }
+    let mut starts: List[Int] = []
+    let mut at = 12
+    for _ in 0..<count {
+        if at + 44 + wide > most { return Err(bad) }
+        starts.push(at)
         // One that changed when the index was written may have changed right
         // after that too. This index will be newer, so say it is not known.
-        if head.u32_be(8).to_int() * 1000 + head.u32_be(12).to_int() / 1000000 >= written { head.put_u32_be(36, 0.to_uint32()) }
-        if head.u32_be(24).to_int() == 16384 { return Err("this repository uses a sparse index, which cannot be written yet") }
-        let mut path = ""
-        if s.version == 4 {
-            let mut c = b[i]
-            i = i + 1
-            let mut drop = c & 127
-            while c >= 128 && i < end {
-                c = b[i]
-                i = i + 1
-                drop = (drop + 1) << 7 | c & 127
-            }
-            let to = zero(b, i)
-            if drop > last.len() { return Err(bad) }
-            path = last.slice(0, last.len() - drop) + b.slice(i, to).to_str()
-            i = to + 1
-        } else {
-            let to = zero(b, i)
-            path = b.slice(i, to).to_str()
-            i = from + (to - from + 8) / 8 * 8
-        }
-        last = path
-        s.files.push(Entry { path: path, head: head })
+        if e.u32_be(at + 8).to_int() * 1000 + e.u32_be(at + 12).to_int() / 1000000 >= written { e.put_u32_be(at + 36, 0.to_uint32()) }
+        if e.u32_be(at + 24).to_int() == 16384 { return Err("this repository uses a sparse index, which cannot be written yet") }
+        let flags = e.u16_be(at + 40 + wide).to_int()
+        let from = at + 42 + wide + (flags >> 14 & 1) * 2
+        let to = if flags & 0xfff < 0xfff { from + (flags & 0xfff) } else { zero(e, from) }
+        at = at + (to - at + 8) / 8 * 8
     }
+    if at > most { return Err(bad) }
+    starts.push(at)
+    s.starts = starts
+    if s.version != 4 { i = at }
+    e.truncate(at)
+    s.b = e
     while i + 8 <= end {
         let name = b.slice(i, i + 4).to_str()
         let size = b.u32_be(i + 4).to_int()
         i = i + 8
         if i + size > end { return Err(bad) }
-        if name == "TREE" {
-            let _ = read_trees(b, i, i + size, wide, "", mut s.trees)
-        }
+        if name == "TREE" { s.raw = b.slice(i, i + size) }
         if name == "REUC" { s.undo = b.slice(i, i + size) }
         if name == "link" { return Err("this repository uses a split index, which cannot be written yet") }
         // The others only save git work, and may no longer be right. What
@@ -456,6 +376,39 @@ fn read_index(w: Where) -> Result[Stage, Str] {
         i = i + size
     }
     Ok(s)
+}
+
+// The entries of version 4, which leave out what a path shares with the one
+// before it, with their paths whole; and where they end.
+fn spelled(b: Bytes, count: Int, wide: Int, end: Int) -> Result[(Bytes, Int), Str] {
+    let bad = "the index is damaged"
+    let mut out = bytes_of(0, 12)
+    let mut last = bytes([])
+    let mut i = 12
+    for _ in 0..<count {
+        let from = out.len()
+        let path = i + 42 + wide
+        if path + 2 > end { return Err(bad) }
+        let more = b.u16_be(path - 2).to_int() >> 14 & 1
+        out.push_all(b.slice(i, path + more * 2))
+        i = path + more * 2
+        let mut c = b[i]
+        i = i + 1
+        let mut drop = c & 127
+        while c >= 128 && i < end {
+            c = b[i]
+            i = i + 1
+            drop = (drop + 1) << 7 | c & 127
+        }
+        let to = zero(b, i)
+        if drop > last.len() { return Err(bad) }
+        last = last.slice(0, last.len() - drop)
+        last.push_all(b.slice(i, to))
+        out.push_all(last)
+        out.push_all(bytes_of(0, 8 - (out.len() - from) % 8))
+        i = to + 1
+    }
+    Ok((out, i))
 }
 
 pub fn zero(b: Bytes, at: Int) -> Int {
@@ -519,51 +472,81 @@ fn is_git(name: Str) -> Bool {
 // needs a folder. Conflicts in either of those stay, as git has it.
 pub fn change(mut self: Stage, puts: List[Put], drops: List[Str]) -> Result[(), Str] {
     let mut out: Map[Int, Bool] = map()
-    let mut new: Map[Str, Put] = map()
     for path in drops {
         self.leave(path, mut out)
+        self.spoil(path)
     }
+    let mut new: Map[Str, Put] = map()
     for p in puts {
         if !is_path(p.path) { return Err("{p.path} is not a path that git can keep") }
         if p.id.len() != self.w.wide { return Err("{p.path} has no object") }
-        self.leave(p.path, mut out)
-        let under = "{p.path}/"
-        let mut i = self.first(under)
-        while i < self.files.len() && self.files[i].path.starts_with(under) {
-            if self.files[i].stage_of(self.w) == 0 { self.leave(self.files[i].path, mut out) }
-            i = i + 1
-        }
-        for (k, _) in ends(p.path) {
-            let up = p.path.slice(0, k)
-            let at = self.first(up)
-            if at < self.files.len() && self.files[at].path == up && self.files[at].stage_of(self.w) == 0 { self.leave(self.files[at].path, mut out) }
-        }
         new[p.path] = p
     }
-    let mut added: List[Entry] = []
-    for path in new.keys().sort() {
-        let Some(p) = new.get(path) else { continue }
-        for (k, _) in ends(path) {
-            if new.contains(path.slice(0, k)) { return Err("{path.slice(0, k)} cannot be a file and a folder") }
+    let mut added: List[(Int, Bytes)] = []
+    // folders that were looked at
+    let mut met: Map[Str, Bool] = map()
+    for p in new.values().sort_by(|p| p.path) {
+        let k = self.first(p.path)
+        let there = k < self.count() && self.path_of(k) == p.path && self.stage_of(k) == 0
+        // only how it is on the disk may be new
+        if !there || self.mode_of(k) != p.mode || self.id_of(k) != p.id || self.is_coming(k) { self.spoil(p.path) }
+        if there { out[k] = true } else {
+            self.leave(p.path, mut out)
+            let under = "{p.path}/"
+            let mut i = self.first(under)
+            while i < self.count() && self.path_of(i).starts_with(under) {
+                if self.stage_of(i) == 0 {
+                    out[i] = true
+                    self.spoil(self.path_of(i))
+                }
+                i = i + 1
+            }
         }
-        added.push(entry(self.w, p))
-    }
-    let mut files: List[Entry] = []
-    let mut k = 0
-    for (i, f) in self.files.with_index() {
-        if out.contains(i) { continue }
-        while k < added.len() && added[k].path < f.path {
-            files.push(added[k])
-            k = k + 1
+        for (n, _) in ends(p.path).reverse() {
+            let up = p.path.slice(0, n)
+            if met.contains(up) { break }
+            met[up] = true
+            if new.contains(up) { return Err("{up} cannot be a file and a folder") }
+            let at = self.first(up)
+            if at < self.count() && self.path_of(at) == up && self.stage_of(at) == 0 { out[at] = true }
         }
-        files.push(f)
+        added.push((k, entry(self.w, p)))
     }
-    while k < added.len() {
-        files.push(added[k])
-        k = k + 1
-    }
-    self.files = files
+    self.splice(out.keys().sort(), added)
     Ok(())
+}
+
+// Takes out some entries, and has new ones before others, both in order.
+fn splice(mut self: Stage, out: List[Int], new: List[(Int, Bytes)]) {
+    if out.is_empty() && new.is_empty() { return }
+    let count = self.count()
+    let mut b = bytes([])
+    let mut starts: List[Int] = []
+    // what is not copied yet
+    let mut from = 0
+    let mut at = 0
+    let mut o = 0
+    let mut n = 0
+    while true {
+        while n < new.len() && new[n].0 == at {
+            b.push_all(self.b.slice(from, self.starts[at]))
+            from = self.starts[at]
+            starts.push(b.len())
+            b.push_all(new[n].1)
+            n = n + 1
+        }
+        if at == count { break }
+        if o < out.len() && out[o] == at {
+            b.push_all(self.b.slice(from, self.starts[at]))
+            from = self.starts[at + 1]
+            o = o + 1
+        } else { starts.push(b.len() + self.starts[at] - from) }
+        at = at + 1
+    }
+    b.push_all(self.b.slice(from, self.starts[count]))
+    starts.push(b.len())
+    self.b = b
+    self.starts = starts
 }
 
 // Where each folder of a path ends, without its slash, and what it is.
@@ -579,20 +562,47 @@ pub fn ends(path: Str) -> List[(Int, Str)] {
 }
 
 // The first entry that is not before a path.
-fn first(self: Stage, path: Str) -> Int { self.files.partition_point(|f| f.path < path) }
+fn first(self: Stage, path: Str) -> Int {
+    let mut low = 0
+    let mut high = self.count()
+    while low < high {
+        let half = (low + high) / 2
+        if self.path_of(half) < path { low = half + 1 } else { high = half }
+    }
+    low
+}
 
-// Marks all that is at a path to go, and forgets the trees it was in.
-fn leave(mut self: Stage, path: Str, mut out: Map[Int, Bool]) {
+// Marks all that is at a path to go.
+fn leave(self: Stage, path: Str, mut out: Map[Int, Bool]) {
     let mut i = self.first(path)
-    while i < self.files.len() && self.files[i].path == path {
+    while i < self.count() && self.path_of(i) == path {
         out[i] = true
         i = i + 1
     }
-    self.trees.remove("")
-    for (k, _) in ends(path) { self.trees.remove(path.slice(0, k + 1)) }
 }
 
-fn entry(w: Where, p: Put) -> Entry {
+// Forgets the trees a path was in.
+fn spoil(mut self: Stage, path: Str) {
+    for (k, _) in ends(path).reverse() {
+        let up = path.slice(0, k + 1)
+        // then so are those it is in
+        if self.stale.contains(up) { return }
+        self.stale[up] = true
+    }
+    self.stale[""] = true
+}
+
+// What is known of the trees.
+fn known(self: Stage) -> Map[Str, (Int, Bytes)] {
+    let mut trees = self.trees ?? map()
+    if self.trees.is_none() && !self.raw.is_empty() {
+        let _ = read_trees(self.raw, 0, self.raw.len(), self.w.wide, "", mut trees)
+    }
+    for up in self.stale.keys() { trees.remove(up) }
+    trees
+}
+
+fn entry(w: Where, p: Put) -> Bytes {
     let mut b = bytes_of(0, 40)
     let when = p.seen.modified_ms
     if when > 0 {
@@ -606,35 +616,25 @@ fn entry(w: Where, p: Put) -> Entry {
     let size = p.path.len().min(0xfff)
     b.push(size >> 8)
     b.push(size & 255)
-    Entry { path: p.path, head: b }
+    b.push_all(p.path.to_bytes())
+    b.push_all(bytes_of(0, 8 - b.len() % 8))
+    b
 }
 
 fn text(self: Stage) -> Bytes {
-    let mut b = "DIRC".to_bytes()
-    push_u32(mut b, self.version)
-    push_u32(mut b, self.files.len())
-    let mut last = bytes([])
-    for f in self.files {
-        let from = b.len()
-        b.push_all(f.head)
-        let path = f.path.to_bytes()
-        if self.version == 4 {
-            let mut same = 0
-            let most = last.len().min(path.len())
-            while same < most && last[same] == path[same] { same = same + 1 }
-            push_drop(mut b, last.len() - same)
-            b.push_all(path.slice(same, path.len()))
-            b.push(0)
-            last = path
-        } else {
-            b.push_all(path)
-            let size = b.len() - from
-            b.push_all(bytes_of(0, 8 - size % 8))
-        }
-    }
+    let mut b = if self.version == 4 { self.shortened() } else { self.b }
+    b.put_u32_be(0, 0x44495243.to_uint32())
+    b.put_u32_be(4, self.version.to_uint32())
+    b.put_u32_be(8, self.count().to_uint32())
     let mut trees = bytes([])
-    if !self.trees.is_empty() {
-        let _ = self.write_trees(mut trees, "", "", 0)
+    if self.trees.is_none() {
+        if !self.raw.is_empty() {
+            let _ = without(self.raw, 0, self.raw.len(), self.w.wide, "", self.stale, mut trees)
+        }
+    } else {
+        let _ = self.write_trees(mut trees, self.known(), "", "", 0)
+    }
+    if !trees.is_empty() {
         b.push_all("TREE".to_bytes())
         push_u32(mut b, trees.len())
         b.push_all(trees)
@@ -646,6 +646,25 @@ fn text(self: Stage) -> Bytes {
     }
     let sum = name_of(self.w, b)
     b.push_all(sum)
+    b
+}
+
+// The entries as version 4 has them.
+fn shortened(self: Stage) -> Bytes {
+    let mut b = bytes_of(0, 12)
+    let mut last = bytes([])
+    for i in 0..<self.count() {
+        let path = self.path_of(i).to_bytes()
+        let from = self.starts[i]
+        b.push_all(self.b.slice(from, from + 42 + self.w.wide + (self.flags(i) >> 14 & 1) * 2))
+        let mut same = 0
+        let most = last.len().min(path.len())
+        while same < most && last[same] == path[same] { same = same + 1 }
+        push_drop(mut b, last.len() - same)
+        b.push_all(path.slice(same, path.len()))
+        b.push(0)
+        last = path
+    }
     b
 }
 
@@ -671,16 +690,18 @@ fn push_drop(mut b: Bytes, n: Int) {
 
 // What is known of the trees of a folder and those in it, as git keeps it.
 // Gives where in the files the folder ends.
-fn write_trees(self: Stage, mut b: Bytes, under: Str, name: Str, from: Int) -> Int {
+fn write_trees(self: Stage, mut b: Bytes, known: Map[Str, (Int, Bytes)], under: Str, name: Str, from: Int) -> Int {
     let mut inner = bytes([])
     let mut folders = 0
     let mut i = from
-    while i < self.files.len() && self.files[i].path.starts_with(under) {
-        let rest = self.files[i].path.slice(under.len(), self.files[i].path.len())
+    while i < self.count() {
+        let path = self.path_of(i)
+        if !path.starts_with(under) { break }
+        let rest = path.slice(under.len(), path.len())
         match rest.index_of("/") {
             Some(k) => {
                 let next = rest.slice(0, k)
-                i = self.write_trees(mut inner, "{under}{next}/", next, i)
+                i = self.write_trees(mut inner, known, "{under}{next}/", next, i)
                 folders = folders + 1
             },
             None => { i = i + 1 },
@@ -688,7 +709,7 @@ fn write_trees(self: Stage, mut b: Bytes, under: Str, name: Str, from: Int) -> I
     }
     b.push_all(name.to_bytes())
     b.push(0)
-    match self.trees.get(under) {
+    match known.get(under) {
         Some((count, id)) => {
             b.push_all("{count} {folders}\n".to_bytes())
             b.push_all(id)
@@ -705,26 +726,24 @@ fn write_trees(self: Stage, mut b: Bytes, under: Str, name: Str, from: Int) -> I
 pub fn tree(mut self: Stage) -> Result[Bytes, Str] {
     let w = self.w
     let mut torn: List[Str] = []
-    for f in self.files {
-        if f.stage_of(w) != 0 && !torn.contains(f.path) { torn.push(f.path) }
+    for i in 0..<self.count() {
+        if self.stage_of(i) != 0 && !torn.contains(self.path_of(i)) { torn.push(self.path_of(i)) }
         if torn.len() == 5 { break }
     }
     if !torn.is_empty() { return Err("there are conflicts to resolve first: {torn.join(", ")}") }
-    let known = self.trees
+    let mut known = self.known()
     let mut made: List[(Bytes, Bytes)] = []
-    let (_, id, _) = self.folder("", 0, mut made)
+    let (_, id, _) = self.folder(mut known, "", 0, mut made)
+    if made.is_empty() { return Ok(id) }
     let done = group g {
         for (k, some) in made.chunks((made.len() / 16).max(16)).with_index() {
             let own = { w with tag: "{w.tag}t{k}" }
             g.go(|| keep_all(own, some))
         }
     }
-    for d in done {
-        if let Err(e) = d {
-            self.trees = known
-            return Err(e)
-        }
-    }
+    for d in done { d? }
+    self.trees = Some(known)
+    self.stale = map()
     Ok(id)
 }
 
@@ -735,30 +754,30 @@ fn keep_all(w: Where, all: List[(Bytes, Bytes)]) -> Result[(), Str] {
 
 // The tree of one folder: where it ends in the files, its name, and whether
 // it is all there. One with only files to come has no name. Adds what is new.
-fn folder(mut self: Stage, under: Str, from: Int, mut made: List[(Bytes, Bytes)]) -> (Int, Bytes, Bool) {
-    if let Some((count, id)) = self.trees.get(under) { return (from + count, id, true) }
+fn folder(self: Stage, mut known: Map[Str, (Int, Bytes)], under: Str, from: Int, mut made: List[(Bytes, Bytes)]) -> (Int, Bytes, Bool) {
+    if let Some((count, id)) = known.get(under) { return (from + count, id, true) }
     let w = self.w
     let mut b = bytes([])
     let mut whole = true
     let mut i = from
-    while i < self.files.len() && self.files[i].path.starts_with(under) {
-        let f = self.files[i]
-        let rest = f.path.slice(under.len(), f.path.len())
-        let mut name = rest
-        let mut mode = f.mode_of()
+    while i < self.count() {
+        let path = self.path_of(i)
+        if !path.starts_with(under) { break }
+        let mut name = path.slice(under.len(), path.len())
+        let mut mode = self.mode_of(i)
         let mut id = bytes([])
-        match rest.index_of("/") {
+        match name.index_of("/") {
             Some(k) => {
-                name = rest.slice(0, k)
+                name = name.slice(0, k)
                 mode = 16384
-                let (next, tree, all) = self.folder("{under}{name}/", i, mut made)
+                let (next, tree, all) = self.folder(mut known, "{under}{name}/", i, mut made)
                 id = tree
                 i = next
                 whole = whole && all
             },
             None => {
+                if self.is_coming(i) { whole = false } else { id = self.id_of(i) }
                 i = i + 1
-                if f.is_coming(w) { whole = false } else { id = f.id_of(w) }
             },
         }
         if id.is_empty() { continue }
@@ -769,7 +788,7 @@ fn folder(mut self: Stage, under: Str, from: Int, mut made: List[(Bytes, Bytes)]
     if b.is_empty() && under != "" { return (i, b, false) }
     let (id, text) = named(w, "tree", b)
     made.push((id, text))
-    if whole { self.trees[under] = (i - from, id) }
+    if whole { known[under] = (i - from, id) }
     (i, id, whole)
 }
 
@@ -1114,7 +1133,8 @@ pub fn tidy_folders(fs: Fs, path: Str, stay: Str) {
     let mut at = path
     while let Some(k) = at.last_index_of("/") {
         at = at.slice(0, k)
-        if at.len() <= stay.len() || !(fs.list(at).map(|l| l.is_empty()) ?? false) || fs.remove(at).is_err() { break }
+        // one that is not empty is not removed, but a link to one would be
+        if at.len() <= stay.len() || fs.read_link(at).is_ok() || fs.remove(at).is_err() { break }
     }
 }
 
@@ -1491,9 +1511,9 @@ pub fn remove_tree(w: Where, to: Fs, locked_too: Bool = false) -> Result[(), Str
     if !locked_too && let Ok(why) = w.shared.read("{own}/locked") { return Err("this worktree is locked{if why.trim() == "" { "" } else { ": {why.trim()}" }}") }
     // Limen before 0.9.23 does not remove links that lead out, so those go
     // first: when they cannot, everything is as it was
-    let files = read_index({ w with git: w.shared.under(own) }).map(|s| s.files) ?? []
+    let files = read_index({ w with git: w.shared.under(own) }).map(|s| s.below("")) ?? []
     for f in files {
-        if f.mode_of() == link_mode() && to.read_link(f.path).is_ok() && to.full_path(f.path).is_err() { told(to.remove(f.path), f.path)? }
+        if f.mode == link_mode() && to.read_link(f.path).is_ok() && to.full_path(f.path).is_err() { told(to.remove(f.path), f.path)? }
     }
     // `.git` goes last, so that one left half way is still a worktree
     let names = (told(to.list(""), "the worktree")?).filter(|name| name != ".git")
@@ -1609,7 +1629,7 @@ fn first_commit(w: Where) -> Result[Str, Str] {
     // a file where there was a folder, and the other way round
     let mut later = open(w)?
     later.change([blob(w, "b", ""), blob(w, "a/z", "")], ["b.x"])?
-    let paths = later.files.map(|f| f.path)
+    let paths = later.below("").map(|f| f.path)
     later.abandon()
     assert_eq(paths, ["a/z", "b"])
     assert(!w.git.exists("index.lock"))

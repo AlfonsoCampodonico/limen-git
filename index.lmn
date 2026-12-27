@@ -14,6 +14,10 @@ pub struct Index {
     pub written: Int,
     // whether there are submodules in it
     pub modules: Bool,
+    // whether git was told not to look at some, with `update-index`
+    pub away: Bool,
+    // whether there are conflicts in it, or files that are only coming
+    pub torn: Bool,
 }
 
 // Entries one after another: where the first starts, and how many.
@@ -39,7 +43,7 @@ pub struct Known {
 // Without `trees` it is read faster, and nothing is known of whole folders.
 pub fn read(git: Fs, wide: Int, trees: Bool = true) -> Result[Index, Str] {
     let none = bytes([])
-    let Ok(info) = git.info("index") else { return Ok(Index { data: none, wide: wide, pieces: [], trees: map(), written: 0, modules: false }) }
+    let Ok(info) = git.info("index") else { return Ok(Index { data: none, wide: wide, pieces: [], trees: map(), written: 0, modules: false, away: false, torn: false }) }
     let file = (git.read("index").map_error(|e| e.message())?).to_bytes()
     if file.len() < 32 || file.u32_be(0).to_int() != 0x44495243 { return Err("the index is not one that can be read") }
     let version = file.u32_be(4).to_int()
@@ -52,6 +56,8 @@ pub fn read(git: Fs, wide: Int, trees: Bool = true) -> Result[Index, Str] {
     let mut start = 12
     let mut some = 0
     let mut modules = false
+    let mut away = false
+    let mut torn = false
     let mut i = 12
     for _ in 0..<count {
         if i + mark + 3 > b.len() { return Err("the index is cut short") }
@@ -63,6 +69,9 @@ pub fn read(git: Fs, wide: Int, trees: Bool = true) -> Result[Index, Str] {
             some = 0
         }
         some = some + 1
+        // a file that is coming has more flags
+        torn = torn || flags & 0x7000 != 0
+        away = away || flags & 0x8000 != 0
         let mode = b.u32_be(i + 24).to_int()
         modules = modules || mode == 57344
         if mode == 16384 { return Err("this repository uses a sparse index, which is not read yet") }
@@ -82,7 +91,7 @@ pub fn read(git: Fs, wide: Int, trees: Bool = true) -> Result[Index, Str] {
         i = i + size
     }
     // read by every task: counting who holds it would have them wait
-    Ok(Index { data: arena.forever(b), wide: wide, pieces: pieces, trees: known, written: info.modified_ms.value(), modules: modules })
+    Ok(Index { data: arena.forever(b), wide: wide, pieces: pieces, trees: known, written: info.modified_ms.value(), modules: modules, away: away, torn: torn })
 }
 
 // Where an entry's path starts.

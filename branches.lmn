@@ -74,6 +74,16 @@ pub fn rules_of(d: stage.Desk, tree: Bytes, paths: List[Str], over: List[(Str, S
     Ok(attributes.of_tree(d.r, d.settings, settings.attributes(d.r, d.env, d.settings), by_folder, false))
 }
 
+// What is said of files where steps are to be taken from what the index has.
+pub fn rules_after(d: stage.Desk, steps: List[turn.Step]) -> Result[attributes.Attributes, Str] {
+    let mut others: Map[Str, Option[Str]] = map()
+    for x in steps {
+        if x.path != ".gitattributes" && !x.path.ends_with("/.gitattributes") { continue }
+        others[x.path.slice(0, x.path.len() - 14)] = if let Some(f) = x.new { Some(d.reader()([f.id])?[0].to_str()) } else { None }
+    }
+    Ok(attributes.after(d.r, d.settings, settings.attributes(d.r, d.env, d.settings), others))
+}
+
 // What a worktree is to `turn`.
 pub fn tree_of(d: stage.Desk, reach: Fs, rules: attributes.Attributes) -> turn.Tree {
     let w = rules.writer(d.r)
@@ -150,7 +160,7 @@ pub fn switch(d: stage.Desk, work: Fs, wish: Wish) -> Result[Str, Str] {
         let old = if let Some(h) = was.id { (r.commit(h)?).tree } else { none }
         let new = (r.commit(to)?).tree
         let steps = turn.steps(d.w, old, new, d.reader())?
-        turn.turn(d.w, tree_of(d, work, rules_of(d, new, steps.map(|s| s.path))?), steps)?
+        turn.turn(d.w, tree_of(d, work, rules_after(d, steps)?), steps)?
     }
     if fresh && let Some(at) = id { write.branch(d.w, name, at, who, "branch: Created from {note}")? }
     let left = if was.branch == "" { hex.encode(was.id ?? bytes([])) } else { short(was.branch) }

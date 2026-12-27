@@ -26,7 +26,7 @@ fn main(root: Root) -> Result[(), Str] {
     let reach = places.reach(here.read_only(), disk.read_only())
     let mut r = repo.open(reach, reach.find(reach.path)?)?
     let rest = args.skip(1)
-    let few = args.get(0) != Some("worktree") && rest.len() <= 8 && !rest.any(|a| a.starts_with("-"))
+    let few = args.get(0) != Some("worktree") && rest.len() <= 8 && (rest.contains("--soft") || !rest.any(|a| a.starts_with("-")))
     let desk = || stage.desk(r, places.reach(here, disk), root.env, root.clock, few: few)
     match args.get(0) ?? "" {
         "log" => show_log(root.stdout, if rest.contains("-p") { own(r, root.env, soon: true) } else { r }, rest),
