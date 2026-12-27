@@ -259,17 +259,23 @@ pub fn kept(r: repo.Repo) -> fn(Bytes) -> Bytes {
 // object, or "", and how it is to be on the disk.
 pub struct Writer {
     pub why_not: fn(Str, Bytes) -> Str,
+    // whether Git LFS has yet to get it
+    pub lacks: fn(Str, Bytes) -> Bool,
     pub smudge: fn(Str, Bytes) -> Result[Bytes, Str],
 }
 
 pub fn writer(self: Attributes, r: repo.Repo) -> Writer {
     let (way, had) = (self.ways(), kept(r))
     let (shared, wide) = (r.at.shared, r.wide)
+    let lacks = |path: Str, id: Bytes| {
+        if way(path).how.lfs && let Some(p) = convert.points(had(id)) { p.size > 0 && !shared.exists("lfs/{convert.place(p)}") } else { false }
+    }
     Writer {
+        lacks: lacks,
         why_not: |path, id| {
             let w = way(path)
             if w.why_not != "" { return "{w.why_not}, which is not done here: use git for it" }
-            if w.how.lfs && let Some(p) = convert.points(had(id)) && p.size > 0 && !shared.exists("lfs/{convert.place(p)}") { return "is kept by Git LFS and is not here yet: get it with `git lfs fetch`" }
+            if lacks(path, id) { return "is kept by Git LFS and is not here yet: get it with `git lfs fetch`" }
             ""
         },
         smudge: |path, b| {

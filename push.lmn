@@ -3,11 +3,10 @@
 // remote says of it is told as git tells it.
 use config
 use hex
+use hooks
 use packs
-use places
 use remotes
 use repo
-use settings
 use stage
 use store
 use wire
@@ -342,10 +341,6 @@ fn judge(mut r: repo.Repo, wish: Push, own: List[remotes.Spec], mine: Map[Str, B
 // Runs the hook that may stop a push, as git does. Git LFS sends its files
 // from there.
 fn hook(d: stage.Desk, line: wire.Line, name: Str, url: Str, moves: List[Move]) -> Result[Str, Str] {
-    let at = d.r.at
-    let top = if at.root == "" { at.git_path } else { at.root }
-    let said = settings.at_home(config.get(d.settings, "core", "", "hookspath"), d.env.get("HOME") ?? "")
-    let path = if said == "" { "{at.shared_path}/hooks/pre-push" } else { "{places.join(top, said)}/pre-push" }
     let zero = (0..<d.r.wide * 2).map(|_| "0").join("")
     let id = |b: Bytes| if b.is_empty() { zero } else { hex.encode(b) }
     let mut text = ""
@@ -353,12 +348,7 @@ fn hook(d: stage.Desk, line: wire.Line, name: Str, url: Str, moves: List[Move]) 
         if ["same", "non-fast-forward", "stale info"].contains(m.state) { continue }
         text = "{text}{if m.new.is_empty() { "(delete)" } else { m.from }} {id(m.new)} {m.to} {id(m.old)}\n"
     }
-    let put = "limen_hook_{d.w.tag}"
-    defer if line.at.exists(put) {
-        let _ = line.at.remove(put)
-    }
-    write.told(line.at.write(put, text), put)?
-    let done = line.run(wire.finds() + "h=$1; in=$2; cd \"$3\" || exit 1; shift 3; if [ -x \"$h\" ] && [ ! -d \"$h\" ]; then exec \"$h\" \"$@\" < \"$in\" 2>&1; fi", [path, "{line.path}/{put}", top, name, url])?
+    let done = hooks.run(d, line, "pre-push", [name, url], text)?
     if done.code != 0 { return Err("the hook pre-push says no{if done.stdout.trim() == "" { "" } else { ":\n{done.stdout.trim()}" }}") }
     Ok(done.stdout)
 }

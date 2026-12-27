@@ -487,7 +487,31 @@ fn read_trees(b: Bytes, at: Int, end: Int, wide: Int, under: Str, mut out: Map[S
 // Whether a path can be in a repository: not above it, nor in its git data.
 pub fn is_path(path: Str) -> Bool {
     let zero = bytes([0]).to_str()
-    !path.contains(zero) && path.split("/").all(|p| p != "" && p != "." && p != ".." && p.to_lower() != ".git")
+    !path.contains(zero) && path.split("/").all(|p| p != "" && p != "." && p != ".." && !is_git(p))
+}
+
+// Whether some disk would take a name for `.git`, as git itself holds it: in
+// any case, with letters in it that a Mac does not see, or as Windows has it.
+fn is_git(name: Str) -> Bool {
+    // few names come this far
+    if name.len() < 4 || !name.starts_with(".") && !name.starts_with("g") && !name.starts_with("G") && name.to_bytes()[0] < 128 { return false }
+    let b = name.to_bytes()
+    let mut plain = bytes([])
+    let mut i = 0
+    while i < b.len() {
+        // U+200C to F, U+202A to E, U+206A to F, U+FEFF
+        if i + 2 < b.len() && (b[i] == 226 && (b[i + 1] == 128 && (b[i + 2] >= 140 && b[i + 2] <= 143 || b[i + 2] >= 170 && b[i + 2] <= 174) || b[i + 1] == 129 && b[i + 2] >= 170 && b[i + 2] <= 175) || b[i] == 239 && b[i + 1] == 187 && b[i + 2] == 191) {
+            i = i + 3
+            continue
+        }
+        plain.push(b[i])
+        i = i + 1
+    }
+    let low = plain.to_str().to_lower()
+    let short = low.slice(0, low.index_of(":") ?? low.len())
+    let mut end = short.len()
+    while end > 0 && [" ", "."].contains(short.slice(end - 1, end)) { end = end - 1 }
+    [".git", "git~1"].contains(short.slice(0, end))
 }
 
 // Has these in the index and not those. What is put takes the place of a

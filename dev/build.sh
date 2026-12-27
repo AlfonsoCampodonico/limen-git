@@ -2,8 +2,9 @@
 # Makes build/limen-git and build/limen-git-remote. The first may read and write
 # files, as git may, and read a few variables; it cannot reach the network or
 # start a program. Commands of it that only show something give up the right to
-# write before they begin. The second, for `fetch` and `push`, starts curl, ssh
-# and what git is set up to ask for a login.
+# write before they begin. The second, for `clone`, `fetch`, `pull` and
+# `push`, starts curl, ssh, hooks, git-lfs and what git is set up to ask for a
+# login.
 set -e
 cd "$(dirname "$0")/.."
 mkdir -p build

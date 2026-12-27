@@ -1,0 +1,41 @@
+// The hooks of a repository, and what Git LFS does: other programs, which only
+// limen-git-remote may start.
+use attributes
+use branches
+use config
+use hex
+use places
+use settings
+use stage
+use turn
+use wire
+use write
+
+// Runs a hook as git does, with this to read. One that is not there, or that
+// nobody may run, has done all it had to.
+pub fn run(d: stage.Desk, line: wire.Line, name: Str, args: List[Str], text: Str = "") -> Result[ProcessOutput, Str] {
+    let at = d.r.at
+    let top = if at.root == "" { at.git_path } else { at.root }
+    let said = settings.at_home(config.get(d.settings, "core", "", "hookspath"), d.env.get("HOME") ?? "")
+    let path = if said == "" { "{at.shared_path}/hooks/{name}" } else { "{places.join(top, said)}/{name}" }
+    let put = "limen_hook_{d.w.tag}"
+    defer if line.at.exists(put) {
+        let _ = line.at.remove(put)
+    }
+    write.told(line.at.write(put, text), put)?
+    line.run(wire.finds() + "h=$1; in=$2; cd \"$3\" || exit 1; shift 3; if [ -x \"$h\" ] && [ ! -d \"$h\" ]; then exec \"$h\" \"$@\" < \"$in\" 2>&1; fi", [path, "{line.path}/{put}", top] + args)
+}
+
+// Has Git LFS get the files of a commit that are to be written and that it
+// keeps, where a person has it set up. `new` is for a new repository, in which
+// it is to have its hooks as well: without them a push would leave files out.
+pub fn large(d: stage.Desk, line: wire.Line, remote: Str, commit: Bytes, tree: Bytes, steps: List[turn.Step], new: Bool) -> Result[(), Str] {
+    // none is kept so but by a rule in a file
+    if !d.settings.any(|e| e.section == "filter" && (e.value.starts_with("git-lfs ") || e.value.contains("/git-lfs "))) { return Ok(()) }
+    let files = steps.filter(|s| s.new.map(|f| f.mode >> 12 == 8) ?? false)
+    let w: attributes.Writer = (branches.rules_of(d, tree, files.map(|s| s.path))?).writer(d.r)
+    if !files.any(|s| s.new.map(|f| (w.lacks)(s.path, f.id)) ?? false) { return Ok(()) }
+    let script = "{wire.finds()}cd \"$1\" || exit 1; {if new { "git-lfs update >&2 || exit 1; " } else { "" }}exec git-lfs fetch \"$2\" \"$3\" >&2"
+    let done = line.run(script, [if d.r.at.root == "" { d.r.at.git_path } else { d.r.at.root }, remote, hex.encode(commit)])?
+    if done.code == 0 { Ok(()) } else { Err("Git LFS could not get its files: {wire.plain(done.stderr.to_bytes()).trim()}") }
+}
