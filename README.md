@@ -147,7 +147,7 @@ limen-git add PATH... | -A | -u
 limen-git restore [--source COMMIT] [--staged] [--worktree] PATH...
 limen-git reset [--soft | --mixed | --hard] [-q] [COMMIT]
 limen-git reset [-q] [COMMIT] [--] PATH...
-limen-git stash [push] [-u] [-k] [-m MESSAGE] [-- PATH...]
+limen-git stash [push] [-u | -p] [-k] [-m MESSAGE] [-- PATH...]
 limen-git stash list | show [-p] [STASH] | clear
 limen-git stash pop | apply [--index] [STASH]
 limen-git stash drop [STASH]
@@ -301,8 +301,14 @@ are the same on both sides come along, as with git.
 `reset --hard` and `restore` write over changes, as they do in git: there is no
 way back but the history. `stash` keeps what it sets aside before it touches a
 file, and stops where git would lose one: with paths given, when a file is in
-the place of a folder it needs. `reset --keep` and `--merge`, `stash -a`, `-S`,
-`-p` and `stash branch` are left to git.
+the place of a folder it needs. `reset --keep` and `--merge`, `stash -a`, `-S`
+and `stash branch` are left to git.
+
+`stash -p` asks about each part of each file as git does, with its keys but for
+`e`, to change a part by hand: the parts that you take are set aside, and what
+is staged stays. `/` looks for a text and not for a pattern. When the answers
+end early, what was not said yet stays where it is. Binary files have no parts
+and stay too.
 
 `rm` and `mv` stop where git would, before anything that is nowhere else is
 lost, and `clean` takes `-f` unless `clean.requireForce` says otherwise. They
@@ -415,6 +421,8 @@ it begins or does not need to touch that file.
 steps and the messages at random, and holds what they were shown against each
 other too. `dev/editor.py` uses one at a terminal, Ctrl-C and all.
 
+`dev/parts.py` gives `stash -p` the same answers in both.
+
 `dev/moments.py` changes files again in the second when git staged them, and sees that git still notices once
 limen-git has written the index.
 
@@ -469,6 +477,7 @@ What it does not do:
 | `moves.lmn`, `tags.lmn`, `origins.lmn`, `births.lmn` | `rm` and `mv`, `tag`, `remote`, `init` |
 | `picks.lmn`, `todos.lmn` | `cherry-pick`, `revert` and `rebase`, and its list of steps |
 | `undo.lmn`, `stashes.lmn`, `cleans.lmn` | `reset` and `restore`, `stash`, `clean` |
+| `parts.lmn` | the parts of a change, and which of them a person wants |
 | `limen_git_remote.lmn`, `remotes.lmn`, `push.lmn` | `fetch` and `push` |
 | `refspecs.lmn` | how settings write what a remote has and where it is |
 | `clones.lmn`, `pulls.lmn` | `clone` and `pull` |

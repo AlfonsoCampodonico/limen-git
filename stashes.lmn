@@ -8,6 +8,8 @@ use hex
 use index
 use merge
 use merges
+use parts
+use patch
 use repo
 use settings
 use stage
@@ -116,6 +118,93 @@ pub fn push(d: stage.Desk, work: Fs, wish: Push, keep: Option[fn(Bytes) -> Resul
     } else { undo.to_tree(d, work, last, targets)? }
     if wish.keep {
         undo.to_tree(d, work, index_tree, if targets.is_empty() { [""] } else { targets })?
+    }
+    Ok("Saved working directory and index state {note}")
+}
+
+// How a person is asked: what is printed, and what they answer.
+pub struct Talk {
+    pub say: fn(Bytes),
+    pub read: fn() -> Option[Str],
+}
+
+// Sets only those parts aside that a person picks, as `git stash -p`. What is
+// staged is left as it is, unless `keep` is false.
+pub fn push_parts(d: stage.Desk, work: Fs, wish: Push, talk: Talk) -> Result[Str, Str] {
+    let mut r = d.r
+    if r.at.root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
+    let was = write.head(d.w)?
+    let Some(head) = was.id else { return Err("there is no commit yet to set anything aside from") }
+    let last = (r.commit(head)?).tree
+    let known = d.index_of()?
+    if known.torn && known.files().any(|f| f.stage > 0) { return Err("there are conflicts: put them right and add them first") }
+    let mut targets: List[Str] = []
+    for p in wish.paths {
+        let t = d.path_of(p)?
+        if t != "" && known.under(t).is_empty() { return Err("`{p}` matches no files that git knows") }
+        targets.push(t)
+    }
+    let ours = |path: Str| targets.is_empty() || targets.any(|t| stage.covers(t, path))
+    // the files that differ from the last commit, whatever is staged of them
+    let mut paths: Map[Str, Bool] = map()
+    for c in changes.staged(mut r, last, known)? { paths[c.path] = true }
+    for c in (changes.disk(r, known, false, by_size: true)?).changed { paths[c.path] = true }
+    let names = paths.keys().filter(ours).sort()
+    if names.is_empty() { return Ok("No local changes to save") }
+    let there = |path: Str| r.work.read_link(path).is_ok() || r.work.exists(path) && !r.work.is_dir(path)
+    let mut now: Map[Str, write.Put] = map()
+    for p in d.keep_files(names.filter(there))? { now[p.path] = p }
+
+    let mut puts: List[write.Put] = []
+    let mut drops: List[Str] = []
+    let mut steps: List[turn.Step] = []
+    for path in names {
+        // what is new has no older side to pick parts of: as git, leave it alone
+        let Some(before) = changes.file_in(mut r, last, path)? else { continue }
+        let after = now.get(path)
+        let (old_mode, old) = before
+        let (new_mode, new) = after.map(|p| (p.mode, p.id)) ?? (0, bytes([]))
+        if old_mode == new_mode && old == new || changes.is_module(old_mode) || changes.is_module(new_mode) { continue }
+        if new_mode != 0 && old_mode >> 12 != new_mode >> 12 { return Err("{path} is another kind of file now, and its parts are for git to set aside") }
+        let mut text = bytes([])
+        patch.write(mut text, mut r, changes.Change { path: path, how: if new_mode == 0 { "D" } else { "M" }, old: old, new: new, old_mode: old_mode, new_mode: new_mode, from: "", score: 0, dirty: false }, false)?
+        let Some(found) = parts.read(text) else { continue }
+        let mut p = found
+        let more = p.ask("stash", talk.say, talk.read)
+        if p.any() {
+            let base = patch.side(mut r, old, old_mode)?
+            // the file with what is meant, or with what is left
+            let side = |rest: Bool| {
+                let mode = if new_mode != 0 && (p.runs(rest) ?? false) { new_mode } else { old_mode }
+                let whole = p.all()
+                if whole && !rest {
+                    return Ok(if new_mode == 0 { None } else { Some(write.File { path: path, mode: mode, id: new }) })
+                }
+                if whole { return Ok(Some(write.File { path: path, mode: old_mode, id: old })) }
+                Ok(Some(write.File { path: path, mode: mode, id: write.object(d.w, "blob", p.done(base, rest))? }))
+            }
+            if let Some(f) = side(false)? { puts.push(write.Put { path: path, mode: f.mode, id: f.id, seen: write.unseen() }) } else { drops.push(path) }
+            steps.push(turn.Step { path: path, old: after.map(|p| write.File { path: path, mode: p.mode, id: p.id }), new: side(true)?, torn: None })
+        }
+        if !more { break }
+    }
+    if steps.is_empty() { return Err("No changes selected") }
+
+    let (author, committer) = (someone(d, "author"), someone(d, "committer"))
+    let on = if was.branch == "" { "(no branch)" } else { branches.short(was.branch) }
+    let said = "{on}: {branches.brief(mut r, head)}"
+    let mut s = write.peek(d.w)?
+    let index_tree = s.tree()?
+    let kept = write.commit_object(d.w, index_tree, [head], author, committer, "index on {said}\n")?
+    let away = turn.steps(d.w, index_tree, last, d.reader())?
+    s.change(away.flat_map(|x| x.new.map(|f| [write.Put { path: f.path, mode: f.mode, id: f.id, seen: write.unseen() }]) ?? []), away.filter(|x| x.new.is_none()).map(|x| x.path))?
+    s.change(puts, drops)?
+    let note = if wish.message == "" { "WIP on {said}" } else { "On {on}: {wish.message}" }
+    let id = write.commit_object(d.w, s.tree()?, [head, kept], author, committer, note)?
+    write.add_stash(d.w, id, committer, note)?
+    let _ = turn.force(branches.tree_of(d, work, d.rules()), steps)?
+    if !wish.keep {
+        d.unstage(if targets.is_empty() { [r.at.root] } else { wish.paths }, last, strict: false)?
     }
     Ok("Saved working directory and index state {note}")
 }

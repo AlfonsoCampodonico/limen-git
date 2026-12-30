@@ -28,6 +28,7 @@ use worktrees
 
 // What a command is given.
 pub struct Call {
+    pub input: Stdin,
     pub out: Stdout,
     pub err: Stderr,
     pub env: Env,
@@ -57,7 +58,7 @@ pub fn run(c: Call, what: Str, rest: List[Str]) -> Result[(), Str] {
         },
         "add" => add(desk()?, rest),
         "restore" => restore(desk()?, c.full, rest),
-        "stash" => stash(c.out, desk()?, c.full, rest),
+        "stash" => stash(c.input, c.out, desk()?, c.full, rest),
         "reset" => reset(c.out, desk()?, c.full, rest),
         "blame" => show_blame(c.out, stage.desk(r, c.reach, c.env, c.clock)?, rest),
         "branch" => {
@@ -378,7 +379,7 @@ fn reset(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Re
     Ok(())
 }
 
-fn stash(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Result[(), Str] {
+fn stash(input: Stdin, out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Result[(), Str] {
     let work = reach.folder(d.r.at.root)
     let what = args.get(0) ?? ""
     let rest = args.skip(1)
@@ -414,6 +415,9 @@ fn stash(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Re
     let mut wish = stashes.Push { message: "", all: false, keep: false, paths: [] }
     let mut quiet = false
     let mut plain = false
+    // parts of it are picked, and what is staged goes too
+    let mut asks = false
+    let mut unstages = false
     let mut i = if what == "push" { 1 } else { 0 }
     if what != "push" && what != "" && !what.starts_with("-") { return Err("stash takes push, list, show, pop, apply, drop or clear") }
     while i < args.len() {
@@ -424,7 +428,11 @@ fn stash(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Re
             "--" => { plain = true },
             "-u" | "--include-untracked" => { wish.all = true },
             "-k" | "--keep-index" => { wish.keep = true },
-            "--no-keep-index" => { wish.keep = false },
+            "--no-keep-index" => {
+                wish.keep = false
+                unstages = true
+            },
+            "-p" | "--patch" => { asks = true },
             "-q" | "--quiet" => { quiet = true },
             "-m" | "--message" if i < args.len() => {
                 wish.message = args[i]
@@ -433,6 +441,13 @@ fn stash(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) -> Re
             _ if a.starts_with("-") => { return Err("stash push does not know {a}") },
             _ => wish.paths.push(a),
         }
+    }
+    if asks {
+        if wish.all { return Err("-p goes without -u: files that git does not know have no parts") }
+        wish.keep = !unstages
+        let said = stashes.push_parts(d, work, wish, stashes.Talk { say: |b| out.write(b.to_str()), read: || input.read_line() })?
+        if !quiet { out.print(said) }
+        return Ok(())
     }
     let said = stashes.push(d, work, wish)?
     if !quiet { out.print(said) }

@@ -29,7 +29,7 @@ fn main(root: Root) -> Result[(), Str] {
     let dress = |d: stage.Desk| { d with outside: Some(outside.of(d, root.exec, root.fs, |text| err.write(text))) }
     let rest = args.skip(1)
     if !["fetch", "pull", "push", "submodule"].contains(what) {
-        let done = commands.run(commands.Call { out: root.stdout, err: err, env: root.env, clock: root.clock, reach: reach, full: reach, dress: dress, known: known }, what, rest)
+        let done = commands.run(commands.Call { input: root.stdin, out: root.stdout, err: err, env: root.env, clock: root.clock, reach: reach, full: reach, dress: dress, known: known }, what, rest)
         return done.map_error(|e| if e == "" { usage() } else { e })
     }
     let d = dress(sparse.desk(known(repo.open(reach, reach.find(reach.path)?)?), reach, root.env, root.clock)?)

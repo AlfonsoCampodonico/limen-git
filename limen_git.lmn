@@ -10,6 +10,7 @@ fn main(root: Root) -> Result[(), Str] {
     if ["clone", "fetch", "pull", "push"].contains(what) { return Err("this cannot reach the network: use `limen-git-remote {what}`, which can") }
     let (here, disk) = (root.fs, root.folder("disk"))
     let done = commands.run(commands.Call {
+        input: root.stdin,
         out: root.stdout,
         err: root.stderr,
         env: root.env,
@@ -32,7 +33,7 @@ fn usage() -> Str {
         "       limen-git restore [--source COMMIT] [--staged] [--worktree] PATH...",
         "       limen-git reset [--soft | --mixed | --hard] [-q] [COMMIT]",
         "       limen-git reset [-q] [COMMIT] [--] PATH...",
-        "       limen-git stash [push] [-u] [-k] [-m MESSAGE] [--] [PATH...]",
+        "       limen-git stash [push] [-u | -p] [-k] [-m MESSAGE] [--] [PATH...]",
         "       limen-git stash list | show [-p] | pop [--index] | apply [--index] | drop | clear",
         "       limen-git commit -m MESSAGE [-a] [--amend] [--allow-empty] [--no-verify] [--no-gpg-sign]",
         "       limen-git branch [NAME [COMMIT]] | -d NAME | -D NAME | -m [OLD] NEW",
