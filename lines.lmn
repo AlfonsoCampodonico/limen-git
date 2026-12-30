@@ -746,8 +746,8 @@ fn settle_groups(ids: List[Int], mut on: List[Bool], mut other: List[Bool], side
                 }
                 if size == g.to - g.from { break }
             }
-            if g.to != highest && beside != -1 {
-                while o.to == o.from && raise(ids, mut on, mut g) { o = ahead(other, o) }
+            if beside != -1 {
+                while g.to != highest && o.to == o.from && raise(ids, mut on, mut g) { o = ahead(other, o) }
                 if let Some((others, names)) = again && (g.from != began.from || g.to != began.to) {
                     let (p, q) = (g, o)
                     let (gone, came) = changed((p.from..<p.to).map(|i| ids[i]), (q.from..<q.to).map(|i| others[i]), names)

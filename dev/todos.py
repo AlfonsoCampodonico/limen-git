@@ -216,6 +216,11 @@ def held(what, a, b):
             # git 2.56 no longer takes a commit that it drops for one that became another
             if set(y.get(k, b"").splitlines()) <= set(x.get(k, b"").splitlines()):
                 x[k] = y[k] = b""
+    # after a skip git may count one that is no longer in the message
+    plain = lambda t: re.sub(rb"combination of \d+|message #\d+", b"", t)
+    miscounted = [k for k in ("MERGE_MSG", "rebase-merge/message", "rebase-merge/message-squash", "../../saw") if x.get(k, b"") != y.get(k, b"") and plain(x.get(k, b"")) == plain(y.get(k, b""))]
+    for k in miscounted:
+        x[k] = y[k]
     wrong = [k for k in sorted({**x, **y}) if x.get(k) != y.get(k)]
     if wrong or (a.returncode == 0) != (b.returncode == 0):
         print(f"seed {seed}: {what}\n here: {a.returncode} {a.stdout.decode()}{a.stderr.decode()}\n git: {b.returncode} {b.stdout.decode()}{b.stderr.decode()}")
@@ -225,6 +230,8 @@ def held(what, a, b):
             print("\n".join(l for l in difflib.unified_diff(old, new, n=0, lineterm="") if not l.startswith(("---", "+++", "@@")))[:1500])
         print("left in", top)
         sys.exit(1)
+    if miscounted:
+        again("git miscounted")
 
 
 def begun(where=None):

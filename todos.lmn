@@ -126,8 +126,10 @@ fn meant(title: Str) -> Option[Str] {
 pub fn arrange(all: List[Step], title: fn(repo.Commit) -> Str, named: fn(Str) -> Option[Bytes]) -> List[Step] {
     let mut called: Map[Str, Int] = map()
     let mut titles: List[Str] = []
-    let mut after: Map[Int, List[Int]] = map()
-    // where the last of a commit's own list is
+    // what comes right after each, and the last that was put after it for itself:
+    // one for a fixup goes after all those that are for the same as that fixup
+    let mut next = all.map(|_| -1)
+    let mut tail = all.map(|_| -1)
     let mut out = all
     let mut moved: Map[Int, Bool] = map()
     for (i, x) in all.with_index() {
@@ -150,19 +152,22 @@ pub fn arrange(all: List[Step], title: fn(repo.Commit) -> Str, named: fn(Str) ->
         }
         out[i] = { x with word: if t.starts_with("fixup!") { "fixup" } else if t.starts_with("amend!") { "fixup -C" } else { "squash" } }
         moved[i] = true
-        after[to] = (after.get(to) ?? []) + [i]
+        let at = if tail[to] < 0 { to } else { tail[to] }
+        next[i] = next[at]
+        next[at] = i
+        tail[to] = i
     }
     if moved.is_empty() { return all }
     let mut placed: List[Step] = []
     for i in 0..<all.len() {
-        if !moved.contains(i) { put(out, after, i, mut placed) }
+        if moved.contains(i) { continue }
+        let mut k = i
+        while k >= 0 {
+            placed.push(out[k])
+            k = next[k]
+        }
     }
     placed
-}
-
-fn put(all: List[Step], after: Map[Int, List[Int]], i: Int, mut out: List[Step]) {
-    out.push(all[i])
-    for k in after.get(i) ?? [] { put(all, after, k, mut out) }
 }
 
 // ---------- one message of several ----------
@@ -323,6 +328,13 @@ test "each goes after what it is for" {
     let title = |c: repo.Commit| ["", "one", "two", "fixup! one", "squash! tw", "amend! fixup! one", "fixup! 02", "fixup! gone"][c.id[0]]
     let out = arrange(all, title, |name| if name == "02" { Some(bytes([2])) } else { None })
     assert_eq(out.map(|x| "{x.word} {x.c.map(|c| c.id[0]) ?? 0}").join(","), "pick 1,fixup 3,fixup -C 5,pick 2,squash 4,fixup 6,pick 7")
+}
+
+test "one for a fixup goes after the others" {
+    let names = ["one", "squash! one", "fixup! 01", "fixup! 03", "squash! squash! one", "squash! fixup! 01"]
+    let all = names.with_index().map(|x| of("pick", commit(x.0 + 1, x.1)))
+    let out = arrange(all, |c| names[c.id[0] - 1], |name| name.parse_int().map(|n| bytes([n])))
+    assert_eq(out.map(|x| x.c.map(|c| c.id[0]) ?? 0), [1, 2, 3, 5, 6, 4])
 }
 
 test "messages of several" {

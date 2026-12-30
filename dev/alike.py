@@ -41,6 +41,8 @@ def change(lines, kinds):
 os.mkdir(theirs)
 git("init", "-q", "-b", "main")
 git("config", "user.name", "Ann")
+git("config", "gc.auto", "0")
+git("config", "maintenance.auto", "false")
 git("config", "user.email", "ann@example.com")
 base, one, two = [], [], []
 for _ in range(files):
