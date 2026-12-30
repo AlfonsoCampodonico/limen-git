@@ -171,7 +171,9 @@ def change(few=True):
         r = rng.random()
         there = files()
         if r < 0.15 or len(there) < 4:
-            write(f"n{rng.randint(0, 60)}", f"{rng.random()}\n" * rng.randint(1, 9))
+            # with lines that are all the same older ones have larger conflicts
+            name, line = f"n{rng.randint(0, 60)}", rng.random()
+            write(name, "".join(f"{line if version >= (2, 54) else line + k}\n" for k in range(rng.randint(1, 9))))
         elif r < 0.2:
             p = rng.choice(there)
             for w in mine, theirs:

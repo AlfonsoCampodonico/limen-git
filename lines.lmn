@@ -87,8 +87,8 @@ pub fn compare(a: Bytes, b: Bytes) -> Diff {
     let (gone, came) = changed(x, y, names, if from > 0 || end < na { Some(others) } else { None })
     let mut gone = gone
     let mut came = came
-    settle_groups(x, mut gone, came, Some(old))
-    settle_groups(y, mut came, gone, Some(new))
+    settle_groups(x, mut gone, mut came, Some(old), None)
+    settle_groups(y, mut came, mut gone, Some(new), None)
     Diff { old: old, new: new, before: breaks(a, from), runs: gather(gone, came) }
 }
 
@@ -605,8 +605,8 @@ fn matched_in(x: List[Int], y: List[Int], names: Int) -> List[Run] {
     h.walk(0, x.len(), 0, y.len())
     let mut gone = h.gone
     let mut came = h.came
-    settle_groups(x, mut gone, came, None)
-    settle_groups(y, mut came, gone, None)
+    settle_groups(x, mut gone, mut came, None, Some((y, names)))
+    settle_groups(y, mut came, mut gone, None, Some((x, names)))
     gather(gone, came)
 }
 
@@ -722,12 +722,15 @@ fn ahead(on: List[Bool], g: Group) -> Group {
 // and say the same change: `}` and the function after it, or the function and
 // its own `}`. They go to the last place next to a change on the other side,
 // else where a reader would put them when `side` is given, else as far down as
-// they can. Those they run into join them.
-fn settle_groups(ids: List[Int], mut on: List[Bool], other: List[Bool], side: Option[Side]) {
+// they can. Those they run into join them. With `again`, the lines of the other
+// side and below what number all are, two changes that came to stand side by side
+// are compared once more, for they may have lines in common by now.
+fn settle_groups(ids: List[Int], mut on: List[Bool], mut other: List[Bool], side: Option[Side], again: Option[(List[Int], Int)]) {
     let mut g = after(on, Group { from: 0, to: -1 })
     let mut o = after(other, Group { from: 0, to: -1 })
     while true {
         if g.to > g.from {
+            let began = g
             let mut highest = 0
             let mut beside = -1
             let mut size = 0
@@ -745,6 +748,12 @@ fn settle_groups(ids: List[Int], mut on: List[Bool], other: List[Bool], side: Op
             }
             if g.to != highest && beside != -1 {
                 while o.to == o.from && raise(ids, mut on, mut g) { o = ahead(other, o) }
+                if let Some((others, names)) = again && (g.from != began.from || g.to != began.to) {
+                    let (p, q) = (g, o)
+                    let (gone, came) = changed((p.from..<p.to).map(|i| ids[i]), (q.from..<q.to).map(|i| others[i]), names)
+                    for (i, c) in gone.with_index() { on[p.from + i] = c }
+                    for (i, c) in came.with_index() { other[q.from + i] = c }
+                }
             } else if g.to != highest && let Some(s) = side {
                 let mut best = (-1, 0, 0)
                 for to in highest.max(g.to - size - 1).max(g.to - 100)..<g.to + 1 {

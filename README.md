@@ -421,6 +421,9 @@ it begins or does not need to touch that file.
 steps and the messages at random, and holds what they were shown against each
 other too. `dev/editor.py` uses one at a terminal, Ctrl-C and all.
 
+`dev/alike.py` has both merge files with the same few lines many times. limen-git
+merges those as git 2.54 does, which has fewer conflicts there than older ones.
+
 `dev/parts.py` gives `stash -p` the same answers in both.
 
 `dev/moments.py` changes files again in the second when git staged them, and sees that git still notices once
