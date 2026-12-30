@@ -128,7 +128,8 @@ def state(where):
             # which stay short when the editor failed
             text = re.sub(rb"(?m)^((?:fixup -[cC]|\w+) [0-9a-f]{7})[0-9a-f]*", rb"\1", text)
         if n == "current-fixups":
-            text = b"\n".join(l for l in text.splitlines() if l)
+            # git 2.56 says there which kind of fixup it was
+            text = b"\n".join(re.sub(rb"^fixup -[cC] ", b"fixup ", l) for l in text.splitlines() if l)
         if n == "message":
             text = re.sub(rb"\n*# Conflicts:\n(#\t.*\n?)*", b"", text).rstrip(b"\n")
         out[f"rebase-merge/{n}"] = text
