@@ -331,6 +331,8 @@ pub struct Commit {
 
 pub fn commit(mut self: Repo, id: Bytes) -> Result[Commit, Str] {
     self.ahead.asked = self.ahead.asked + 1
+    // from here on it takes less to have read the packs' indexes whole
+    if self.ahead.asked == 16 { self.store.warm() }
     if self.ahead.size == 0 || self.ahead.asked < self.ahead.wait { return parse(self.store.read_as(id, 1)?, id, self.wide) }
     let (pack, at) = self.store.find(id)
     // where there are many objects, looking for the next commits takes longer

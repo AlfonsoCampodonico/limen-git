@@ -96,6 +96,9 @@ Writing, in the same two repositories:
 | `worktree add` | 225 | 273 | 888 | 1,259 |
 | `worktree remove` | 228 | 322 | 318 | 462 |
 
+In limen-lang, `switch` between two commits that are 5,600 files apart takes 321
+back and 212 forward again, and git 404 and 221.
+
 The big folder has 7,586 files in the first and 2,000 in the second. What takes
 two or three milliseconds is mostly starting, where git is a little faster.
 
@@ -107,7 +110,7 @@ the other end in a folder of the same machine, unless it says GitHub:
 | `clone` | 1,253 | 1,683 |
 | `clone`, from GitHub | 4,011 | 4,272 |
 | `clone --depth=1` | 573 | 621 |
-| `pull` of one commit | 48 | 41 |
+| `pull` of one commit | 40 | 49 |
 | `fetch` of all | 1,390 | 1,800 |
 | `fetch` of all, from GitHub | 3,550 | 3,950 |
 | `fetch` with nothing new, from GitHub | 110 | 170 |

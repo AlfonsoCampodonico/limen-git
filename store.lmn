@@ -45,6 +45,10 @@ struct Pack {
     places: List[Bytes],
     size: Int,
     windows: List[Bytes],
+    // how many of those were read one by one, and how many objects looked for
+    // in them
+    loads: Int,
+    looks: Int,
     // all of it, when that was read
     all: Bytes,
 }
@@ -72,7 +76,7 @@ fn open_pack(git: Fs, path: Str) -> Option[Pack] {
     let Ok(info) = git.info("{path}.pack") else { return None }
     let none = (0..<256).map(|_| bytes([]))
     let windows = (0..<info.size / window() + 1).map(|_| bytes([]))
-    Some(Pack { path: path, fan: head, count: head.u32_be(1028).to_int(), parts: 0, names: none, places: none, size: info.size, windows: windows, all: bytes([]) })
+    Some(Pack { path: path, fan: head, count: head.u32_be(1028).to_int(), parts: 0, names: none, places: none, size: info.size, windows: windows, loads: 0, looks: 0, all: bytes([]) })
 }
 
 fn range(self: Pack, first: Int) -> (Int, Int) {
@@ -374,7 +378,14 @@ fn near(mut self: Store, pack: Int, at: Int) -> (Bytes, Int) {
     if at + 128 < self.packs[pack].all.len() { return (self.packs[pack].all, at) }
     let w = at / window()
     let start = w * window()
+    self.packs[pack].looks = self.packs[pack].looks + 1
     if self.packs[pack].windows[w].is_empty() {
+        // where they are far from each other the rest of a window is of no use
+        if self.packs[pack].loads >= 32 && self.packs[pack].looks < self.packs[pack].loads * 2 {
+            let read = self.git.read_at("{self.packs[pack].path}.pack", at, overlap()) ?? bytes([])
+            return (read + bytes_of(0, 64), 0)
+        }
+        self.packs[pack].loads = self.packs[pack].loads + 1
         let read = self.git.read_at("{self.packs[pack].path}.pack", start, window() + overlap()) ?? bytes([])
         self.packs[pack].windows[w] = read + bytes_of(0, 64)
     }
