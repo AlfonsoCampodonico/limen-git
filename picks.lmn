@@ -1109,6 +1109,9 @@ pub fn rebase_on(d: stage.Desk, work: Fs, skip: Bool, no_hooks: Bool, no_sign: B
     let stopped = hex.decode(state_of(d, "stopped-sha").trim()) ?? bytes([])
     let last = r.commit(head)?
     let clean = k.first == k.tree
+    // the steps may be fewer since they were edited, which git notes before it
+    // has anything against going on
+    if !clean { write.state(d.w, "rebase-merge/end", "{course.total}\n")? }
     if d.outside.is_none() && half && clean { return Err("a message is to be written, which needs an editor, and limen-git starts no other programs: use limen-git-remote") }
     k.joint = todos.Joint { all: state_of(d, "message-squash"), one: one, names: state_of(d, "current-fixups").lines().filter(|l| l != "") }
     k.joined = true
