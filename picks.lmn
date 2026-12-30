@@ -13,7 +13,9 @@ use patch
 use repo
 use settings
 use stage
+use stashes
 use store
+use todos
 use turn
 use undo
 use write
@@ -31,6 +33,8 @@ pub struct Wish {
     pub ff: Bool,
     // commits that change nothing are picked too
     pub empty: Bool,
+    // one of a rebase of which nothing is left is dropped, and does not stop it
+    pub drop: Bool,
     pub no_hooks: Bool,
     pub no_sign: Bool,
 }
@@ -46,7 +50,16 @@ pub struct Move {
     pub no_sign: Bool,
     // what the histories are to call it: "rebase", or how a pull was asked for
     pub called: Str,
+    // a person is to see the steps first, and may change them
+    pub ask: Bool,
+    // what is for another commit goes into it: `fixup! TITLE` and the like.
+    // `None` for as the settings say
+    pub join: Option[Bool],
+    // what is not committed is put aside for as long
+    pub aside: Option[Bool],
 }
+
+pub fn move() -> Move { Move { upstream: "", branch: "", onto: "", force: false, no_hooks: false, no_sign: false, called: "rebase", ask: false, join: None, aside: None } }
 
 // Where the picking is.
 struct Work {
@@ -68,16 +81,27 @@ struct Work {
     // hooks run at each commit, so each is written on its own
     live: Bool,
     sign: Option[fn(Bytes) -> Result[Str, Str]],
+    // the commits that are becoming one, and whether any has done so yet
+    joint: todos.Joint,
+    joined: Bool,
+    // those old commits that will have the same new one
+    pending: List[Bytes],
 }
 
-// Why it stopped at a commit.
+// Why it stopped at a commit, or after it if nothing is wrong.
 struct Stop {
+    word: Str,
+    // for a `break` the last one made
     c: repo.Commit,
     message: Str,
     // `None` when nothing is left of it
     joined: Option[merges.Joined],
     // what a hook has against it, "" for nothing
     why: Str,
+    // the last commit is to be amended with what is there when it goes on
+    amend: Bool,
+    // it was committed, and only its message could not be written again
+    made: Bool,
 }
 
 fn what(wish: Wish) -> Str {
@@ -128,7 +152,7 @@ fn begin(d: stage.Desk, at: Bytes, no_sign: Bool, hooks: List[Str]) -> Result[Wo
     let s = write.peek(d.w)?
     if s.torn() { return Err("there are conflicts: put them right and add them first") }
     let tree = (r.commit(at)?).tree
-    Ok(Work { r: r, how: merges.rules(d)?, s: s, at: at, tree: tree, log: [], pairs: [], said: [], called: "rebase", was: write.head(d.w)?, first: tree, live: d.hooked(hooks), sign: d.signer(no_sign, settings.anyone(d.settings, d.env, d.clock))? })
+    Ok(Work { r: r, how: merges.rules(d)?, s: s, at: at, tree: tree, log: [], pairs: [], said: [], called: "rebase", was: write.head(d.w)?, first: tree, live: d.hooked(hooks), sign: d.signer(no_sign, settings.anyone(d.settings, d.env, d.clock))?, joint: todos.joint(), joined: false, pending: [] })
 }
 
 // Does to the tree what a commit did, or takes it back.
@@ -226,13 +250,77 @@ fn tell(mut k: Work) -> Result[(), Str] {
     Ok(())
 }
 
-// Goes through some commits as long as nothing is in the way, and gives how
-// many went well and why it stopped at the next.
-fn go_on(d: stage.Desk, work: Fs, mut k: Work, all: List[repo.Commit], wish: Wish, rebase: Bool) -> Result[(Int, Option[Stop]), Str] {
+// Notes that a commit became the last one made, or will be part of it.
+fn passed(mut k: Work, id: Bytes, more: Bool) {
+    k.pending.push(id)
+    if more { return }
+    for p in k.pending { k.pairs.push((p, k.at)) }
+    k.pending = []
+}
+
+// Has a person write the message of the last commit again. An `Err` is why
+// that came to nothing.
+fn say_again(d: stage.Desk, work: Fs, mut k: Work) -> Result[(), Str] {
+    settle(d, work, mut k, true)?
+    let last = k.r.commit(k.at)?
+    let (author, text) = stage.parts_of(last)?
+    let vars = d.told(author: Some(author))
+    if d.hooked(["pre-commit"]) {
+        if !d.hook("pre-commit", [], vars: vars.filter(|v| v.0 != "GIT_EDITOR"))? { return Err("the hook pre-commit says no") }
+        // which may have staged more
+        k.s = write.peek(d.w)?
+        k.tree = k.s.tree()?
+        k.first = k.tree
+    }
+    let text = d.written(text, ["message"], vars, false, true)?
+    amend(d, work, mut k, last, author, text, "reword")
+}
+
+// Puts another commit in the place of the last one.
+fn amend(d: stage.Desk, work: Fs, mut k: Work, last: repo.Commit, author: write.Person, text: Str, word: Str) -> Result[(), Str] {
+    k.at = write.commit_object(d.w, k.tree, last.parents, author, settings.person(d.settings, d.env, d.clock, "committer")?, text, sign: k.sign)?
+    if k.at != last.id { k.log.push((k.at, "{k.called} ({word}): {text.lines().get(0) ?? ""}")) }
+    if !k.live { return Ok(()) }
+    settle(d, work, mut k, true)?
+    let _ = d.hook("post-commit", [], vars: d.told())?
+    let _ = d.hook("post-rewrite", ["amend"], text: "{hex.encode(last.id)} {hex.encode(k.at)}\n", vars: d.told())?
+    Ok(())
+}
+
+// Has the last commit be of what is there now, with the message of all that
+// went into it.
+fn meld(d: stage.Desk, work: Fs, mut k: Work, word: Str, last: Bool) -> Result[(), Str] {
+    let had = k.r.commit(k.at)?
+    let (author, _) = stage.parts_of(had)?
+    let before = if let Some(p) = had.parents.first() { (k.r.commit(p)?).tree } else { bytes([]) }
+    if k.tree == before && had.tree != before { return Err("nothing would be left of it and of the one it goes into") }
+    let asks = last && k.joint.one.is_none()
+    let mut text = if last { k.joint.one ?? k.joint.all } else { k.joint.all }
+    if k.live {
+        settle(d, work, mut k, true)?
+        let vars = d.told(author: Some(author))
+        text = if asks { d.written(text, ["message"], vars, true, true)? } else { d.worded(text, ["message"], vars, true, plain: true)? }
+    }
+    amend(d, work, mut k, had, author, text, word)?
+    k.joined = true
+    Ok(())
+}
+
+fn gone() -> Str { "nothing is left of it" }
+
+// Goes through some steps as long as nothing is in the way, and gives how
+// many are done and why it stopped at the next.
+fn go_on(d: stage.Desk, work: Fs, mut k: Work, all: List[todos.Step], wish: Wish, rebase: Bool) -> Result[(Int, Option[Stop]), Str] {
     let committer = settings.person(d.settings, d.env, d.clock, "committer")?
     let mut n = 0
-    for c in all {
-        if !wish.no_commit && c.parents.first() == Some(k.at) && wish.ff && c.parents.len() == 1 {
+    for x in all {
+        n = n + 1
+        if x.rests() { continue }
+        let Some(c) = x.c else { return Ok((n - 1, Some(Stop { word: x.word, c: k.r.commit(k.at)?, message: "", joined: None, why: "", amend: false, made: false }))) }
+        let more = rebase && todos.goes_on(all, n)
+        let into = x.joins()
+        let stop = |message: Str, joined: Option[merges.Joined], why: Str, amend: Bool, made: Bool| Ok((n - 1, Some(Stop { word: x.word, c: c, message: message, joined: joined, why: why, amend: amend, made: made })))
+        if !into && !wish.no_commit && c.parents.first() == Some(k.at) && wish.ff && c.parents.len() == 1 {
             k.at = c.id
             if c.tree != k.tree {
                 let steps = turn.steps(d.w, k.tree, c.tree, d.reader())?
@@ -240,26 +328,44 @@ fn go_on(d: stage.Desk, work: Fs, mut k: Work, all: List[repo.Commit], wish: Wis
                 k.tree = k.s.tree()?
             }
             k.log.push((c.id, "{if rebase { k.called } else { "cherry-pick" }}: fast-forward"))
-            k.pairs.push((c.id, c.id))
-            n = n + 1
+            if x.word == "edit" { return stop(message_of(c), None, "", true, false) }
+            if x.word == "reword" && let Err(e) = say_again(d, work, mut k) { return stop(message_of(c), None, e, true, true) }
+            passed(mut k, c.id, more)
             continue
         }
         let mut message = if rebase { message_of(c) } else { new_message(mut k, c, wish)? }
         let (writer, _) = stage.parts_of(c)?
+        if into {
+            let last = k.r.commit(k.at)?
+            if k.joint.names.is_empty() { k.joined = false }
+            k.joint.add(x.word, c.id, message, message_of(last))
+            message = k.joint.all
+        }
         let had = k.tree
         let j = put_on(d, mut k, c, wish.undo, wish.main)?
         for note in j.notes { k.said.push(note) }
-        if !j.torn.is_empty() { return Ok((n, Some(Stop { c: c, message: message, joined: Some(j), why: "" }))) }
-        n = n + 1
+        if !j.torn.is_empty() { return stop(message, Some(j), "", into, false) }
         if wish.no_commit { continue }
         if k.tree == had {
             let nothing = was_empty(mut k.r, c)?
-            if rebase && !nothing {
-                k.said.push("dropping {hex.encode(c.id)} {subject(message)} -- patch contents already upstream")
-                k.pairs.push((c.id, k.at))
+            if rebase && !nothing && !wish.drop && !into { return stop(message, None, gone(), false, false) }
+            if rebase && !nothing && wish.drop {
+                k.said.push("dropping {hex.encode(c.id)} {subject(message_of(c))} -- patch contents already upstream")
+                if into && !more {
+                    // what went in before it still has to be told as one
+                    if k.joined && let Err(e) = meld(d, work, mut k, x.plain(), true) { return stop(message, None, e, true, false) }
+                    k.joint = todos.joint()
+                }
+                passed(mut k, c.id, more)
                 continue
             }
-            if !rebase && !(wish.empty && nothing) { return Ok((n - 1, Some(Stop { c: c, message: message, joined: None, why: "" }))) }
+            if !rebase && !(wish.empty && nothing) { return stop(message, None, "", false, false) }
+        }
+        if into {
+            if let Err(e) = meld(d, work, mut k, x.plain(), !more) { return stop(message, None, e, true, false) }
+            if !more { k.joint = todos.joint() }
+            passed(mut k, c.id, more)
+            continue
         }
         if message.trim() == "" && !rebase { return Err("{hex.encode(c.id)} has no message, which is for git to pick") }
         let author = if wish.undo { settings.person(d.settings, d.env, d.clock, "author")? } else { writer }
@@ -267,7 +373,7 @@ fn go_on(d: stage.Desk, work: Fs, mut k: Work, all: List[repo.Commit], wish: Wis
             settle(d, work, mut k, rebase)?
             match d.worded(message, ["message"], d.told(), true, plain: true) {
                 Ok(text) => { message = text },
-                Err(e) => { return Ok((n - 1, Some(Stop { c: c, message: message, joined: None, why: e }))) },
+                Err(e) => { return stop(message, None, e, false, false) },
             }
         }
         // as git does when it adds to a message
@@ -275,15 +381,17 @@ fn go_on(d: stage.Desk, work: Fs, mut k: Work, all: List[repo.Commit], wish: Wis
         match write.commit_object(d.w, k.tree, [k.at], author, committer, message, sign: k.sign) {
             Ok(id) => { k.at = id },
             // what went well before stays
-            Err(e) if k.sign.is_some() && (rebase || k.live) => { return Ok((n - 1, Some(Stop { c: c, message: message, joined: None, why: e }))) },
+            Err(e) if k.sign.is_some() && (rebase || k.live) => { return stop(message, None, e, false, false) },
             Err(e) => { return Err(e) },
         }
-        k.log.push((k.at, "{if rebase { "{k.called} (pick)" } else { what(wish) }}: {message.lines().get(0) ?? ""}"))
-        k.pairs.push((c.id, k.at))
+        k.log.push((k.at, "{if rebase { "{k.called} ({x.word})" } else { what(wish) }}: {message.lines().get(0) ?? ""}"))
         if k.live {
             settle(d, work, mut k, rebase)?
             let _ = d.hook("post-commit", [], vars: d.told())?
         }
+        if x.word == "edit" { return stop(message, None, "", true, false) }
+        if x.word == "reword" && let Err(e) = say_again(d, work, mut k) { return stop(message, None, e, false, true) }
+        passed(mut k, c.id, more)
     }
     Ok((n, None))
 }
@@ -366,7 +474,7 @@ pub fn pick(d: stage.Desk, work: Fs, wish: Wish) -> Result[(Str, Bool), Str] {
         k.tree = staged
     }
     k.first = k.tree
-    let (n, stop) = go_on(d, work, mut k, all, wish, false)?
+    let (n, stop) = go_on(d, work, mut k, all.map(|c| todos.of("pick", c)), wish, false)?
     end_picks(d, work, mut k, head, all, n, stop, wish, many)
 }
 
@@ -445,7 +553,7 @@ fn left_of(d: stage.Desk, mut r: repo.Repo, file: Str) -> Result[(List[repo.Comm
     let mut undo = false
     for l in (d.w.git.read(file) ?? "").lines() {
         let l = l.trim()
-        if l == "" || l.starts_with("#") || l == "noop" { continue }
+        if l == "" || l.starts_with("#") { continue }
         let parts = l.split(" ")
         if parts.len() < 2 || !["pick", "p", "revert"].contains(parts[0]) { return Err("`{l}` is still to be done, which is for git to do") }
         if parts[0] == "revert" { undo = true }
@@ -479,7 +587,7 @@ pub fn resume(d: stage.Desk, work: Fs, undo: Bool, skip: Bool, no_hooks: Bool, n
     }
     if !many { return Ok((said.trim(), true)) }
     let orig = hex.decode((d.w.git.read("sequencer/head") ?? "").trim()) ?? bytes([])
-    let wish = options(d, Wish { names: [], undo: undo, no_commit: false, record: false, main: 0, ff: false, empty: false, no_hooks: no_hooks, no_sign: no_sign })
+    let wish = options(d, Wish { names: [], undo: undo, no_commit: false, record: false, main: 0, ff: false, empty: false, drop: false, no_hooks: no_hooks, no_sign: no_sign })
     let d = if let Some(l) = (d.w.git.read("sequencer/opts") ?? "").lines().find(|l| l.trim().starts_with("gpg-sign =")) { d.signing(key: l.slice((l.index_of("=") ?? 0) + 1, l.len()).trim()) } else { d }
     let rest = todo.skip(1)
     let Some(head) = (write.head(d.w)?).id else { return Err("there is no commit yet to go on from") }
@@ -490,7 +598,7 @@ pub fn resume(d: stage.Desk, work: Fs, undo: Bool, skip: Bool, no_hooks: Bool, n
         return Ok((said.trim(), true))
     }
     stops(d, at_each(), no_hooks, no_sign)?
-    let (n, stop) = go_on(d, work, mut k, rest, wish, false)?
+    let (n, stop) = go_on(d, work, mut k, rest.map(|c| todos.of("pick", c)), wish, false)?
     let (more, done) = end_picks(d, work, mut k, orig, rest, n, stop, wish, true)?
     Ok((said + more, done))
 }
@@ -554,11 +662,57 @@ struct Course {
 
 fn state_of(d: stage.Desk, name: Str) -> Str { d.w.git.read("rebase-merge/{name}") ?? "" }
 
-fn lines_of(mut r: repo.Repo, all: List[repo.Commit]) -> Result[Str, Str] {
+// The lines of some steps, with `brief` as a person is to see them.
+fn lines_of(mut r: repo.Repo, all: List[todos.Step], brief: Bool = false) -> Result[Str, Str] {
     let mut out = ""
-    for c in all { out = out + "pick {hex.encode(c.id)} {subject(message_of(c))}{if was_empty(mut r, c)? { " # empty" } else { "" }}\n" }
+    for x in all {
+        let Some(c) = x.c else {
+            out = out + "{x.word}\n"
+            continue
+        }
+        let note = match x.note {
+            Some(n) => n,
+            None => "{subject(message_of(c))}{if was_empty(mut r, c)? { " # empty" } else { "" }}",
+        }
+        out = out + "{x.word} {if brief { r.store.brief(c.id) } else { hex.encode(c.id) }}{if note == "" { "" } else { " {note}" }}\n"
+    }
     Ok(out)
 }
+
+// Has a person change the steps that are to come, and gives what they left.
+fn asked(d: stage.Desk, mut r: repo.Repo, all: List[todos.Step], what: Str, first: Bool) -> Result[(List[todos.Step], Str), Str] {
+    let Some(o) = d.outside else { return Err(no_ask()) }
+    let sign = config.get(d.settings, "core", "", "commentchar") + config.get(d.settings, "core", "", "commentstring")
+    if sign != "" && sign != "#" { return Err("core.commentChar is `{sign}`, and a list with that is for git to have changed") }
+    let file = "rebase-merge/git-rebase-todo"
+    let had = write.told(d.w.git.read(file), file)
+    let text = lines_of(mut r, all, brief: true)? + todos.help(what)
+    write.state(d.w, file, text)?
+    write.state(d.w, "{file}.backup", lines_of(mut r, all)?)?
+    let done = left_by(d, mut r, (o.edit)(file, true), all, file, !first || d.w.git.exists("rebase-merge/done"))
+    // what was to come before still is
+    if done.is_err() && let Ok(text) = had { write.state(d.w, file, text)? }
+    done
+}
+
+// The steps that a person left in a file, with what there is to say of them.
+fn left_by(d: stage.Desk, mut r: repo.Repo, done: Result[Bool, Str], all: List[todos.Step], file: Str, begun: Bool) -> Result[(List[todos.Step], Str), Str] {
+    if !done? { return Err("there is no editor to show the steps in: set GIT_SEQUENCE_EDITOR, GIT_EDITOR or core.editor") }
+    let out = todos.read(mut r, write.told(d.w.git.read(file), file)?, begun)?
+    let check = config.get(d.settings, "rebase", "", "missingcommitscheck").to_lower()
+    if check != "warn" && check != "error" { return Ok((out, "")) }
+    let mut there: Map[Bytes, Bool] = map()
+    for x in out {
+        if let Some(c) = x.c { there[c.id] = true }
+    }
+    let gone = all.filter(|x| x.c.map(|c| !there.contains(c.id)) ?? false)
+    if gone.is_empty() { return Ok((out, "")) }
+    let names = (lines_of(mut r, gone, brief: true)?).trim().replace("\n", ", ")
+    if check == "error" { return Err("these are in no line any more, and rebase.missingCommitsCheck wants a `drop` for each: {names}") }
+    Ok((out, "These are in no line any more, and are left out: {names}"))
+}
+
+fn no_ask() -> Str { "a list of steps to change needs an editor, and limen-git starts no other programs: use limen-git-remote" }
 
 // Whether a commit changed nothing to begin with.
 fn was_empty(mut r: repo.Repo, c: repo.Commit) -> Result[Bool, Str] {
@@ -673,10 +827,39 @@ pub fn rebase(d: stage.Desk, work: Fs, wish: Move) -> Result[(Str, Bool), Str] {
     let at = r.resolve(onto_name)?
     let onto = r.peel(at, 1)?
 
-    if is_dirty(d)? { return Err("there are changes that are not committed, and {if config.yes(config.get(d.settings, "rebase", "", "autostash")) { "rebase.autoStash says to put them aside, which is for git to do" } else { "a rebase wants none: commit them, or put them aside with stash" }}") }
+    let join = wish.join ?? (wish.ask && config.yes(config.get(d.settings, "rebase", "", "autosquash")))
+    if wish.ask && d.outside.is_none() { return Err(no_ask()) }
+    if is_dirty(d)? {
+        if !puts_aside(d, wish.aside) { return Err("there are changes that are not committed, and a rebase wants none: commit them, put them aside with stash, or say --autostash") }
+        if (write.peek(d.w)?).torn() { return Err("there are conflicts: put them right and add them first") }
+        let _ = stashes.push(d, work, stashes.Push { message: "autostash", all: false, keep: false, paths: [] }, keep: Some(|id| write.state(d.w, "rebase-merge/autostash", "{hex.encode(id)}\n")))?
+    }
+    let end = begin_rebase(d, mut r, work, wish, join, was, here, branch, orig, short, upstream, onto, onto_name, fork)
+    // what never began, or had nothing to do, leaves nothing behind
+    let now = write.head(d.w)?
+    let still = end.is_err() && now.id == was.id && now.branch == was.branch
+    if d.w.git.exists("rebase-merge") && (still || !d.w.git.exists("rebase-merge/head-name")) {
+        let more = end_state(d, work, false)?
+        let (said, done) = end?
+        return Ok((if more == "" { said } else { "{said}\n{more}" }, done))
+    }
+    end
+}
 
+// Whether what is not committed is to be put aside for a rebase.
+pub fn puts_aside(d: stage.Desk, said: Option[Bool]) -> Bool { said ?? config.yes(config.get(d.settings, "rebase", "", "autostash")) }
+
+// Forgets all that is noted of a rebase, and brings back what was put aside
+// for it.
+fn end_state(d: stage.Desk, work: Fs, apart: Bool) -> Result[Str, Str] {
+    let aside = hex.decode(state_of(d, "autostash").trim()) ?? bytes([])
+    if d.w.git.exists("rebase-merge") { write.wipe(d.w.git, "rebase-merge")? }
+    if aside.is_empty() { Ok("") } else { stashes.return_to(d, work, aside, apart) }
+}
+
+fn begin_rebase(d: stage.Desk, mut r: repo.Repo, work: Fs, wish: Move, join: Bool, was: write.Head, here: Bytes, branch: Str, orig: Bytes, short: Str, upstream: Bytes, onto: Bytes, onto_name: Str, fork: Option[Bytes]) -> Result[(Str, Bool), Str] {
     let bases = r.bases(onto, orig)?
-    if !wish.force && bases == [onto] && fork.map(|f| f == onto) ?? true && r.bases(upstream, orig)? == [onto] && is_straight(mut r, orig, onto)? {
+    if !wish.force && !wish.ask && !join && bases == [onto] && fork.map(|f| f == onto) ?? true && r.bases(upstream, orig)? == [onto] && is_straight(mut r, orig, onto)? {
         write.forget(d.w, ["REBASE_HEAD"])
         if wish.branch != "" {
             walk_to(d, work, (r.commit(here)?).tree, (r.commit(orig)?).tree)?
@@ -694,14 +877,44 @@ pub fn rebase(d: stage.Desk, work: Fs, wish: Move) -> Result[(Str, Bool), Str] {
     for c in all {
         if twice.contains(c.id) { k.said.push("skipped {k.r.store.brief(c.id)} {title(message_of(c))}, which is there already") }
     }
-    all = all.filter(|c| !twice.contains(c.id))
+    let mut all = all.filter(|c| !twice.contains(c.id)).map(|c| todos.of("pick", c))
+    if join {
+        all = todos.arrange(all, |c| subject(message_of(c)), |name| {
+            let mut own = d.r.fork()
+            let Ok(at) = own.resolve(name) else { return None }
+            if let Ok(id) = own.peel(at, 1) { Some(id) } else { None }
+        })
+    }
+    let begun = || {
+        // so that hooks can tell what this is, and it can be stopped
+        for (name, says) in [("head-name", if branch == "" { "detached HEAD" } else { branch }), ("orig-head", hex.encode(orig)), ("onto", hex.encode(onto))] { write.state(d.w, "rebase-merge/{name}", "{says}\n")? }
+        write.state(d.w, "rebase-merge/interactive", "")
+    }
+    if wish.ask {
+        begun()?
+        let shown = if all.is_empty() { [todos.Step { word: "noop", c: None, note: None }] } else { all }
+        let what = "Rebase {r.store.brief(upstream)}..{r.store.brief(orig)} onto {r.store.brief(onto)} ({shown.len()} command{if shown.len() == 1 { "" } else { "s" }})"
+        let (steps, note) = asked(d, mut k.r, shown, what, true)?
+        if note != "" { k.said.push(note) }
+        all = steps
+        if all.is_empty() { return Err("no step is left, so nothing was done") }
+    }
+    if todos.asks(all) {
+        if d.outside.is_none() { return Err("a message is to be written, which needs an editor, and limen-git starts no other programs: use limen-git-remote") }
+        k.live = true
+    }
     let mut course = Course { branch: branch, orig: orig, onto: onto, done: "", total: all.len(), pairs: "" }
     // those that are on top of it already stay as they are
     let mut base = onto
-    while !wish.force && let Some(c) = all.first() && c.parents == [base] {
-        base = c.id
-        course.done = course.done + lines_of(mut k.r, [c])?
-        all = all.skip(1)
+    let mut stay = 0
+    while !wish.force && let Some(x) = all.get(stay) && (x.rests() || x.word == "pick" && x.c.map(|c| c.parents) == Some([base])) {
+        if !x.rests() && let Some(c) = x.c { base = c.id }
+        stay = stay + 1
+    }
+    if wish.ask || base != onto {
+        course.done = lines_of(mut k.r, all.take(stay))?
+        all = all.skip(stay)
+        if base != onto && todos.goes_on(all, 0) { k.pending = [base] }
     }
     let to = (r.commit(base)?).tree
     jump(d, mut k, to)?
@@ -710,26 +923,22 @@ pub fn rebase(d: stage.Desk, work: Fs, wish: Move) -> Result[(Str, Bool), Str] {
     k.log.push((base, "{wish.called} (start): checkout {onto_name}"))
     if k.live {
         write.keep_head(d.w, orig)?
-        // so that hooks can tell what this is
-        for (name, says) in [("head-name", if branch == "" { "detached HEAD" } else { branch }), ("orig-head", hex.encode(orig)), ("onto", hex.encode(onto)), ("end", "{course.total}")] { write.state(d.w, "rebase-merge/{name}", "{says}\n")? }
-        write.state(d.w, "rebase-merge/interactive", "")?
+        begun()?
+        write.state(d.w, "rebase-merge/end", "{course.total}\n")?
         write.state(d.w, "rebase-merge/git-rebase-todo", lines_of(mut k.r, all)?)?
-        if let Err(e) = settle(d, work, mut k, true) {
-            write.wipe(d.w.git, "rebase-merge")?
-            return Err(e)
-        }
+        settle(d, work, mut k, true)?
         let _ = d.hook("post-checkout", [hex.encode(here), hex.encode(base), "1"])?
     }
-    onward(d, work, mut k, course, all, Wish { names: [], undo: false, no_commit: false, record: false, main: 0, ff: !wish.force, empty: true, no_hooks: true, no_sign: true })
+    onward(d, work, mut k, course, all, Wish { names: [], undo: false, no_commit: false, record: false, main: 0, ff: !wish.force, empty: true, drop: !wish.ask, no_hooks: true, no_sign: true })
 }
 
 // Does the rest of a rebase, and ends it or says where it stopped.
-fn onward(d: stage.Desk, work: Fs, mut k: Work, course: Course, all: List[repo.Commit], wish: Wish) -> Result[(Str, Bool), Str] {
+fn onward(d: stage.Desk, work: Fs, mut k: Work, course: Course, all: List[todos.Step], wish: Wish) -> Result[(Str, Bool), Str] {
     let (n, stop) = go_on(d, work, mut k, all, wish, true)?
     let who = settings.anyone(d.settings, d.env, d.clock)
     may(d, work, k.first, k.tree, stop)?
     walk_to(d, work, k.first, k.tree)?
-    if d.w.git.exists("rebase-merge") {
+    if d.w.git.exists("rebase-merge/end") {
         write.forget(d.w, ["CHERRY_PICK_HEAD"])
         write.end_merge(d.w)
     } else {
@@ -749,23 +958,19 @@ fn onward(d: stage.Desk, work: Fs, mut k: Work, course: Course, all: List[repo.C
         if pairs != "" {
             let _ = d.hook("post-rewrite", ["rebase"], text: pairs)?
         }
-        if d.w.git.exists("rebase-merge") { write.wipe(d.w.git, "rebase-merge")? }
+        let more = end_state(d, work, false)?
+        if more != "" { k.said.push(more) }
         k.said.push("Successfully rebased and updated {if course.branch == "" { "detached HEAD" } else { course.branch }}.")
         return Ok((k.said.join("\n"), true))
     }
     step_to(d, k.was, k.log, who)?
     let done = course.done + lines_of(mut k.r, all.take(n + 1))?
     let coming = lines_of(mut k.r, all.skip(n + 1))?
-    let message = ends_line(s.message)
+    // nothing is wrong, and it is only to stop here
+    let rests = s.why == "" && s.joined.is_none()
+    let into = s.word == "squash" || s.word.starts_with("fixup")
     let torn = s.joined.map(|j| j.torn) ?? []
-    let (author, _) = stage.parts_of(s.c)?
-    let quoted = |text: Str| "'{text.replace("'", "'\\''").replace("!", "'\\!'")}'"
-    let words = author.line().split(" ")
-    let id = hex.encode(s.c.id)
-    let mut text = bytes([])
-    let before = if s.c.parents.is_empty() { bytes([]) } else { (k.r.commit(s.c.parents[0])?).tree }
-    for c in changes.shown(k.r, changes.trees(mut k.r, before, s.c.tree)?) { patch.write(mut text, mut k.r, c, false)? }
-    for (name, says) in [
+    let base = [
         ("head-name", "{if course.branch == "" { "detached HEAD" } else { course.branch }}\n"),
         ("orig-head", "{hex.encode(course.orig)}\n"),
         ("onto", "{hex.encode(course.onto)}\n"),
@@ -777,23 +982,65 @@ fn onward(d: stage.Desk, work: Fs, mut k: Work, course: Course, all: List[repo.C
         ("done", done),
         ("git-rebase-todo", coming),
         ("git-rebase-todo.backup", done + coming),
-        ("author-script", "GIT_AUTHOR_NAME={quoted(author.name)}\nGIT_AUTHOR_EMAIL={quoted(author.mail)}\nGIT_AUTHOR_DATE='@{author.at} {words[words.len() - 1]}'\n"),
-        ("message", "{message}\n"),
-        ("patch", text.to_str()),
         ("rewritten-list", pairs),
-        ("stopped-sha", "{id}\n"),
+        ("rewritten-pending", k.pending.map(|p| "{hex.encode(p)}\n").join("")),
+        ("message-squash", k.joint.all),
+        ("message-fixup", k.joint.one ?? ""),
+        ("current-fixups", k.joint.names.join("\n")),
+        ("amend", if s.amend { "{hex.encode(k.at)}\n" } else { "" }),
         ("gpg_sign_opt", if k.sign.is_some() { "-S{d.key}\n" } else { "" }),
-    ] {
+    ]
+    for (name, says) in base {
+        let there = d.w.git.exists("rebase-merge/{name}")
+        if name == "git-rebase-todo.backup" && there { continue }
+        if name == "drop_redundant_commits" && !wish.drop { continue }
         // what is empty is not there
-        if name == "git-rebase-todo.backup" && d.w.git.exists("rebase-merge/{name}") || ["rewritten-list", "gpg_sign_opt"].contains(name) && says == "" { continue }
+        if says == "" && !(name == "message-fixup" && k.joint.one.is_some()) && ["rewritten-list", "rewritten-pending", "message-squash", "message-fixup", "current-fixups", "amend", "gpg_sign_opt"].contains(name) {
+            if there { write.wipe(d.w.git, "rebase-merge/{name}")? }
+            continue
+        }
         write.state(d.w, "rebase-merge/{name}", says)?
     }
+    let what = "{k.r.store.brief(s.c.id)} ({title(message_of(s.c))})"
+    if s.word == "break" {
+        for name in ["message", "author-script", "stopped-sha", "patch"] {
+            if d.w.git.exists("rebase-merge/{name}") { write.wipe(d.w.git, "rebase-merge/{name}")? }
+        }
+        k.said.push("Stopped at {what}. `limen-git-remote rebase --continue` goes on.")
+        return Ok((k.said.join("\n"), true))
+    }
+    let message = if into { s.message } else { ends_line(s.message) }
+    let (author, _) = stage.parts_of(s.c)?
+    let quoted = |text: Str| "'{text.replace("'", "'\\''").replace("!", "'\\!'")}'"
+    let words = author.line().split(" ")
+    let id = hex.encode(s.c.id)
+    let mut text = bytes([])
+    let before = if s.c.parents.is_empty() { bytes([]) } else { (k.r.commit(s.c.parents[0])?).tree }
+    for c in changes.shown(k.r, changes.trees(mut k.r, before, s.c.tree)?) { patch.write(mut text, mut k.r, c, false)? }
+    for (name, says) in [
+        ("author-script", "GIT_AUTHOR_NAME={quoted(author.name)}\nGIT_AUTHOR_EMAIL={quoted(author.mail)}\nGIT_AUTHOR_DATE='@{author.at} {words[words.len() - 1]}'\n"),
+        ("message", if into || rests { message } else { "{message}\n" }),
+        ("patch", text.to_str()),
+        ("stopped-sha", "{id}\n"),
+    ] { write.state(d.w, "rebase-merge/{name}", says)? }
     if let Some(j) = s.joined { turn.turn(d.w, branches.tree_of(d, work, j.rules), j.steps)? }
     write.state(d.w, "REBASE_HEAD", "{id}\n")?
+    if rests {
+        k.said.push("Stopped at {what}. Change it with `limen-git-remote commit --amend`, then `limen-git-remote rebase --continue` goes on.")
+        return Ok((k.said.join("\n"), true))
+    }
     // as git leaves it when only the commit failed
-    if s.why != "" { write.state(d.w, "CHERRY_PICK_HEAD", "{id}\n")? }
-    write.state(d.w, "MERGE_MSG", message + hints(torn))?
-    k.said.push("{k.r.store.brief(s.c.id)} ({title(message)}) {if s.why == "" { "is in conflict with what is here" } else { "is not committed: {s.why}" }}. Put the files right and add them, then use `limen-git rebase --continue`; or `limen-git rebase --skip` to leave it out, or `limen-git rebase --abort` to go back.")
+    if s.why != "" && !s.made && !into { write.state(d.w, "CHERRY_PICK_HEAD", "{id}\n")? }
+    if s.made {
+        k.said.push("{what} is there, but with the message it had: {s.why}. Change that with `limen-git-remote commit --amend`; `limen-git-remote rebase --continue` goes on.")
+        return Ok((k.said.join("\n"), false))
+    }
+    write.state(d.w, "MERGE_MSG", if into { message } else { message + hints(torn) })?
+    if s.why == gone() {
+        k.said.push("Nothing is left of {what}, as all of it is here already. `limen-git-remote rebase --continue` goes on without it; to commit it all the same, `limen-git commit --allow-empty` first.")
+        return Ok((k.said.join("\n"), false))
+    }
+    k.said.push("{what} {if s.why == "" { "is in conflict with what is here" } else { "is not committed: {s.why}" }}. Put the files right and add them, then use `limen-git rebase --continue`; or `limen-git rebase --skip` to leave it out, or `limen-git rebase --abort` to go back.")
     Ok((k.said.join("\n"), false))
 }
 
@@ -828,7 +1075,7 @@ fn course_of(d: stage.Desk) -> Result[Course, Str] {
 pub fn rebase_on(d: stage.Desk, work: Fs, skip: Bool, no_hooks: Bool, no_sign: Bool) -> Result[(Str, Bool), Str] {
     let mut course = course_of(d)?
     let mut r = d.r
-    for name in ["amend", "autostash", "strategy", "strategy_opts", "signoff", "keep_redundant_commits", "ignore_date", "cdate_is_adate", "update-refs", "current-fixups", "squash-onto"] {
+    for name in ["strategy", "strategy_opts", "signoff", "keep_redundant_commits", "ignore_date", "cdate_is_adate", "update-refs", "squash-onto"] {
         if d.w.git.exists("rebase-merge/{name}") && !(name == "update-refs" && state_of(d, name).trim() == "") { return Err("this rebase was begun with something that is for git to go on with: {name}") }
     }
     // it signs as it was begun, whatever the settings say by now
@@ -837,7 +1084,10 @@ pub fn rebase_on(d: stage.Desk, work: Fs, skip: Bool, no_hooks: Bool, no_sign: B
     let d = if opt == "" { d } else { d.signing(key: if opt.starts_with("-S") { opt.slice(2, opt.len()) } else { "" }) }
     if !no_hooks && d.w.git.exists("hooks/post-rewrite") { stops(d, ["post-rewrite"], no_hooks, no_sign)? }
     stops(d, ["pre-commit", "commit-msg"] + hooks_of_rebase().skip(2), no_hooks, no_sign)?
-    let (rest, _) = left_of(d, mut r, "rebase-merge/git-rebase-todo")?
+    let rest = todos.read(mut r, state_of(d, "git-rebase-todo"), true)?
+    // which may have been changed since
+    course.total = course.done.lines().len() + rest.len()
+    if todos.asks(rest) && d.outside.is_none() { return Err("a message is to be written, which needs an editor, and limen-git starts no other programs: use limen-git-remote") }
     let was = write.head(d.w)?
     let Some(head) = was.id else { return Err("there is no commit to go on from") }
     if was.branch != "" { return Err("HEAD is on {branches.short(was.branch)} by now, and not where the rebase left it") }
@@ -848,45 +1098,88 @@ pub fn rebase_on(d: stage.Desk, work: Fs, skip: Bool, no_hooks: Bool, no_sign: B
     if is_changed(d, known)? { return Err("there are changes that are not staged: add them first") }
     let mut k = begin(d, head, no_sign, ["post-checkout", "post-rewrite"] + at_each())?
     k.first = k.s.tree()?
-    if k.first != k.tree {
-        let stopped = hex.decode(state_of(d, "stopped-sha").trim()) ?? bytes([])
-        if stopped.is_empty() { return Err("there are changes, and no commit that they are of: commit them first") }
-        let (author, _) = stage.parts_of(r.commit(stopped)?)?
-        let message = write.tidy(state_of(d, "message").lines().filter(|l| !l.starts_with("#")).join("\n"))
+    k.live = k.live || todos.asks(rest)
+    let stopped = hex.decode(state_of(d, "stopped-sha").trim()) ?? bytes([])
+    let last = r.commit(head)?
+    let more = todos.goes_on(rest, 0)
+    let clean = k.first == k.tree
+    k.joint = todos.Joint { all: state_of(d, "message-squash"), one: d.w.git.read("rebase-merge/message-fixup").map(|t| Some(t)) ?? None, names: state_of(d, "current-fixups").lines().filter(|l| l != "") }
+    k.joined = true
+    k.pending = state_of(d, "rewritten-pending").lines().flat_map(|l| hex.decode(l.trim()).map(|p| [p]) ?? [])
+    let mut text = state_of(d, "message")
+    let mut from = last
+    let mut amends = false
+    // whether what went into one is to be told once more, without the last
+    let mut again = false
+    let mut asks = d.outside.is_some()
+    if let Ok(to) = hex.decode(state_of(d, "amend").trim()) && !to.is_empty() {
+        amends = true
+        if !clean && to != head { return Err("there are changes, and a commit was made since it stopped: commit them too first") }
+        if clean && !k.joint.names.is_empty() {
+            if to != head || stopped.is_empty() {
+                if !more { k.joint = todos.joint() }
+            } else {
+                // the one that it stopped at is left out
+                k.joint.names = k.joint.names.take(k.joint.names.len() - 1)
+                if more { k.joint.all = message_of(last) } else if !k.joint.names.is_empty() {
+                    again = true
+                    text = message_of(last)
+                    asks = asks && k.joint.squashed()
+                } else { k.joint = todos.joint() }
+            }
+        }
+    }
+    if !clean || again {
+        if !amends {
+            if stopped.is_empty() { return Err("there are changes, and no commit that they are of: commit them first") }
+            from = r.commit(stopped)?
+        }
+        let (author, _) = stage.parts_of(from)?
+        let bare = |text: Str| write.tidy(todos.bare(text))
         k.tree = k.first
         let vars = d.told(author: Some(author)).filter(|v| v.0 != "GIT_EDITOR") + [("GIT_REFLOG_ACTION", "rebase (continue)")]
-        let message = d.worded(message, ["message"], vars, true)?
-        let message = write.tidy(message.lines().filter(|l| !l.starts_with("#")).join("\n"))
-        k.at = write.commit_object(d.w, k.tree, [head], author, settings.person(d.settings, d.env, d.clock, "committer")?, message, sign: k.sign)?
-        k.log.push((k.at, "rebase (continue): {message.lines().get(0) ?? ""}"))
+        text = if asks { d.written(text, ["message"], vars, true, false)? } else { bare(d.worded(bare(text), ["message"], vars, true)?) }
+        k.at = write.commit_object(d.w, k.tree, if amends { last.parents } else { [head] }, author, settings.person(d.settings, d.env, d.clock, "committer")?, text, sign: k.sign)?
+        k.log.push((k.at, "rebase (continue): {text.lines().get(0) ?? ""}"))
         if k.live {
             settle(d, work, mut k, true)?
             let _ = d.hook("post-commit", [], vars: vars)?
+            if amends {
+                let _ = d.hook("post-rewrite", ["amend"], text: "{hex.encode(head)} {hex.encode(k.at)}\n", vars: vars)?
+            }
         }
+        k.joint = todos.joint()
     }
-    if let Ok(stopped) = hex.decode(state_of(d, "stopped-sha").trim()) && !stopped.is_empty() { k.pairs.push((stopped, k.at)) }
-    onward(d, work, mut k, course, rest, Wish { names: [], undo: false, no_commit: false, record: false, main: 0, ff: true, empty: true, no_hooks: true, no_sign: true })
+    if !stopped.is_empty() { passed(mut k, stopped, more) }
+    onward(d, work, mut k, course, rest, Wish { names: [], undo: false, no_commit: false, record: false, main: 0, ff: true, empty: true, drop: d.w.git.exists("rebase-merge/drop_redundant_commits"), no_hooks: true, no_sign: true })
 }
 
 // Goes back to how it was before the rebase.
-pub fn rebase_off(d: stage.Desk, work: Fs) -> Result[(), Str] {
+pub fn rebase_off(d: stage.Desk, work: Fs) -> Result[Str, Str] {
     let course = course_of(d)?
-    if d.w.git.exists("rebase-merge/autostash") { return Err("changes were put aside when this rebase began, which are for git to bring back") }
     let mut r = d.r
     undo.hard(d, work, (r.commit(course.orig)?).tree)?
     let was = write.head(d.w)?
     write.go(d.w, course.branch, Some(course.orig), was, settings.anyone(d.settings, d.env, d.clock), "rebase (abort): returning to {if course.branch == "" { hex.encode(course.orig) } else { course.branch }}")?
-    write.wipe(d.w.git, "rebase-merge")?
     write.forget(d.w, ["REBASE_HEAD", "CHERRY_PICK_HEAD"])
     write.end_merge(d.w)
-    Ok(())
+    end_state(d, work, false)
 }
 
 // Forgets the rebase, and leaves all where it is.
-pub fn rebase_quit(d: stage.Desk) -> Result[(), Str] {
+pub fn rebase_quit(d: stage.Desk, work: Fs) -> Result[Str, Str] {
     let _ = course_of(d)?
-    if d.w.git.exists("rebase-merge/autostash") { return Err("changes were put aside when this rebase began, which are for git to bring back") }
-    write.wipe(d.w.git, "rebase-merge")
+    end_state(d, work, true)
+}
+
+// Has a person change what a rebase that stopped is still to do.
+pub fn rebase_change(d: stage.Desk) -> Result[Str, Str] {
+    let _ = course_of(d)?
+    let mut r = d.r
+    let all = todos.read(mut r, state_of(d, "git-rebase-todo"), true)?
+    let (next, note) = asked(d, mut r, all, "What is still to be done; `rebase --continue` goes on with it", false)?
+    write.state(d.w, "rebase-merge/git-rebase-todo", lines_of(mut r, next)?)?
+    Ok(note)
 }
 
 // ---------- which commits ----------

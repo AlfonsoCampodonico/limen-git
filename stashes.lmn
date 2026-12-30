@@ -31,8 +31,10 @@ fn someone(d: stage.Desk, kind: Str) -> write.Person {
     write.Person { name: "git", mail: "git@stash", at: at, zone: zone }
 }
 
-// Sets what was changed aside, and gives what git prints of it.
-pub fn push(d: stage.Desk, work: Fs, wish: Push) -> Result[Str, Str] {
+// Sets what was changed aside, and gives what git prints of it. With `keep`
+// it does not go to the others: what it is called goes there, before any file
+// is touched.
+pub fn push(d: stage.Desk, work: Fs, wish: Push, keep: Option[fn(Bytes) -> Result[(), Str]] = None) -> Result[Str, Str] {
     let mut r = d.r
     if r.at.root == "" { return Err("this repository has no files beside it, only their history: start it in a worktree") }
     let was = write.head(d.w)?
@@ -94,6 +96,11 @@ pub fn push(d: stage.Desk, work: Fs, wish: Push) -> Result[Str, Str] {
     s.change(d.keep_files(take)?, drops)?
     let note = if wish.message == "" { "WIP on {said}" } else { "On {on}: {wish.message}" }
     let id = write.commit_object(d.w, s.tree()?, parents, author, committer, note)?
+    if let Some(f) = keep {
+        f(id)?
+        undo.hard(d, work, last)?
+        return Ok("")
+    }
     write.add_stash(d.w, id, committer, note)?
 
     // only what was set aside goes, whatever came since
@@ -190,6 +197,18 @@ pub fn apply(d: stage.Desk, work: Fs, name: Str, staged: Bool, drop: Bool) -> Re
     if !drop { return Ok((said, done)) }
     if !done { return Ok((said + "The stash entry is kept in case you need it again.\n", false)) }
     Ok((said + "{forget(d, a)?}\n", true))
+}
+
+// Brings back one that was kept elsewhere, and gives what there is to say. If
+// it does not fit, or with `apart`, it goes to the others.
+pub fn return_to(d: stage.Desk, work: Fs, id: Bytes, apart: Bool) -> Result[Str, Str] {
+    let mut r = d.r
+    if !apart {
+        let a = aside(d, mut r, hex.encode(id))?
+        if let Ok((_, true)) = bring(d, mut r, work, a, false) { return Ok("Applied autostash.") }
+    }
+    write.add_stash(d.w, id, someone(d, "committer"), "autostash")?
+    Ok(if apart { "What was put aside is in the stash now: `limen-git stash pop` brings it back." } else { "What was put aside is in conflict with what is here now. It is safe in the stash: `limen-git stash pop` tries again." })
 }
 
 fn bring(d: stage.Desk, mut r: repo.Repo, work: Fs, a: Aside, staged: Bool) -> Result[(Str, Bool), Str] {

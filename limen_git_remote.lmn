@@ -48,10 +48,12 @@ fn usage() -> Str {
         "                             [--recurse-submodules]",
         "       limen-git-remote submodule init [PATH...] | update [--init] [--recursive] [--force] [PATH...]",
         "       limen-git-remote fetch [--all | REMOTE [REFSPEC...]] [--prune] [--tags | --no-tags] [--force]",
-        "       limen-git-remote pull [REMOTE [REFSPEC...]] [--ff-only | --no-ff | --ff] [--no-rebase] [--prune]",
-        "                             [--tags | --no-tags] [--force] [--no-verify] [--no-gpg-sign]",
+        "       limen-git-remote pull [REMOTE [REFSPEC...]] [--ff-only | --no-ff | --ff] [--rebase [--autostash] | --no-rebase]",
+        "                             [--prune] [--tags | --no-tags] [--force] [--no-verify] [--no-gpg-sign]",
         "       limen-git-remote push [-u] [REMOTE [REFSPEC...]] [--force | --force-with-lease[=REF[:ID]]] [--delete]",
         "                             [--all] [--tags] [--follow-tags] [--no-verify] [--dry-run]",
+        "       limen-git-remote rebase -i [UPSTREAM [BRANCH]]: the steps, and new messages, are written in your editor;",
+        "                             --edit-todo changes the steps that are left",
         "       limen-git-remote and any command of limen-git: the same, and your hooks run; -S or --gpg-sign[=KEY] signs",
         "                             commits, and tag -s or -u KEY signs a tag",
     ].join("\n")
@@ -160,9 +162,11 @@ fn pull(out: Stdout, err: Stderr, d: stage.Desk, reach: places.Reach, exec: Exec
         rebase: None,
         no_hooks: false,
         no_sign: false,
+        aside: None,
     }
     for a in args {
         match a {
+            "--autostash" | "--no-autostash" => { wish.aside = Some(a == "--autostash") },
             "--ff-only" => { wish.ff = "only" },
             "--no-ff" => { wish.ff = "no" },
             "--ff" => { wish.ff = "yes" },

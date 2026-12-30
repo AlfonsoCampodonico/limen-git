@@ -41,6 +41,9 @@ pub struct Outside {
     // a signature for a text, by a key, or with "" by the one that who this is
     // has
     pub sign: fn(Str, Str, Bytes) -> Result[Str, Str],
+    // has a person change a file of git's, a list of steps or else a message,
+    // and gives whether there is an editor and someone to use it
+    pub edit: fn(Str, Bool) -> Result[Bool, Str],
 }
 
 // The repository with what a person ignores everywhere, and what their
@@ -189,6 +192,26 @@ pub fn worded(self: Desk, message: Str, kind: List[Str], vars: List[(Str, Str)],
     let said = write.told(self.w.git.read(file), file)?
     let said = if plain { said } else { write.tidy(said) }
     if said.trim() == "" { Err("the hooks left nothing of the message, so nothing was committed") } else { Ok(said) }
+}
+
+fn no_editor() -> Str { "there is no editor to write a message in: set GIT_EDITOR or core.editor, and use limen-git-remote" }
+
+// The same with a person who writes it, between the two hooks. Without `must`
+// it stays as it is when there is no editor.
+pub fn written(self: Desk, message: Str, kind: List[Str], vars: List[(Str, Str)], no_verify: Bool, must: Bool) -> Result[Str, Str] {
+    let Some(o) = self.outside else { return Err(no_editor()) }
+    let file = "COMMIT_EDITMSG"
+    let sign = config.get(self.settings, "core", "", "commentchar") + config.get(self.settings, "core", "", "commentstring")
+    if sign != "" && sign != "#" { return Err("core.commentChar is `{sign}`, and messages with that are for git to have written") }
+    let vars = vars.filter(|v| v.0 != "GIT_EDITOR")
+    write.state(self.w, file, "{message}{if message.ends_with("\n") { "" } else { "\n" }}\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n")?
+    let path = self.git_file(file)
+    if !self.hook("prepare-commit-msg", [path] + kind, vars: vars)? { return Err("the hook prepare-commit-msg says no") }
+    if !(o.edit)(file, false)? && must { return Err(no_editor()) }
+    if !no_verify && !self.hook("commit-msg", [path], vars: vars)? { return Err("the hook commit-msg says no") }
+    let said = write.told(self.w.git.read(file), file)?
+    let said = write.tidy(said.lines().filter(|l| !l.starts_with("#")).join("\n"))
+    if said == "" { Err("nothing is left of the message, so nothing was committed") } else { Ok(said) }
 }
 
 // What `.gitattributes` says as it is on the disk.

@@ -98,6 +98,8 @@ Writing, in the same two repositories:
 
 In limen-lang, `switch` between two commits that are 5,600 files apart takes 321
 back and 212 forward again, and git 404 and 221.
+`rebase -i --autosquash` of 20 commits there, ten of them fixups, takes 66 and git
+320.
 
 The big folder has 7,586 files in the first and 2,000 in the second. What takes
 two or three milliseconds is mostly starting, where git is a little faster.
@@ -163,18 +165,20 @@ limen-git merge [-m MESSAGE] [--no-ff | --ff-only] BRANCH
 limen-git merge --abort              # or resolve, add, and commit
 limen-git cherry-pick [-n] [-x] [-m PARENT] [--ff] [--allow-empty] COMMIT... | FROM..TO
 limen-git revert [-n] [-m PARENT] COMMIT... | FROM..TO
-limen-git rebase [--onto COMMIT] [--force-rebase] [UPSTREAM [BRANCH]]
+limen-git rebase [--onto COMMIT] [--force-rebase] [--autosquash] [--autostash] [UPSTREAM [BRANCH]]
 limen-git cherry-pick | revert | rebase --continue | --skip | --abort | --quit
 limen-git worktree add [-b BRANCH | --detach] [--no-verify] PATH [COMMIT]
 limen-git worktree remove [--force] PATH
 
 limen-git-remote clone URL [FOLDER] [--branch NAME] [--single-branch] [--depth N] [--no-tags]
                        [--origin NAME] [--bare] [--no-checkout]
-limen-git-remote pull [REMOTE [REFSPEC...]] [--ff-only | --no-ff | --ff] [--rebase | --no-rebase]
+limen-git-remote pull [REMOTE [REFSPEC...]] [--ff-only | --no-ff | --ff] [--rebase [--autostash] | --no-rebase]
                       [--prune] [--tags | --no-tags] [--force] [--no-verify] [--no-gpg-sign]
 limen-git-remote fetch [--all | REMOTE [REFSPEC...]] [--prune] [--tags | --no-tags] [--force]
 limen-git-remote push [-u] [REMOTE [REFSPEC...]] [--force | --force-with-lease[=REF[:ID]]]
                       [--delete] [--all] [--tags] [--follow-tags] [--no-verify] [--dry-run]
+limen-git-remote rebase -i [--onto COMMIT] [--autosquash] [--autostash] [UPSTREAM [BRANCH]]
+limen-git-remote rebase --edit-todo  # the steps that are left, once it stopped
 limen-git-remote commit | merge | cherry-pick | revert | rebase | tag
                       # as above, with your hooks, and -S or --gpg-sign[=KEY]; tag -s or -u KEY
 ```
@@ -322,9 +326,28 @@ first conflict. Files that you changed and that are the same at both ends are
 left alone. When they stop, what they keep in `.git` is as git keeps it, so
 either can go on with what the other began. git's own `--skip` and `--abort`
 may say that files are "not uptodate" after limen-git wrote them: `git status`
-once, and they work. Left to git are `rebase -i`, `--autosquash`,
-`--rebase-merges`, `--update-refs`, `--autostash` and `--exec`, picks with `-e`
-or a strategy, and what is left to it in a merge.
+once, and they work. Left to git are `--rebase-merges`,
+`--update-refs` and `--exec`, picks with `-e` or a strategy, and what is left to
+it in a merge.
+
+`rebase -i` shows the steps in your editor first, and does what you leave of
+them: `pick`, `reword`, `edit`, `squash`, `fixup` with `-C` and `-c`, `drop` and
+`break`. `--autosquash` (or `rebase.autoSquash`, with `-i`) puts `fixup! TITLE`
+and the like where they belong, and `--autostash` (or `rebase.autoStash`) keeps
+changes that are not committed aside until it is over. The editor is the one git
+would take, from `GIT_SEQUENCE_EDITOR`, `sequence.editor`, `GIT_EDITOR`,
+`core.editor`, `VISUAL` or `EDITOR`, and else `vi`. As it is another program,
+this is for `limen-git-remote`; limen-git does what needs no editor. The editor
+runs under the limits that `limen-git-remote` has itself: one that works in the
+terminal is fine, and one that hands the file to an app outside, as
+`code --wait` does, may not start on macOS. It differs from git in this:
+
+- A list that makes no sense, or that leaves commits out where
+  `rebase.missingCommitsCheck` is `error`, ends it before anything is done. git
+  begins all the same, and waits for `--edit-todo`.
+- `reword` works on a commit that changes nothing.
+- `rebase.instructionFormat` and `rebase.abbreviateCommands` are not looked at,
+  and with another `core.commentChar` than `#` it is left to git.
 
 Some of what git does at a commit is not done here. Rather than leave it out
 unsaid, it refuses and says so:
@@ -388,6 +411,10 @@ held against git's as well. Where git loses its place, because a file of yours
 is in the way halfway through several commits, limen-git either sees that before
 it begins or does not need to touch that file.
 
+`dev/todos.py` does interactive rebases in both, with editors that change the
+steps and the messages at random, and holds what they were shown against each
+other too. `dev/editor.py` uses one at a terminal, Ctrl-C and all.
+
 `dev/moments.py` changes files again in the second when git staged them, and sees that git still notices once
 limen-git has written the index.
 
@@ -440,7 +467,7 @@ What it does not do:
 | `blame.lmn` | who last changed each line; to copy with `lines.lmn` |
 | `stage.lmn`, `branches.lmn`, `merges.lmn`, `worktrees.lmn` | the commands that write |
 | `moves.lmn`, `tags.lmn`, `origins.lmn`, `births.lmn` | `rm` and `mv`, `tag`, `remote`, `init` |
-| `picks.lmn` | `cherry-pick`, `revert` and `rebase` |
+| `picks.lmn`, `todos.lmn` | `cherry-pick`, `revert` and `rebase`, and its list of steps |
 | `undo.lmn`, `stashes.lmn`, `cleans.lmn` | `reset` and `restore`, `stash`, `clean` |
 | `limen_git_remote.lmn`, `remotes.lmn`, `push.lmn` | `fetch` and `push` |
 | `refspecs.lmn` | how settings write what a remote has and where it is |

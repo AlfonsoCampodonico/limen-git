@@ -40,7 +40,7 @@ fn usage() -> Str {
         "       limen-git merge [-m MESSAGE] [--no-ff | --ff-only] BRANCH | --abort",
         "       limen-git cherry-pick [-n] [-x] [-m PARENT] [--ff] [--allow-empty] COMMIT... | FROM..TO",
         "       limen-git revert [-n] [-m PARENT] COMMIT... | FROM..TO",
-        "       limen-git rebase [--onto COMMIT] [--force-rebase] [UPSTREAM [BRANCH]]",
+        "       limen-git rebase [--onto COMMIT] [--force-rebase] [--autosquash] [--autostash] [UPSTREAM [BRANCH]]",
         "       limen-git cherry-pick | revert | rebase --continue | --skip | --abort | --quit",
         "       limen-git blame [-L FIRST,LAST] [COMMIT] [--] FILE",
         "       limen-git show [-s | --stat | --name-only | --name-status] [--oneline] [COMMIT | TAG | COMMIT:PATH...]",
