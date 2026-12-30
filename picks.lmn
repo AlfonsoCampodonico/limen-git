@@ -299,7 +299,7 @@ fn meld(d: stage.Desk, work: Fs, mut k: Work, word: Str, last: Bool) -> Result[(
     if k.live {
         settle(d, work, mut k, true)?
         let vars = d.told(author: Some(author))
-        text = if asks { d.written(text, ["message"], vars, true, true)? } else { d.worded(text, ["message"], vars, true, plain: true)? }
+        text = if asks { d.written(write.tidy(text), ["message"], vars, true, true)? } else { d.worded(text, ["message"], vars, true, plain: true)? }
     }
     amend(d, work, mut k, had, author, text, word)?
     k.joined = true
@@ -390,7 +390,10 @@ fn go_on(d: stage.Desk, work: Fs, mut k: Work, all: List[todos.Step], wish: Wish
             let _ = d.hook("post-commit", [], vars: d.told())?
         }
         if x.word == "edit" { return stop(message, None, "", true, false) }
-        if x.word == "reword" && let Err(e) = say_again(d, work, mut k) { return stop(message, None, e, false, true) }
+        if x.word == "reword" && let Err(e) = say_again(d, work, mut k) {
+            // the same commit again is as good as one that was only passed
+            return stop(message, None, e, k.at == c.id, true)
+        }
         passed(mut k, c.id, more)
     }
     Ok((n, None))
@@ -1087,7 +1090,11 @@ pub fn rebase_on(d: stage.Desk, work: Fs, skip: Bool, no_hooks: Bool, no_sign: B
     let rest = todos.read(mut r, state_of(d, "git-rebase-todo"), true)?
     // which may have been changed since
     course.total = course.done.lines().len() + rest.len()
-    if todos.asks(rest) && d.outside.is_none() { return Err("a message is to be written, which needs an editor, and limen-git starts no other programs: use limen-git-remote") }
+    let more = todos.goes_on(rest, 0)
+    let one = d.w.git.read("rebase-merge/message-fixup").map(|t| Some(t)) ?? None
+    // or one that went in already asks for it, once the last is in
+    let half = more && one.is_none() && state_of(d, "message-squash") != ""
+    if d.outside.is_none() && (todos.asks(rest) || half && skip) { return Err("a message is to be written, which needs an editor, and limen-git starts no other programs: use limen-git-remote") }
     let was = write.head(d.w)?
     let Some(head) = was.id else { return Err("there is no commit to go on from") }
     if was.branch != "" { return Err("HEAD is on {branches.short(was.branch)} by now, and not where the rebase left it") }
@@ -1098,12 +1105,12 @@ pub fn rebase_on(d: stage.Desk, work: Fs, skip: Bool, no_hooks: Bool, no_sign: B
     if is_changed(d, known)? { return Err("there are changes that are not staged: add them first") }
     let mut k = begin(d, head, no_sign, ["post-checkout", "post-rewrite"] + at_each())?
     k.first = k.s.tree()?
-    k.live = k.live || todos.asks(rest)
+    k.live = k.live || todos.asks(rest) || half
     let stopped = hex.decode(state_of(d, "stopped-sha").trim()) ?? bytes([])
     let last = r.commit(head)?
-    let more = todos.goes_on(rest, 0)
     let clean = k.first == k.tree
-    k.joint = todos.Joint { all: state_of(d, "message-squash"), one: d.w.git.read("rebase-merge/message-fixup").map(|t| Some(t)) ?? None, names: state_of(d, "current-fixups").lines().filter(|l| l != "") }
+    if d.outside.is_none() && half && clean { return Err("a message is to be written, which needs an editor, and limen-git starts no other programs: use limen-git-remote") }
+    k.joint = todos.Joint { all: state_of(d, "message-squash"), one: one, names: state_of(d, "current-fixups").lines().filter(|l| l != "") }
     k.joined = true
     k.pending = state_of(d, "rewritten-pending").lines().flat_map(|l| hex.decode(l.trim()).map(|p| [p]) ?? [])
     let mut text = state_of(d, "message")
@@ -1138,7 +1145,9 @@ pub fn rebase_on(d: stage.Desk, work: Fs, skip: Bool, no_hooks: Bool, no_sign: B
         let bare = |text: Str| write.tidy(todos.bare(text))
         k.tree = k.first
         let vars = d.told(author: Some(author)).filter(|v| v.0 != "GIT_EDITOR") + [("GIT_REFLOG_ACTION", "rebase (continue)")]
-        text = if asks { d.written(text, ["message"], vars, true, false)? } else { bare(d.worded(bare(text), ["message"], vars, true)?) }
+        text = if asks {
+            d.written(if again { text } else { write.tidy(text) }, ["message"], vars, true, false)?
+        } else { bare(d.worded(bare(text), ["message"], vars, true)?) }
         k.at = write.commit_object(d.w, k.tree, if amends { last.parents } else { [head] }, author, settings.person(d.settings, d.env, d.clock, "committer")?, text, sign: k.sign)?
         k.log.push((k.at, "rebase (continue): {text.lines().get(0) ?? ""}"))
         if k.live {
