@@ -173,7 +173,7 @@ for n in range(rounds):
         shutil.rmtree(mine)
         shutil.copytree(theirs, mine, symlinks=True)
     elif x != y or (a.returncode == 0) != (b.returncode == 0):
-        print(f"seed {seed}, round {n}: {what} with {"a walk" if walk else says}\n here {a.returncode}: {said[-900:]}\n git {b.returncode}: {b.stdout.decode('utf8', 'replace')[-900:]}{b.stderr.decode()}")
+        print(f"seed {seed}, round {n}: {what} with {says if not walk else 'a walk'}\n here {a.returncode}: {said[-900:]}\n git {b.returncode}: {b.stdout.decode('utf8', 'replace')[-900:]}{b.stderr.decode()}")
         for k in x:
             if x[k] != y[k]:
                 print(f"--- {k}: - is git's, + is here")

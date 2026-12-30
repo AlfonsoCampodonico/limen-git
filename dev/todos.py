@@ -41,10 +41,11 @@ text = open(path).read()
 if kind == "list":
     lines = [l for l in text.splitlines() if l and not l.startswith("#")]
     # newer ones put a # before what a commit is called
-    lines = [re.sub(r"^((?:fixup -[cC] |\w+ )[0-9a-f]+) # ", r"\1 ", l) for l in lines]
+    lines = [re.sub(r"^((?:fixup -[cC] |\w+ )[0-9a-f]+) # ", r"\1 ", l).rstrip() for l in lines]
     seen = "\n".join(lines)
 else:
-    seen = text.split("\n# Please enter")[0].rstrip("\n")
+    # newer ones show the files that had conflicts, too
+    seen = re.sub(r"\n*# Conflicts:\n(#\t.*\n?)*", "", text.split("\n# Please enter")[0]).rstrip("\n")
 with open("../saw", "a") as f:
     f.write(f"{kind}: {seen!r}\n")
 r = rng.random()
@@ -120,7 +121,7 @@ def state(where):
         if n == "done" or n.startswith("git-rebase-todo"):
             # git explains its commands there, and newer ones put a # before
             # what a commit is called
-            text = b"\n".join(l for l in text.splitlines() if l and not l.startswith(b"#"))
+            text = b"\n".join(l.rstrip() for l in text.splitlines() if l and not l.startswith(b"#"))
             text = re.sub(rb"(?m)^((?:fixup -[cC]|\w+) [0-9a-f]{7,64}) # ", rb"\1 ", text)
         if n in ("git-rebase-todo", "done"):
             # which stay short when the editor failed

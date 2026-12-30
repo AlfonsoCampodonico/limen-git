@@ -29,7 +29,10 @@ pub fn of(d: stage.Desk, exec: Exec, disk: Fs, tell: fn(Str)) -> stage.Outside {
 
 // Opens a file of git's in the editor that git would take, at the terminal if
 // there is one. The editor gets signals of its own, so that Ctrl-C in it does
-// not end this.
+// not end this. The sh of macOS is an old bash, which does not give the terminal
+// to what it starts from a pipe: dash does. Either has the terminal from the
+// start, as bash looks for it there, and
+// takes it back for the next editor.
 fn edit(d: stage.Desk, line: wire.Line, file: Str, steps: Bool) -> Result[Bool, Str] {
     let var = |name: Str| d.env.get(name) ?? ""
     let term = var("TERM")
@@ -40,8 +43,13 @@ fn edit(d: stage.Desk, line: wire.Line, file: Str, steps: Bool) -> Result[Bool, 
     let script = "{wire.finds()}e=$1; f=$2; cd \"$3\" || exit 1
 if ( : < /dev/tty > /dev/tty ) 2> /dev/null; then
     [ -n \"$e\" ] || e=vi
-    set -m 2> /dev/null
-    sh -c \"trap : INT; $e \\\"\\$@\\\"\" \"$e\" \"$f\" < /dev/tty > /dev/tty 2>&1
+    j=/bin/dash
+    [ -x $j ] || j=sh
+    $j -c 'set -m 2> /dev/null
+sh -c \"trap : INT; $1 \\\"\\$@\\\"\" \"$1\" \"$2\"
+c=$?
+set +m
+exit $c' sh \"$e\" \"$f\" < /dev/tty > /dev/tty 2>&1
 else
     [ -n \"$e\" ] || exit 125
     sh -c \"$e \\\"\\$@\\\"\" \"$e\" \"$f\" < /dev/null
