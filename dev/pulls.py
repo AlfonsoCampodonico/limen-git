@@ -116,7 +116,7 @@ def both(*a, **k):
         git(d, *a, **k)
 
 
-for key, values in {"pull.rebase": ["false", "false", "true", "true"], "pull.ff": ["only", "false", "true"], "branch.main.rebase": ["false", "true"], "merge.ff": ["false", "only"], "fetch.prune": ["true"]}.items():
+for key, values in {"pull.rebase": ["false", "false", "true", "true"], "pull.ff": ["only", "false", "true"], "branch.main.rebase": ["false", "true"], "merge.ff": ["false", "only"], "fetch.prune": ["true"], "rebase.autoStash": ["true"]}.items():
     if rng.random() < (0.6 if key == "pull.rebase" else 0.15):
         both("config", key, rng.choice(values))
 
@@ -150,6 +150,8 @@ for n in range(rounds):
     args = []
     if rng.random() < 0.3:
         args.append(rng.choice(["--ff-only", "--no-ff", "--ff", "--no-rebase", "--no-rebase", "--rebase", "--rebase"]))
+    if args and args[0] == "--rebase" and rng.random() < 0.5:
+        args.append("--autostash")
     if rng.random() < 0.15:
         args.append(rng.choice(["--tags", "--prune", "--no-tags"]))
     if rng.random() < 0.25:

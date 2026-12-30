@@ -137,7 +137,7 @@ fn keep(w: Where, id: Bytes, whole: Bytes) -> Result[(), Str] {
     let text = hex.encode(id)
     let folder = "objects/{text.slice(0, 2)}"
     let path = "{folder}/{text.slice(2, text.len())}"
-    if w.shared.exists(path) || (w.has)(id) { return Ok(()) }
+    if (w.has)(id) || w.shared.exists(path) { return Ok(()) }
     // git clears away what is left behind under such a name
     let beside = "{folder}/tmp_obj_{text.slice(2, 12)}{w.tag}"
     let small = compress.zlib(whole, 1).to_str()
@@ -913,6 +913,16 @@ pub fn tree(mut self: Stage) -> Result[Bytes, Str] {
     self.trees = Some(known)
     self.stale = map()
     Ok(id)
+}
+
+// Takes over the trees of another one when it has the same files.
+pub fn same_trees(mut self: Stage, other: Stage) {
+    if self.count() != other.count() { return }
+    for i in 0..<self.count() {
+        if self.stage_of(i) != 0 || self.path_of(i) != other.path_of(i) || self.mode_of(i) != other.mode_of(i) || self.id_of(i) != other.id_of(i) || self.is_coming(i) != other.is_coming(i) { return }
+    }
+    self.trees = other.trees
+    self.stale = map()
 }
 
 fn keep_all(w: Where, all: List[(Bytes, Bytes)]) -> Result[(), Str] {

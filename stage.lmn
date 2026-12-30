@@ -41,6 +41,9 @@ pub struct Outside {
     // a signature for a text, by a key, or with "" by the one that who this is
     // has
     pub sign: fn(Str, Str, Bytes) -> Result[Str, Str],
+    // has a person change a file of git's, a list of steps or else a message,
+    // and gives whether there is an editor and someone to use it
+    pub edit: fn(Str, Bool) -> Result[Bool, Str],
 }
 
 // The repository with what a person ignores everywhere, and what their
@@ -70,10 +73,18 @@ pub fn desk(r: repo.Repo, reach: places.Reach, env: Env, clock: Clock, few: Bool
     let r = dressed(r, env, all)
     let mut store = r.store.fork()
     if !few { store.warm() }
+    // what was read of the packs' indexes is there for the next one
+    let kept = shared(store)
     let has = |id: Bytes| {
-        let mut s = store.fork()
-        let (pack, _) = s.find(id)
-        pack >= 0
+        if !kept.get().knows(id) {
+            let _ = kept.update(|s| {
+                let mut s = s
+                let _ = s.find(id)
+                s
+            })
+        }
+        let mut s = kept.get()
+        s.find(id).0 >= 0
     }
     let keep = config.get(all, "core", "", "logallrefupdates")
     let w = write.Where {
@@ -183,6 +194,26 @@ pub fn worded(self: Desk, message: Str, kind: List[Str], vars: List[(Str, Str)],
     if said.trim() == "" { Err("the hooks left nothing of the message, so nothing was committed") } else { Ok(said) }
 }
 
+fn no_editor() -> Str { "there is no editor to write a message in: set GIT_EDITOR or core.editor, and use limen-git-remote" }
+
+// The same with a person who writes it, between the two hooks. Without `must`
+// it stays as it is when there is no editor.
+pub fn written(self: Desk, message: Str, kind: List[Str], vars: List[(Str, Str)], no_verify: Bool, must: Bool) -> Result[Str, Str] {
+    let Some(o) = self.outside else { return Err(no_editor()) }
+    let file = "COMMIT_EDITMSG"
+    let sign = config.get(self.settings, "core", "", "commentchar") + config.get(self.settings, "core", "", "commentstring")
+    if sign != "" && sign != "#" { return Err("core.commentChar is `{sign}`, and messages with that are for git to have written") }
+    let vars = vars.filter(|v| v.0 != "GIT_EDITOR")
+    write.state(self.w, file, "{message}{if message.ends_with("\n") { "" } else { "\n" }}\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n")?
+    let path = self.git_file(file)
+    if !self.hook("prepare-commit-msg", [path] + kind, vars: vars)? { return Err("the hook prepare-commit-msg says no") }
+    if !(o.edit)(file, false)? && must { return Err(no_editor()) }
+    if !no_verify && !self.hook("commit-msg", [path], vars: vars)? { return Err("the hook commit-msg says no") }
+    let said = write.told(self.w.git.read(file), file)?
+    let said = write.tidy(said.lines().filter(|l| !l.starts_with("#")).join("\n"))
+    if said == "" { Err("nothing is left of the message, so nothing was committed") } else { Ok(said) }
+}
+
 // What `.gitattributes` says as it is on the disk.
 pub fn rules(self: Desk) -> attributes.Attributes { attributes.open(self.r, self.settings, settings.attributes(self.r, self.env, self.settings)) }
 
@@ -196,7 +227,29 @@ pub fn index_of(self: Desk, trees: Bool = true) -> Result[index.Index, Str] {
 
 // Gives what is in some objects, in the order they are asked for.
 pub fn reader(self: Desk) -> fn(List[Bytes]) -> Result[List[Bytes], Str] {
-    let shared = self.r.store
+    let one = reader_from(self.r.store)
+    |ids| {
+        if ids.len() < 200 { return one(ids) }
+        // many are faster at once
+        let all = self.reader_of(ids)?
+        let parts = group g {
+            for some in ids.chunks((ids.len() + 3) / 4) { g.go(|| all(some)) }
+        }
+        let mut out: List[Bytes] = []
+        for p in parts { out = out + p? }
+        Ok(out)
+    }
+}
+
+// The same, for when all of these are going to be asked for.
+pub fn reader_of(self: Desk, ids: List[Bytes]) -> Result[fn(List[Bytes]) -> Result[List[Bytes], Str], Str] {
+    let mut s = self.r.store
+    s.need(ids)?
+    s.gather(ids)
+    Ok(reader_from(s))
+}
+
+fn reader_from(shared: store.Store) -> fn(List[Bytes]) -> Result[List[Bytes], Str] {
     |ids| {
         let mut s = shared.fork()
         s.need(ids)?

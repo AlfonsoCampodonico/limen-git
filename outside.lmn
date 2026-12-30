@@ -23,7 +23,38 @@ pub fn of(d: stage.Desk, exec: Exec, disk: Fs, tell: fn(Str)) -> stage.Outside {
             Ok(done.code == 0)
         },
         sign: |key, who, text| sign(d, line, key, who, text),
+        edit: |file, steps| edit(d, line, file, steps),
     }
+}
+
+// Opens a file of git's in the editor that git would take, at the terminal if
+// there is one. The editor gets signals of its own, so that Ctrl-C in it does
+// not end this. A shell that is started from a pipe looks for the terminal in
+// different places, so it has it as all three of its files, and takes it back
+// from the editor for the next one.
+fn edit(d: stage.Desk, line: wire.Line, file: Str, steps: Bool) -> Result[Bool, Str] {
+    let var = |name: Str| d.env.get(name) ?? ""
+    let term = var("TERM")
+    let seen = if term == "" || term == "dumb" { "" } else { var("VISUAL") }
+    let own = if steps { [var("GIT_SEQUENCE_EDITOR"), config.get(d.settings, "sequence", "", "editor")] } else { [] }
+    let editor = (own + [var("GIT_EDITOR"), config.get(d.settings, "core", "", "editor"), seen, var("EDITOR")]).find(|e| e != "") ?? ""
+    if editor == ":" { return Ok(true) }
+    let script = "{wire.finds()}e=$1; f=$2; cd \"$3\" || exit 1
+if ( : < /dev/tty > /dev/tty ) 2> /dev/null; then
+    [ -n \"$e\" ] || e=vi
+    sh -c 'set -m 2> /dev/null
+sh -c \"trap : INT; $1 \\\"\\$@\\\"\" \"$1\" \"$2\"
+c=$?
+set +m
+exit $c' sh \"$e\" \"$f\" < /dev/tty > /dev/tty 2>&1
+else
+    [ -n \"$e\" ] || exit 125
+    sh -c \"$e \\\"\\$@\\\"\" \"$e\" \"$f\" < /dev/null
+fi"
+    let done = line.run(script, [editor, "{d.r.at.git_path}/{file}", if d.r.at.root == "" { d.r.at.git_path } else { d.r.at.root }])?
+    if done.code == 125 && editor == "" { return Ok(false) }
+    if done.code != 0 { return Err("there was a problem with the editor `{if editor == "" { "vi" } else { editor }}`{if done.stderr.trim() == "" { "" } else { ": {wire.plain(done.stderr.to_bytes()).trim()}" }}") }
+    Ok(true)
 }
 
 // The signature of a text, by a key, or with "" by the one that `who` has.

@@ -548,7 +548,7 @@ pub fn get(d: stage.Desk, line: wire.Line, mut far: wire.Far, there: Answer, wan
         if !lone { return Err("the remote cannot leave objects out") }
         filter = ""
     }
-    let haves = sample(mut r, tips, ends)?
+    let haves = sample(mut r, tips, ends, there)?
     if new {
         wire.say(mut q, "command=fetch")
         wire.say(mut q, agent())
@@ -673,7 +673,13 @@ fn pack_in(b: Bytes, wide: Int) -> Result[(Bytes, List[Bytes]), Str] {
 
 // Commits that are here, for the remote to find ones it knows: what the refs
 // are at, and of what comes before them all of the newest, then ever fewer.
-fn sample(mut r: repo.Repo, tips: List[Bytes], ends: Map[Bytes, Bool]) -> Result[List[Bytes], Str] {
+fn sample(mut r: repo.Repo, tips: List[Bytes], ends: Map[Bytes, Bool], there: Answer) -> Result[List[Bytes], Str] {
+    // what the remote is at now it has, with all that comes before
+    let theirs = map(there.refs.flat_map(|t| [(t.id, true), (t.peeled, true)]))
+    let mut ends = ends
+    for id in tips {
+        if theirs.contains(id) { ends[id] = true }
+    }
     let mut out = tips.take(1000)
     let had = map(out.map(|id| (id, true)))
     let mut w = r.walk(tips)?

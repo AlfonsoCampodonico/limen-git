@@ -45,14 +45,22 @@ cat > "$HOME/last"
 printf '\n[GNUPG:] SIG_CREATED x\n' >&2
 printf -- '-----BEGIN PGP SIGNATURE-----\n\n%s\n%s\n-----END PGP SIGNATURE-----\n' "$*" "$(cksum < "$HOME/last")"
 """
-with open(os.path.join(top, "gpg"), "w") as f:
-    f.write(SIGN)
-os.chmod(os.path.join(top, "gpg"), 0o755)
+# a person who has something to add to each message, and has steps done otherwise
+TEXT = r"""#!/bin/sh
+{ echo "seen"; cat "$1"; } > "$1.new" && cat "$1.new" > "$1" && rm "$1.new"
+"""
+LIST = r"""#!/bin/sh
+awk '/^pick/ { n++; if (n % 5 == 2) $1 = "squash"; if (n % 5 == 3) $1 = "reword"; if (n % 5 == 4) $1 = "fixup"; if (n % 5 == 0) $1 = "edit" } { print }' "$1" > "$1.new" && cat "$1.new" > "$1" && rm "$1.new"
+"""
+for name, text in ("gpg", SIGN), ("text", TEXT), ("list", LIST):
+    with open(os.path.join(top, name), "w") as f:
+        f.write(text)
+    os.chmod(os.path.join(top, name), 0o755)
 
 
 def run(side, *args, ok=True):
     program = tool if side == "limen" and args[0] in ("commit", "merge", "cherry-pick", "revert", "rebase", "tag", "switch") else "git"
-    if program == "git" and args[0] in ("merge", "cherry-pick", "revert", "rebase"):
+    if program == "git" and args[0] in ("merge", "cherry-pick", "revert"):
         args = ("-c", "core.editor=true") + args
     elif program == "git" and args[-1] == "--no-edit" and "--amend" not in args:
         # git keeps its notes on the conflicts in the message then
@@ -106,7 +114,7 @@ def state(side):
 for side, at in sides.items():
     os.makedirs(at)
     run(side, "init", "-q", "-b", "main", "--object-format=" + kind)
-    for k, v in (("user.name", "Ann O'Neil"), ("user.email", "ann@example.com"), ("advice.detachedHead", "false"), ("gpg.program", os.path.join(top, "gpg")), ("rerere.enabled", "false")):
+    for k, v in (("user.name", "Ann O'Neil"), ("user.email", "ann@example.com"), ("advice.detachedHead", "false"), ("gpg.program", os.path.join(top, "gpg")), ("rerere.enabled", "false"), ("core.editor", os.path.join(top, "text")), ("sequence.editor", os.path.join(top, "list"))):
         run(side, "config", k, v)
     folder = f"{at}/.git/hooks"
     shutil.rmtree(folder, ignore_errors=True)
@@ -203,7 +211,7 @@ for n in range(rounds):
         some = run("git", "rev-list", "--no-merges", "-n", "5", "HEAD").stdout.split()
         steps.append(("revert", "--no-edit", *[m for m in marks if m != "--no-verify"], rng.choice(some)))
     elif what == "rebase":
-        steps.append(("rebase", *rng.choice([[], [], ["--force-rebase"]]), *marks, *rng.choice([[rng.choice(heads)], [rng.choice(heads)], ["--onto", rng.choice(heads), "HEAD~1"], [rng.choice(heads), rng.choice(heads)]])))
+        steps.append(("rebase", *rng.choice([[], [], ["--force-rebase"], ["-i"], ["-i"], ["-i"]]), *marks, *rng.choice([[rng.choice(heads)], [rng.choice(heads)], ["--onto", rng.choice(heads), "HEAD~1"], [rng.choice(heads), rng.choice(heads)]])))
     else:
         steps.append(("tag", *rng.choice([["-s"], ["-u", "OTHER"], ["-a"]]), "-m", f"tag {n}", f"t{n}"))
     for step in steps:

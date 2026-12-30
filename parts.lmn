@@ -1,0 +1,339 @@
+// A change to a file taken apart, for a person to say which parts of it are
+// meant, as `git stash -p` asks. It knows nothing of repositories: it gets the
+// text of a patch and gives what the file is with some of the parts.
+
+pub struct Part {
+    // what stands above it, for the first of what was one part
+    heading: Str,
+    // the first line of the file before it, and of the one after it
+    old: Int,
+    new: Int,
+    // each with ` `, `-` or `+` for what becomes of it, and the end that it
+    // has in the file
+    lines: List[Line],
+    // that others may run it, or no more, and nothing else
+    modes: Bool,
+    // whether it is meant, `None` for not said yet
+    wanted: Option[Bool],
+}
+
+struct Line {
+    kind: Int,
+    text: Bytes,
+}
+
+pub struct Patch {
+    pub head: Bytes,
+    pub parts: List[Part],
+    // the file comes, or goes
+    pub comes: Bool,
+    pub goes: Bool,
+    // for one without any text in it
+    whole: Option[Bool],
+}
+
+fn split(b: Bytes) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    let mut at = 0
+    for i in 0..<b.len() {
+        if b[i] != 10 { continue }
+        out.push(b.slice(at, i + 1))
+        at = i + 1
+    }
+    if at < b.len() { out.push(b.slice(at, b.len())) }
+    out
+}
+
+// Reads a patch of one file. `None` is for one that says nothing of what is in
+// it, as of files that are no text.
+pub fn read(b: Bytes) -> Option[Patch] {
+    let mut p = Patch { head: bytes([]), parts: [], comes: false, goes: false, whole: None }
+    let mut modes: List[Line] = []
+    let mut at = 0
+    let all = split(b)
+    while at < all.len() && !all[at].slice(0, 3).to_str().starts_with("@@ ") {
+        let l = all[at].to_str()
+        at = at + 1
+        if l.starts_with("Binary files ") { return None }
+        if l.starts_with("old mode ") || l.starts_with("new mode ") {
+            modes.push(Line { kind: 32, text: l.to_bytes() })
+            continue
+        }
+        if l.starts_with("new file mode ") { p.comes = true }
+        if l.starts_with("deleted file mode ") { p.goes = true }
+        p.head.push_all(l.to_bytes())
+    }
+    if !modes.is_empty() { p.parts.push(Part { heading: "", old: 0, new: 0, lines: modes, modes: true, wanted: None }) }
+    while at < all.len() {
+        let l = all[at]
+        at = at + 1
+        if l.len() > 3 && l[0] == 64 {
+            let (old, new, heading) = places(l.to_str())
+            p.parts.push(Part { heading: heading, old: old, new: new, lines: [], modes: false, wanted: None })
+            continue
+        }
+        let n = p.parts.len() - 1
+        if l[0] == 92 {
+            // the line before it has no end
+            let k = p.parts[n].lines.len() - 1
+            let last = p.parts[n].lines[k]
+            p.parts[n].lines[k] = { last with text: last.text.slice(0, last.text.len() - 1) }
+            continue
+        }
+        p.parts[n].lines.push(Line { kind: l[0], text: l.slice(1, l.len()) })
+    }
+    Some(p)
+}
+
+// Where `@@ -1,2 +3,4 @@ heading` is, counted from 0.
+fn places(l: Str) -> (Int, Int, Str) {
+    let words = l.split(" ")
+    let first = |w: Str| {
+        let two = w.slice(1, w.len()).split(",")
+        let at = two[0].parse_int() ?? 0
+        // one of no lines names the line before it
+        if two.get(1) == Some("0") { at } else { at - 1 }
+    }
+    (first(words[1]), first(words[2]), words.skip(4).join(" ").trim())
+}
+
+fn count(self: Part, kind: Int) -> Int { self.lines.filter(|l| l.kind == 32 || l.kind == kind).len() }
+
+pub fn show(self: Part) -> Bytes {
+    let mut out = bytes([])
+    if !self.modes {
+        let place = |at: Int, n: Int| "{if n == 0 { at } else { at + 1 }}{if n == 1 { "" } else { ",{n}" }}"
+        out.push_all("@@ -{place(self.old, self.count(45))} +{place(self.new, self.count(43))} @@{if self.heading == "" { "" } else { " {self.heading}" }}\n".to_bytes())
+    }
+    for l in self.lines {
+        if !self.modes { out.push(l.kind) }
+        out.push_all(l.text)
+        if l.text.is_empty() || l.text[l.text.len() - 1] != 10 { out.push_all("\n\\ No newline at end of file\n".to_bytes()) }
+    }
+    out
+}
+
+// The same in as many parts as have lines between them that stay.
+fn apart(self: Part) -> List[Part] {
+    if self.modes { return [self] }
+    let mut out: List[Part] = []
+    let mut old = self.old
+    let mut new = self.new
+    // where the part that is being read began, and the last run of lines that stay
+    let mut now = { self with lines: [], wanted: None }
+    let mut stay: List[Line] = []
+    let mut some = false
+    for l in self.lines {
+        if l.kind == 32 {
+            stay.push(l)
+        } else {
+            if some && !stay.is_empty() {
+                now.lines = now.lines + stay
+                out.push(now)
+                now = { now with heading: "", old: old - stay.len(), new: new - stay.len(), lines: [] }
+            }
+            now.lines = now.lines + stay + [l]
+            stay = []
+            some = true
+        }
+        if l.kind != 43 { old = old + 1 }
+        if l.kind != 45 { new = new + 1 }
+    }
+    now.lines = now.lines + stay
+    out.push(now)
+    out
+}
+
+// ---------- asking ----------
+
+fn help(verb: Str) -> Str {
+    [
+        "y - {verb} this hunk",
+        "n - do not {verb} this hunk",
+        "q - quit; do not {verb} this hunk or any of the remaining ones",
+        "a - {verb} this hunk and all later hunks in the file",
+        "d - do not {verb} this hunk or any of the later hunks in the file",
+        "j - leave this hunk undecided, see next undecided hunk",
+        "J - leave this hunk undecided, see next hunk",
+        "k - leave this hunk undecided, see previous undecided hunk",
+        "K - leave this hunk undecided, see previous hunk",
+        "g - select a hunk to go to, as in g 3",
+        "/ - search for a hunk with some text in it, as in /word",
+        "s - split the current hunk into smaller hunks",
+        "p - print the current hunk",
+        "? - print help",
+        "",
+    ].join("\n")
+}
+
+// Asks a person about each part, with `say` to print and `read` for a line of
+// what they answer. Gives false when they want to be asked no more.
+pub fn ask(mut self: Patch, verb: Str, say: fn(Bytes), read: fn() -> Option[Str]) -> Bool {
+    let tell = |text: Str| say(text.to_bytes())
+    say(self.head)
+    let big = "{verb.slice(0, 1).to_upper()}{verb.slice(1, verb.len())}"
+    if self.parts.is_empty() {
+        while self.whole.is_none() {
+            tell("(1/1) {big} {if self.goes { "deletion" } else { "addition" }} [y,n,q,a,d,?]? ")
+            let Some(l) = read() else { return true }
+            match l.trim().slice(0, l.trim().len().min(1)).to_lower() {
+                "y" | "a" => { self.whole = Some(true) },
+                "n" | "d" => { self.whole = Some(false) },
+                "q" => {
+                    self.whole = Some(false)
+                    return false
+                },
+                "" => {},
+                _ => tell(help(verb)),
+            }
+        }
+        return true
+    }
+    let mut at = 0
+    let mut shown = false
+    while true {
+        if at >= self.parts.len() { at = 0 }
+        let open = |k: Int| self.parts[k].wanted.is_none()
+        // the others in turn, from the last to the first again
+        let count = self.parts.len()
+        let others = (1..<count).map(|k| (at + k) % count)
+        let before = others.reverse().find(open) ?? -1
+        let after = others.find(open) ?? -1
+        if before < 0 && after < 0 && !open(at) { return true }
+        let part = self.parts[at]
+        let pieces = part.apart()
+        if !shown { say(part.show()) }
+        shown = false
+        let more = [("k", before >= 0), ("K", count > 1), ("j", after >= 0), ("J", count > 1), ("g,/", count > 1), ("s", pieces.len() > 1), ("p", true)].filter(|x| x.1).map(|x| ",{x.0}").join("")
+        tell("({at + 1}/{count}) {big} {if self.goes { "deletion" } else if self.comes { "addition" } else if part.modes { "mode change" } else { "this hunk" }} [y,n,q,a,d{more},?]? ")
+        let Some(l) = read() else { return true }
+        let l = l.trim()
+        if l == "" { continue }
+        let next = if after < 0 { count } else { after }
+        let no = |why: Str| {
+            tell("{why}\n")
+            true
+        }
+        match l.slice(0, 1) {
+            "y" | "Y" => {
+                self.parts[at].wanted = Some(true)
+                at = next
+            },
+            "n" | "N" => {
+                self.parts[at].wanted = Some(false)
+                at = next
+            },
+            "a" | "A" | "d" | "D" | "q" | "Q" => {
+                for k in at..<count {
+                    if self.parts[k].wanted.is_none() { self.parts[k].wanted = Some(l.slice(0, 1).to_lower() == "a") }
+                }
+                if l.slice(0, 1).to_lower() == "q" { return false }
+                at = count
+            },
+            "K" => if count > 1 { at = (at + count - 1) % count } else { shown = no("No other hunk") },
+            "J" => if count > 1 { at = (at + 1) % count } else { shown = no("No other hunk") },
+            "k" => if before >= 0 { at = before } else { shown = no("No other hunk to decide") },
+            "j" => if after >= 0 { at = after } else { shown = no("No other hunk to decide") },
+            "g" if count > 1 => {
+                let mut to = l.slice(1, l.len()).trim()
+                if to == "" {
+                    for (k, p) in self.parts.with_index() { tell("{if p.wanted == Some(true) { "+" } else if p.wanted == Some(false) { "-" } else { " " }}{k + 1}: {p.brief()}\n") }
+                    tell("go to which hunk? ")
+                    to = (read() ?? "").trim()
+                }
+                let n = to.parse_int() ?? 0
+                if n > 0 && n <= count { at = n - 1 } else { shown = no("There are {count} hunks, and `{to}` is none of them.") }
+            },
+            "/" if count > 1 => {
+                let mut what = l.slice(1, l.len())
+                if what == "" {
+                    tell("search for text? ")
+                    what = read() ?? ""
+                }
+                let found = (0..<count).map(|k| (at + k) % count).find(|k| self.parts[k].show().to_str().contains(what))
+                if let Some(k) = found { at = k } else { shown = no("No hunk has that in it") }
+            },
+            "s" | "S" => if pieces.len() > 1 {
+                tell("Split into {pieces.len()} hunks.\n")
+                self.parts = self.parts.take(at) + pieces + self.parts.skip(at + 1)
+            } else { shown = no("Sorry, cannot split this hunk") },
+            "p" | "P" => {},
+            _ => { shown = no(help(verb)) },
+        }
+    }
+    true
+}
+
+// The lines that it touches, in short.
+fn brief(self: Part) -> Str {
+    let first = self.lines.find(|l| l.kind != 32).map(|l| "{bytes([l.kind]).to_str()}{l.text.to_str().trim()}") ?? ""
+    if self.modes { "mode change" } else { "-{self.old + 1},{self.count(45)} +{self.new + 1},{self.count(43)} {first}" }
+}
+
+// ---------- what comes of it ----------
+
+// Whether any of it is meant.
+pub fn any(self: Patch) -> Bool { self.whole == Some(true) || self.parts.any(|p| p.wanted == Some(true)) }
+
+// Whether none of it is left out.
+pub fn all(self: Patch) -> Bool {
+    if self.parts.is_empty() { self.whole == Some(true) } else { self.parts.all(|p| p.wanted == Some(true)) }
+}
+
+// Whether a change of who may run it is among what is meant, or with `rest`
+// among what is not. `None` when there is no such change.
+pub fn runs(self: Patch, rest: Bool) -> Option[Bool] { self.parts.find(|p| p.modes).map(|p| (p.wanted == Some(true)) != rest) }
+
+// A file with what is meant done to it, or with `rest` all but that.
+pub fn done(self: Patch, old: Bytes, rest: Bool) -> Bytes {
+    let mut gone: Map[Int, Bool] = map()
+    let mut come: Map[Int, List[Bytes]] = map()
+    for p in self.parts {
+        if p.modes || (p.wanted == Some(true)) == rest { continue }
+        let mut at = p.old
+        for l in p.lines {
+            if l.kind == 43 { come[at] = (come.get(at) ?? []) + [l.text] } else {
+                if l.kind == 45 { gone[at] = true }
+                at = at + 1
+            }
+        }
+    }
+    let mut out = bytes([])
+    let lines = split(old)
+    for k in 0..<lines.len() + 1 {
+        for l in come.get(k) ?? [] { out.push_all(l) }
+        if k < lines.len() && !gone.contains(k) { out.push_all(lines[k]) }
+    }
+    out
+}
+
+// ---------- tests ----------
+
+fn sample() -> Patch { read("diff --git a/f b/f\nold mode 100644\nnew mode 100755\nindex 1..2\n--- a/f\n+++ b/f\n@@ -1,4 +1,5 @@\n-a\n+A\n b\n+new\n c\n-d\n\\ No newline at end of file\n+D\n".to_bytes()) ?? Patch { head: bytes([]), parts: [], comes: false, goes: false, whole: None } }
+
+fn answered(says: List[Str]) -> (Patch, Bool) {
+    let c: Chan[Str] = channel(says.len())
+    for s in says { c.send(s) }
+    c.close()
+    let mut p = sample()
+    let more = p.ask("stash", |_| (), || c.recv())
+    (p, more)
+}
+
+test "parts of a file" {
+    let old = "a\nb\nc\nd".to_bytes()
+    let p = sample()
+    assert_eq(p.parts.len(), 2)
+    assert_eq(p.parts[1].apart().map(|x| x.show().to_str()).join("|"), "@@ -1,2 +1,2 @@\n-a\n+A\n b\n|@@ -2,2 +2,3 @@\n b\n+new\n c\n|@@ -3,2 +4,2 @@\n c\n-d\n\\ No newline at end of file\n+D\n")
+    let (all, more) = answered(["a"])
+    assert(more && all.all())
+    assert_eq(all.done(old, false).to_str(), "A\nb\nnew\nc\nD\n")
+    assert_eq(all.done(old, true).to_str(), "a\nb\nc\nd")
+    let (some, more) = answered(["n", "s", "y", "j", "y"])
+    assert(more && some.any() && !some.all())
+    assert_eq(some.runs(false), Some(false))
+    assert_eq(some.done(old, false).to_str(), "A\nb\nc\nD\n")
+    assert_eq(some.done(old, true).to_str(), "a\nb\nnew\nc\nd")
+    let (none, more) = answered(["q"])
+    assert(!more && !none.any())
+}

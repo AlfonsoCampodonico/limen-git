@@ -1,0 +1,350 @@
+// What a rebase is still to do, as `git rebase -i` writes it down for a person
+// to change: a line for each step. And the messages that are put together when
+// commits become one.
+use hex
+use repo
+
+pub struct Step {
+    // pick, reword, edit, squash, fixup, `fixup -C`, `fixup -c`, drop, revert,
+    // break or noop
+    pub word: Str,
+    // what it is of, for all but the last two
+    pub c: Option[repo.Commit],
+    // what its line says after that, `None` for what is always there
+    pub note: Option[Str],
+}
+
+pub fn of(word: Str, c: repo.Commit) -> Step { Step { word: word, c: Some(c), note: None } }
+
+// Whether it goes into the commit before it.
+pub fn joins(self: Step) -> Bool { self.word == "squash" || self.word.starts_with("fixup") }
+
+// Whether nothing is done for it.
+pub fn rests(self: Step) -> Bool { self.word == "noop" || self.word == "drop" }
+
+// Its word without what comes after, as the histories have it.
+pub fn plain(self: Step) -> Str {
+    if self.word.starts_with("fixup") { "fixup" } else { self.word }
+}
+
+// Whether the next step that does anything goes into the commit before it.
+pub fn goes_on(all: List[Step], from: Int) -> Bool { all.skip(from).find(|x| !x.rests()).map(|x| x.joins()) ?? false }
+
+// Whether someone has to write a message for these. `count` is of how many
+// commits the message at the start is already, and `whole` whether it is all
+// that is left of it.
+pub fn asks(all: List[Step]) -> Bool { all.any(|x| ["reword", "squash", "fixup -c"].contains(x.word)) }
+
+// One line of the list.
+struct Line {
+    word: Str,
+    name: Str,
+    note: Str,
+}
+
+fn parse(l: Str) -> Result[Option[Line], Str] {
+    let l = l.trim()
+    if l == "" || l.starts_with("#") { return Ok(None) }
+    let (word, rest) = cut(l)
+    let word = match word {
+        "p" => "pick",
+        "r" => "reword",
+        "e" => "edit",
+        "s" => "squash",
+        "f" => "fixup",
+        "d" => "drop",
+        "b" => "break",
+        _ => word,
+    }
+    if word == "break" || word == "noop" {
+        if rest != "" { return Err("`{l}`: nothing goes after {word}") }
+        return Ok(Some(Line { word: word, name: "", note: "" }))
+    }
+    if ["exec", "x", "label", "l", "reset", "t", "merge", "m", "update-ref", "u"].contains(word) { return Err("`{l}` is to be done, which is for git to do") }
+    if !["pick", "reword", "edit", "squash", "fixup", "drop", "revert"].contains(word) { return Err("`{l}` is no step that a rebase has") }
+    let mut word = word
+    let says = cut(rest)
+    let mut name = says.0
+    let mut note = says.1
+    if word == "fixup" && (name == "-C" || name == "-c") {
+        word = "fixup {name}"
+        let next = cut(note)
+        name = next.0
+        note = next.1
+    }
+    if name == "" { return Err("`{l}` does not say which commit") }
+    Ok(Some(Line { word: word, name: name, note: note }))
+}
+
+// The first word, and what comes after it.
+fn cut(l: Str) -> (Str, Str) {
+    let b = l.to_bytes()
+    let mut n = 0
+    while n < b.len() && b[n] != 32 && b[n] != 9 { n = n + 1 }
+    (l.slice(0, n), l.slice(n, l.len()).trim())
+}
+
+// Reads the list. `begun` is for one that has a commit before it that the
+// first could go into.
+pub fn read(mut r: repo.Repo, text: Str, begun: Bool) -> Result[List[Step], Str] {
+    let mut out: List[Step] = []
+    let mut begun = begun
+    for l in text.lines() {
+        let Some(x) = parse(l)? else { continue }
+        if x.name == "" {
+            out.push(Step { word: x.word, c: None, note: None })
+            continue
+        }
+        let at = r.resolve(x.name).map_error(|e| "`{l.trim()}`: {e}")?
+        let id = r.peel(at, 1)?
+        let c = r.commit(id)?
+        let s = Step { word: x.word, c: Some(c), note: Some(x.note) }
+        if c.parents.len() > 1 && !["drop", "revert"].contains(x.word) { return Err("`{l.trim()}` is a merge, which is for git to do again") }
+        if s.joins() && !begun { return Err("`{l.trim()}` has no commit before it to go into") }
+        if x.word != "drop" { begun = true }
+        out.push(s)
+    }
+    Ok(out)
+}
+
+// ---------- which go into which ----------
+
+// What a title is without the `fixup! ` and the like before it, if it has one.
+fn meant(title: Str) -> Option[Str] {
+    let mut t = title
+    let mut found = false
+    while let Some(lead) = ["fixup! ", "squash! ", "amend! "].find(|p| t.starts_with(p)) {
+        found = true
+        t = t.slice(lead.len(), t.len()).trim()
+    }
+    if found { Some(t) } else { None }
+}
+
+// Puts each `fixup! TITLE` and its like after the commit that it is for, as
+// `--autosquash` does. `title` gives what a commit is called, and `named` the
+// commit that a word names.
+pub fn arrange(all: List[Step], title: fn(repo.Commit) -> Str, named: fn(Str) -> Option[Bytes]) -> List[Step] {
+    let mut called: Map[Str, Int] = map()
+    let mut titles: List[Str] = []
+    // what comes right after each, and the last that was put after it for itself:
+    // one for a fixup goes after all those that are for the same as that fixup
+    let mut next = all.map(|_| -1)
+    let mut tail = all.map(|_| -1)
+    let mut out = all
+    let mut moved: Map[Int, Bool] = map()
+    for (i, x) in all.with_index() {
+        let Some(c) = x.c else {
+            titles.push("")
+            continue
+        }
+        let t = title(c)
+        titles.push(t)
+        let mut to = -1
+        if let Some(p) = meant(t) {
+            if let Some(k) = called.get(p) { to = k } else {
+                if !p.contains(" ") && p != "" && let Some(id) = named(p) { to = all.with_index().find(|y| y.1.c.map(|o| o.id == id) ?? false).map(|y| y.0) ?? -1 }
+                if to < 0 { to = titles.take(i).with_index().find(|y| y.1 != "" && y.1.starts_with(p)).map(|y| y.0) ?? -1 }
+            }
+        }
+        if to < 0 {
+            if !called.contains(t) { called[t] = i }
+            continue
+        }
+        out[i] = { x with word: if t.starts_with("fixup!") { "fixup" } else if t.starts_with("amend!") { "fixup -C" } else { "squash" } }
+        moved[i] = true
+        let at = if tail[to] < 0 { to } else { tail[to] }
+        next[i] = next[at]
+        next[at] = i
+        tail[to] = i
+    }
+    if moved.is_empty() { return all }
+    let mut placed: List[Step] = []
+    for i in 0..<all.len() {
+        if moved.contains(i) { continue }
+        let mut k = i
+        while k >= 0 {
+            placed.push(out[k])
+            k = next[k]
+        }
+    }
+    placed
+}
+
+// ---------- one message of several ----------
+
+// What is known of commits that are becoming one.
+pub struct Joint {
+    // all of their messages so far, with a heading each: `message-squash`
+    pub all: Str,
+    // the one that is to be used as it is: `message-fixup`
+    pub one: Option[Str],
+    // which went in, a line each: `current-fixups`
+    pub names: List[Str],
+}
+
+pub fn joint() -> Joint { Joint { all: "", one: None, names: [] } }
+
+// Whether one of them was to have its message kept.
+pub fn squashed(self: Joint) -> Bool { self.names.any(|n| n.starts_with("squash ")) }
+
+fn first() -> Str { "This is the 1st commit message:" }
+
+fn first_skipped() -> Str { "The 1st commit message will be skipped:" }
+
+fn nth(n: Int) -> Str {
+    if n == 1 { first() } else { "This is the commit message #{n}:" }
+}
+
+fn nth_skipped(n: Int) -> Str {
+    if n == 1 { first_skipped() } else { "The commit message #{n} will be skipped:" }
+}
+
+// With a `#` before each line.
+fn noted(text: Str) -> Str {
+    if text == "" { return "" }
+    let lines = text.split("\n")
+    let end = text.ends_with("\n")
+    if end { lines.take(lines.len() - 1) } else { lines }.map(|l| "#{if l == "" || l.starts_with("\t") { "" } else { " " }}{l}\n").join("")
+}
+
+// From where a message begins.
+fn body_of(message: Str) -> Str {
+    let b = message.to_bytes()
+    let mut at = 0
+    let mut i = 0
+    while i < b.len() && (b[i] == 32 || b[i] >= 9 && b[i] <= 13) {
+        i = i + 1
+        if b[i - 1] == 10 { at = i }
+    }
+    message.slice(if i == b.len() { i } else { at }, message.len())
+}
+
+// Adds the message of one more commit; `last` is that of the commit it goes
+// into, for when it is the first.
+pub fn add(mut self: Joint, word: Str, id: Bytes, message: Str, last: Str) {
+    let keeps = word.starts_with("fixup -")
+    let body = body_of(message)
+    let mut text = ""
+    if self.names.is_empty() {
+        let last = body_of(last)
+        if word == "fixup" { self.one = Some(last) }
+        text = "# This is a combination of 2 commits.\n# {if keeps { first_skipped() } else { first() }}\n\n{if keeps { noted(last) } else { last }}"
+    } else {
+        let n = self.names.len() + 2
+        let end = if self.all.starts_with("#") { self.all.index_of("\n") ?? self.all.len() } else { 0 }
+        text = "# This is a combination of {n} commits.{self.all.slice(end, self.all.len())}"
+        if keeps && !self.squashed() { text = skipped(text) }
+    }
+    let n = self.names.len() + 2
+    if word == "fixup" {
+        text = text + "\n# {nth_skipped(n)}\n\n{noted(body)}"
+    } else {
+        // what only says where it is to go
+        let marks = body.starts_with("amend!") || (word == "squash" || self.squashed()) && (body.starts_with("squash!") || body.starts_with("fixup!"))
+        let mut k = 0
+        if marks {
+            for l in body.split("\n") {
+                if l.trim() == "" { break }
+                k = (k + l.len() + 1).min(body.len())
+            }
+        }
+        let rest = body.slice(k, body.len())
+        text = text + "\n# {nth(n)}\n\n{noted(body.slice(0, k))}{rest}"
+        self.one = if word == "fixup -C" && !self.squashed() && (self.one.is_some() || self.all == "") { Some(body_of(rest)) } else { None }
+    }
+    self.all = text
+    self.names.push("{if keeps { "fixup" } else { word }} {hex.encode(id)}")
+}
+
+// All messages so far as ones that are not to be used.
+fn skipped(text: Str) -> Str {
+    let mut out = ""
+    let mut n = 1
+    // whether the message that this is in was one to use
+    let mut off = false
+    let mut after = false
+    // and whether only lines that explain it came since
+    let mut lead = false
+    let lines = text.split("\n")
+    let count = if text.ends_with("\n") { lines.len() - 1 } else { lines.len() }
+    let heads = |l: Str, n: Int| l == "# {nth(n)}" || l == "# {nth_skipped(n)}"
+    for k in 0..<count {
+        let l = lines[k]
+        if heads(l, n) {
+            off = l == "# {nth(n)}"
+            out = out + "# {nth_skipped(n)}\n"
+            n = n + 1
+            after = true
+            lead = true
+            continue
+        }
+        // the empty lines around a heading stay
+        if !after && !l.starts_with("#") { lead = false }
+        let stays = lead && l.starts_with("#") || l == "" && (after || k + 1 < count && heads(lines[k + 1], n))
+        out = out + (if off && !stays { noted("{l}\n") } else { "{l}\n" })
+        after = false
+    }
+    if count < lines.len() { out } else { out.slice(0, out.len() - 1) }
+}
+
+// A message without the lines that explain it.
+pub fn bare(text: Str) -> Str { text.lines().filter(|l| !l.starts_with("#")).join("\n") }
+
+// ---------- what a person sees ----------
+
+pub fn help(what: Str) -> Str {
+    [
+        "",
+        "# {what}",
+        "#",
+        "# Commands:",
+        "# p, pick <commit> = use commit",
+        "# r, reword <commit> = use commit, but edit the commit message",
+        "# e, edit <commit> = use commit, but stop for amending",
+        "# s, squash <commit> = use commit, but meld into previous commit",
+        "# f, fixup [-C | -c] <commit> = like \"squash\" but keep only the previous",
+        "#                    commit's log message, unless -C is used, in which case",
+        "#                    keep only this commit's message; -c is same as -C but",
+        "#                    opens the editor",
+        "# b, break = stop here (continue rebase later with 'rebase --continue')",
+        "# d, drop <commit> = remove commit",
+        "#",
+        "# These lines can be re-ordered; they are executed from top to bottom.",
+        "#",
+        "# If you remove a line here THAT COMMIT WILL BE LOST.",
+        "#",
+        "# However, if you remove everything, the rebase will be aborted.",
+        "#",
+        "",
+    ].join("\n")
+}
+
+// ---------- tests ----------
+
+fn commit(n: Int, message: Str) -> repo.Commit { repo.Commit { id: bytes([n]), tree: bytes([]), parents: [], time: 0, text: "author a <a> 0 +0000\n\n{message}".to_bytes() } }
+
+test "each goes after what it is for" {
+    let all = ["one", "two", "fixup! one", "squash! tw", "amend! fixup! one", "fixup! 02", "fixup! gone"].with_index().map(|x| of("pick", commit(x.0 + 1, x.1)))
+    let title = |c: repo.Commit| ["", "one", "two", "fixup! one", "squash! tw", "amend! fixup! one", "fixup! 02", "fixup! gone"][c.id[0]]
+    let out = arrange(all, title, |name| if name == "02" { Some(bytes([2])) } else { None })
+    assert_eq(out.map(|x| "{x.word} {x.c.map(|c| c.id[0]) ?? 0}").join(","), "pick 1,fixup 3,fixup -C 5,pick 2,squash 4,fixup 6,pick 7")
+}
+
+test "one for a fixup goes after the others" {
+    let names = ["one", "squash! one", "fixup! 01", "fixup! 03", "squash! squash! one", "squash! fixup! 01"]
+    let all = names.with_index().map(|x| of("pick", commit(x.0 + 1, x.1)))
+    let out = arrange(all, |c| names[c.id[0] - 1], |name| name.parse_int().map(|n| bytes([n])))
+    assert_eq(out.map(|x| x.c.map(|c| c.id[0]) ?? 0), [1, 2, 3, 5, 6, 4])
+}
+
+test "messages of several" {
+    let mut j = joint()
+    j.add("fixup", bytes([1]), "b\n", "a\n")
+    assert_eq(j.one, Some("a\n"))
+    j.add("fixup -C", bytes([2]), "amend! a\n\nc\n", "")
+    assert_eq(j.one, Some("c\n"))
+    assert_eq(j.all, "# This is a combination of 3 commits.\n# The 1st commit message will be skipped:\n\n# a\n\n# The commit message #2 will be skipped:\n\n# b\n\n# This is the commit message #3:\n\n# amend! a\n\nc\n")
+    j.add("squash", bytes([3]), "d\n", "")
+    assert_eq(j.one, None)
+    assert_eq(bare(j.all).trim(), "c\n\n\nd")
+}

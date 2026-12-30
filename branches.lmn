@@ -99,12 +99,7 @@ pub fn tree_of(d: stage.Desk, reach: Fs, rules: attributes.Attributes) -> turn.T
         clean: |p, b, id| Ok(keeps(p, b, id)),
         smudge: w.smudge,
         wants: d.w.sparse.map(|s| s.wants),
-        ready: if d.r.store.less {
-            Some(|ids| {
-                let mut s = d.r.store.fork()
-                s.need(ids)
-            })
-        } else { None },
+        ready: |ids| d.reader_of(ids),
     }
 }
 

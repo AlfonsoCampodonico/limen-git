@@ -130,7 +130,7 @@ pub fn pick(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str], un
         "--abort" => { end = (picks.abort(d, work, undo)?, true) },
         "--quit" => { return picks.quit(d) },
         _ => {
-            let mut wish = picks.Wish { names: [], undo: undo, no_commit: false, record: false, main: 0, ff: false, empty: false, no_hooks: no_hooks, no_sign: no_sign }
+            let mut wish = picks.Wish { names: [], undo: undo, no_commit: false, record: false, main: 0, ff: false, empty: false, drop: false, no_hooks: no_hooks, no_sign: no_sign }
             let mut i = 0
             while i < args.len() {
                 let a = args[i]
@@ -167,10 +167,14 @@ pub fn rebase(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) 
     let mut end = ("", true)
     match sequel {
         "--continue" | "--skip" => { end = picks.rebase_on(d, work, sequel == "--skip", no_hooks, no_sign)? },
-        "--abort" => { return picks.rebase_off(d, work) },
-        "--quit" => { return picks.rebase_quit(d) },
+        "--abort" => { end.0 = picks.rebase_off(d, work)? },
+        "--quit" => { end.0 = picks.rebase_quit(d, work)? },
+        _ if args.contains("--edit-todo") => {
+            if args.len() > 1 { return Err("--edit-todo goes with nothing else") }
+            end.0 = picks.rebase_change(d)?
+        },
         _ => {
-            let mut wish = picks.Move { upstream: "", branch: "", onto: "", force: false, no_hooks: no_hooks, no_sign: no_sign, called: "rebase" }
+            let mut wish = { picks.move() with no_hooks: no_hooks, no_sign: no_sign }
             let mut names: List[Str] = []
             let mut i = 0
             while i < args.len() {
@@ -183,8 +187,11 @@ pub fn rebase(out: Stdout, d: stage.Desk, reach: places.Reach, args: List[Str]) 
                     },
                     _ if a.starts_with("--onto=") => { wish.onto = a.slice(7, a.len()) },
                     "-f" | "--force-rebase" | "--no-ff" => { wish.force = true },
+                    "-i" | "--interactive" => { wish.ask = true },
+                    "--autosquash" | "--no-autosquash" => { wish.join = Some(a == "--autosquash") },
+                    "--autostash" | "--no-autostash" => { wish.aside = Some(a == "--autostash") },
                     "--no-verify" | "--no-gpg-sign" => {},
-                    _ if a.starts_with("-") => { return Err("rebase does not know {a}{if a == "-i" || a == "--interactive" { ": that one is for git" } else { "" }}") },
+                    _ if a.starts_with("-") => { return Err("rebase does not know {a}") },
                     _ => names.push(a),
                 }
             }

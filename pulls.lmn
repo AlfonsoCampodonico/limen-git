@@ -24,6 +24,8 @@ pub struct Wish {
     pub rebase: Option[Bool],
     pub no_hooks: Bool,
     pub no_sign: Bool,
+    // what is not committed is put aside for a rebase, `None` for as is set
+    pub aside: Option[Bool],
 }
 
 // Pulls, and gives what there is to say of the merge, and whether it is done or
@@ -45,7 +47,7 @@ pub fn run(d: stage.Desk, reach: places.Reach, exec: Exec, wish: Wish, tell: fn(
     let rebase = wish.rebase ?? (set != "" && !["false", "no", "off", "0"].contains(set))
     let chosen = wish.rebase.is_some() || set != ""
 
-    if rebase && picks.is_dirty(d)? { return Err("there are changes that are not committed, and {if config.yes(config.get(d.settings, "rebase", "", "autostash")) { "rebase.autoStash says to put them aside, which is for git to do" } else { "a rebase wants none; --no-rebase goes without one" }}") }
+    if rebase && !picks.puts_aside(d, wish.aside) && picks.is_dirty(d)? { return Err("there are changes that are not committed, and a rebase wants none: --autostash puts them aside for as long, and --no-rebase goes without one") }
 
     let was = write.head(d.w)?
     // before the fetch, as the other one may have been rewritten since
@@ -99,7 +101,7 @@ pub fn run(d: stage.Desk, reach: places.Reach, exec: Exec, wish: Wish, tell: fn(
             hooks.large(d, line, from, theirs, tree, turn.steps(d.w, (r.commit(ours)?).tree, tree, d.reader())?, false)?
             // what the other one had and has no more is not ours to keep
             let from = if let Some(f) = fork && !r.has(theirs, f)? { f } else { theirs }
-            return picks.rebase(d, work, picks.Move { upstream: hex.encode(from), branch: "", onto: hex.encode(theirs), force: false, no_hooks: wish.no_hooks, no_sign: wish.no_sign, called: wish.fetch.said })
+            return picks.rebase(d, work, { picks.move() with upstream: hex.encode(from), onto: hex.encode(theirs), no_hooks: wish.no_hooks, no_sign: wish.no_sign, called: wish.fetch.said, aside: wish.aside })
         }
     }
     let to_come = !bases.contains(theirs)

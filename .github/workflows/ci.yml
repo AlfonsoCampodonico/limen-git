@@ -61,7 +61,11 @@ jobs:
         run: |
           printf '%s\n' 1 2 3 4 5 6 100 101 102 103 200 201 202 203 204 205 300 301 302 303 304 305 | xargs -P 4 -I SEED python3 dev/writes.py build/limen-git SEED 50
           printf '%s\n' 1 2 3 4 5 6 100 101 | xargs -P 4 -I SEED python3 dev/merges.py build/limen-git SEED 40
+          printf '%s\n' 1 2 3 4 | xargs -P 4 -I SEED python3 dev/alike.py build/limen-git SEED
           printf '%s\n' 1 2 3 4 5 6 7 8 9 10 11 12 | xargs -P 4 -I SEED python3 dev/picks.py build/limen-git SEED 40
+          printf '%s\n' 1 2 3 4 5 6 7 8 9 10 11 12 | xargs -P 4 -I SEED python3 dev/todos.py build/limen-git-remote SEED 16
+          printf '%s\n' 1 2 3 4 5 6 7 8 | xargs -P 4 -I SEED python3 dev/parts.py build/limen-git SEED 40
+          python3 dev/editor.py build/limen-git-remote
           printf '%s\n' 1 2 3 4 5 6 7 8 | xargs -P 4 -I SEED python3 dev/sparse.py build/limen-git SEED 60
           for kind in sha1 sha256; do python3 dev/worktree_writes.py build/limen-git $kind; done
           sh dev/choices_repo.sh build/limen-git
