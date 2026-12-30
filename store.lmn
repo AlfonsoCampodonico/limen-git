@@ -143,6 +143,14 @@ pub fn find(mut self: Store, id: Bytes) -> (Int, Int) {
     (-1, 0)
 }
 
+// Whether nothing has to be read to look for an object in the packs.
+pub fn knows(self: Store, id: Bytes) -> Bool {
+    self.packs.all(|p| {
+        let (lo, hi) = p.range(id[0])
+        lo == hi || !p.names[id[0]].is_empty()
+    })
+}
+
 pub fn read(mut self: Store, id: Bytes) -> Result[Object, Str] {
     let (pack, at) = self.find(id)
     if pack >= 0 { return self.unpack(pack, at) }
@@ -196,9 +204,7 @@ fn look_again(mut self: Store) {
 
 // The same store for another task: what was read of packs is shared, and what
 // it reads from here on is its own.
-pub fn fork(self: Store) -> Store {
-    { self with z: inflate.new(), kept: map(), weight: 0 }
-}
+pub fn fork(self: Store) -> Store { { self with kept: map(), weight: 0 } }
 
 // How many of the objects from a place on are commits, up to the first other.
 pub fn commits_from(mut self: Store, pack: Int, places: List[Int]) -> Int {
@@ -228,6 +234,50 @@ pub fn read_ahead(mut self: Store) {
         let all = (self.git.read("{p.path}.pack") ?? "").to_bytes()
         if all.len() != p.size { continue }
         self.packs[i].all = all
+    }
+}
+
+// Reads what holds many objects at once, for tasks to share: opening a pack
+// again for each window takes longer than reading it.
+pub fn gather(mut self: Store, ids: List[Bytes]) {
+    if ids.len() < 100 { return }
+    self.warm()
+    let mut wanted: Map[(Int, Int), Bool] = map()
+    for id in ids {
+        let (pack, at) = self.find(id)
+        if pack < 0 || at < 0 { continue }
+        let w = at / window()
+        if self.packs[pack].windows[w].is_empty() { wanted[(pack, w)] = true }
+        if wanted.len() == 4096 { break }
+    }
+    // those next to each other, or nearly, together
+    let mut runs: List[(Int, Int, Int)] = []
+    for (pack, w) in wanted.keys().sort() {
+        if let Some((p, from, to)) = runs.last() && p == pack && w <= to + 2 && w < from + 64 {
+            runs[runs.len() - 1] = (p, from, w)
+        } else { runs.push((pack, w, w)) }
+    }
+    let (git, packs) = (self.git, self.packs.map(|p| p.path))
+    let parts = group g {
+        for some in runs.chunks((runs.len() / 8).max(1)) {
+            g.go(|| {
+                let mut out: List[(Int, Int, Bytes)] = []
+                for (pack, from, to) in some {
+                    let all = git.read_at("{packs[pack]}.pack", from * window(), (to - from + 1) * window() + overlap()) ?? bytes([])
+                    for w in from..<to + 1 {
+                        let at = (w - from) * window()
+                        if at >= all.len() { break }
+                        let mut b = all.slice(at, (at + window() + overlap()).min(all.len()))
+                        b.push_all(bytes_of(0, 64))
+                        out.push((pack, w, b))
+                    }
+                }
+                out
+            })
+        }
+    }
+    for part in parts {
+        for (pack, w, b) in part { self.packs[pack].windows[w] = b }
     }
 }
 

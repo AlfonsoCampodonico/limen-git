@@ -155,7 +155,8 @@ fn long(rest: Rest, bits: Int, dist: Bool) -> Int {
 // The `size` bytes compressed from `start` on, whatever comes after them.
 // With `part`, the first `size` bytes of more, or all when there are fewer.
 pub fn inflate(mut self: Inflater, src: Bytes, start: Int, size: Int, part: Bool = false) -> Result[Bytes, Str] {
-    // room at the end lets most reads and writes take 8 bytes at a time
+    // room at the end lets most reads and writes take 8 bytes at a time, and
+    // eight with seven zeros are written faster than one
     let n = src.len()
     if start + 6 > n { return Err(cut()) }
     let head = src[start] << 8 | src[start + 1]
@@ -238,28 +239,25 @@ pub fn inflate(mut self: Inflater, src: Bytes, start: Int, size: Int, part: Bool
                 }
             }
             let mut e = self.lit[bits & lit_mask]
-            // up to two bytes and one more code fit in what was read
+            // four bytes at most fit in what was read, and are written together
             if e & 0xf0 == 16 {
-                if at >= size {
-                    return if part { Ok(out.slice(0, size)) } else { Err(bad()) }
-                }
-                out[at] = e >> 16
-                at = at + 1
-                bits = bits.shift_right_unsigned(e & 15)
-                have = have - (e & 15)
-                e = self.lit[bits & lit_mask]
-                if e & 0xf0 == 16 && at < size {
-                    out[at] = e >> 16
-                    at = at + 1
+                let mut some = 0
+                let mut k = 0
+                while k < 32 && e & 0xf0 == 16 {
+                    some = some | e >> 16 << k
+                    k = k + 8
                     bits = bits.shift_right_unsigned(e & 15)
                     have = have - (e & 15)
-                    if have < 0 { return Err(cut()) }
-                    continue
+                    e = self.lit[bits & lit_mask]
                 }
-                if have < 48 {
-                    if have < 0 { return Err(cut()) }
-                    continue
+                out.put_i64_le(at, some)
+                at = at + k / 8
+                if have < 0 { return Err(cut()) }
+                if at > size {
+                    return if part { Ok(out.slice(0, size)) } else { Err(bad()) }
                 }
+                // what comes now can take 48 bits
+                if have < 48 { continue }
             }
             if e & 0xf0 == 64 { e = long(self.lit_rest, bits, false) }
             bits = bits.shift_right_unsigned(e & 15)
@@ -270,7 +268,7 @@ pub fn inflate(mut self: Inflater, src: Bytes, start: Int, size: Int, part: Bool
                 if at >= size {
                     return if part { Ok(out.slice(0, size)) } else { Err(bad()) }
                 }
-                out[at] = e >> 16
+                out.put_i64_le(at, e >> 16)
                 at = at + 1
                 continue
             }
@@ -294,15 +292,18 @@ pub fn inflate(mut self: Inflater, src: Bytes, start: Int, size: Int, part: Bool
                 if !part { return Err(bad()) }
                 len = size - at
             }
-            if back >= 8 {
-                // writes up to 7 bytes too many, which the next ones cover
-                let mut i = 0
-                while i < len {
-                    out.put_i64_le(at + i, out.i64_le(at + i - back))
-                    i = i + 8
-                }
-            } else {
-                for i in at..<at + len { out[i] = out[i - back] }
+            // what is repeated so often that 8 bytes of it are there
+            let mut far = back
+            while far < 8 { far = far + back }
+            let mut i = 0
+            while i < far - back && i < len {
+                out.put_i64_le(at + i, out[at + i - back])
+                i = i + 1
+            }
+            // writes up to 7 bytes too many, which the next ones cover
+            while i < len {
+                out.put_i64_le(at + i, out.i64_le(at + i - far))
+                i = i + 8
             }
             at = at + len
             // what comes next may go back further than was kept
@@ -456,6 +457,18 @@ test "what the standard library compresses" {
                 assert(z.inflate(packed, 2, data.len() + 1).is_err())
                 assert(z.inflate(packed.slice(0, packed.len() - 5), 2, data.len()).is_err())
             }
+        }
+    }
+}
+
+test "short pieces that repeat" {
+    let mut z = new()
+    for back in 1..<18 {
+        for n in [back, back + 3, back + 5, 300, 1000, 1001, 1003, 1007] {
+            let mut data = "before ".to_bytes()
+            for i in 0..<n { data.push(65 + i % back) }
+            data.push_all("after it".to_bytes())
+            assert_eq(z.inflate(compress.zlib(data, 6), 0, data.len()), Ok(data))
         }
     }
 }

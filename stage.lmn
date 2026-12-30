@@ -70,10 +70,18 @@ pub fn desk(r: repo.Repo, reach: places.Reach, env: Env, clock: Clock, few: Bool
     let r = dressed(r, env, all)
     let mut store = r.store.fork()
     if !few { store.warm() }
+    // what was read of the packs' indexes is there for the next one
+    let kept = shared(store)
     let has = |id: Bytes| {
-        let mut s = store.fork()
-        let (pack, _) = s.find(id)
-        pack >= 0
+        if !kept.get().knows(id) {
+            let _ = kept.update(|s| {
+                let mut s = s
+                let _ = s.find(id)
+                s
+            })
+        }
+        let mut s = kept.get()
+        s.find(id).0 >= 0
     }
     let keep = config.get(all, "core", "", "logallrefupdates")
     let w = write.Where {
@@ -196,7 +204,29 @@ pub fn index_of(self: Desk, trees: Bool = true) -> Result[index.Index, Str] {
 
 // Gives what is in some objects, in the order they are asked for.
 pub fn reader(self: Desk) -> fn(List[Bytes]) -> Result[List[Bytes], Str] {
-    let shared = self.r.store
+    let one = reader_from(self.r.store)
+    |ids| {
+        if ids.len() < 200 { return one(ids) }
+        // many are faster at once
+        let all = self.reader_of(ids)?
+        let parts = group g {
+            for some in ids.chunks((ids.len() + 3) / 4) { g.go(|| all(some)) }
+        }
+        let mut out: List[Bytes] = []
+        for p in parts { out = out + p? }
+        Ok(out)
+    }
+}
+
+// The same, for when all of these are going to be asked for.
+pub fn reader_of(self: Desk, ids: List[Bytes]) -> Result[fn(List[Bytes]) -> Result[List[Bytes], Str], Str] {
+    let mut s = self.r.store
+    s.need(ids)?
+    s.gather(ids)
+    Ok(reader_from(s))
+}
+
+fn reader_from(shared: store.Store) -> fn(List[Bytes]) -> Result[List[Bytes], Str] {
     |ids| {
         let mut s = shared.fork()
         s.need(ids)?
